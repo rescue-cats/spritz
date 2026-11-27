@@ -449,11 +449,9 @@ fn run_test(
     let mut matchers = Vec::with_capacity(selected.len());
     let mut warnings: Vec<String> = Vec::new();
     for j in &selected {
-        matchers.push(JailMatcher::compile(
-            &j.fail_regex,
-            &j.ignore_regex,
-            cfg.max_line_bytes,
-        )?);
+        let matcher = JailMatcher::compile(&j.fail_regex, &j.ignore_regex, cfg.max_line_bytes)?;
+        let scratch = matcher.new_scratch();
+        matchers.push((matcher, scratch));
         for w in lint_fail_regexes(&j.fail_regex) {
             warnings.push(format!(
                 "jail '{}' pattern '{}': {}",
@@ -472,7 +470,7 @@ fn run_test(
         ));
     }
 
-    let reader: Box<dyn BufRead> = if log_file == "-" {
+    let mut reader: Box<dyn BufRead> = if log_file == "-" {
         Box::new(BufReader::new(io::stdin()))
     } else {
         let f = File::open(log_file)
@@ -485,11 +483,19 @@ fn run_test(
     let mut ignored_counts = vec![0usize; selected.len()];
     let mut unique_ips: Vec<BTreeSet<IpKey>> = vec![BTreeSet::new(); selected.len()];
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("error reading input: {e}"))?;
+    let mut line_buf = String::with_capacity(512);
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_line(&mut line_buf)
+            .map_err(|e| format!("error reading input: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         total_lines += 1;
-        for (idx, (jail, matcher)) in selected.iter().zip(&matchers).enumerate() {
-            if let Some(raw_ip) = matcher.match_line(&line) {
+        for (idx, (jail, (matcher, scratch))) in selected.iter().zip(&mut matchers).enumerate() {
+            if let Some(raw_ip) = matcher.match_line_with_scratch(line, scratch) {
                 let key = IpKey::from_ip(raw_ip);
                 if is_unbannable_special(raw_ip)
                     || key.is_unbannable_special()

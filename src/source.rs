@@ -13,11 +13,131 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// Cap incomplete/single log lines to 64 KiB so giant/binary lines cannot exhaust memory.
 const MAX_LINE_BUF_BYTES: usize = 65_536;
+const READ_BUF_BYTES: usize = 65_536;
 
+/// One or more complete UTF-8 log lines read from a log source, separated by `\n`.
+///
+/// Batching lines from each read chunk into a single contiguous buffer eliminates
+/// per-line heap allocations and amortizes cross-thread channel synchronization across bursts
+/// while preserving immediate single-line flush latency.
 #[derive(Debug)]
 pub struct LogEvent {
     pub source_id: usize,
-    pub line: String,
+    pub data: String,
+}
+
+impl LogEvent {
+    /// Iterate over the non-empty log lines carried in this chunk.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.data.split('\n').filter(|s| !s.is_empty())
+    }
+}
+
+/// Incremental UTF-8 line framer with strict per-line byte caps (`MAX_LINE_BUF_BYTES`).
+/// Shared by both file and journald tailers so overflow behavior is identical.
+#[derive(Debug, Default)]
+struct LineChunker {
+    partial: Vec<u8>,
+    dropping_overflow: bool,
+}
+
+impl LineChunker {
+    fn clear(&mut self) {
+        self.partial.clear();
+        self.dropping_overflow = false;
+    }
+
+    /// Frame raw bytes read from a file or pipe into a `\n`-delimited batch of complete lines.
+    fn push_bytes(&mut self, bytes: &[u8]) -> Option<String> {
+        let mut out = String::new();
+        let mut slice = bytes;
+
+        while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            if self.partial.is_empty() && !self.dropping_overflow {
+                // Fast path: complete line sits directly inside the current read chunk
+                // (avoids copying through `self.partial`).
+                let capped_len = pos.min(MAX_LINE_BUF_BYTES);
+                let mut line_bytes = &slice[..capped_len];
+                if line_bytes.ends_with(b"\r") {
+                    line_bytes = &line_bytes[..line_bytes.len() - 1];
+                }
+                if !line_bytes.is_empty() {
+                    if out.is_empty() {
+                        out.reserve(bytes.len());
+                    } else {
+                        out.push('\n');
+                    }
+                    push_utf8_lossy(&mut out, line_bytes);
+                }
+            } else {
+                if !self.dropping_overflow && self.partial.len() < MAX_LINE_BUF_BYTES {
+                    let take = (MAX_LINE_BUF_BYTES - self.partial.len()).min(pos);
+                    self.partial.extend_from_slice(&slice[..take]);
+                }
+                if self.partial.ends_with(b"\r") {
+                    self.partial.pop();
+                }
+                if !self.partial.is_empty() {
+                    if out.is_empty() {
+                        out.reserve(bytes.len() + self.partial.len());
+                    } else {
+                        out.push('\n');
+                    }
+                    push_utf8_lossy(&mut out, &self.partial);
+                }
+                self.partial.clear();
+                self.dropping_overflow = false;
+            }
+            slice = &slice[pos + 1..];
+        }
+
+        if !slice.is_empty() && !self.dropping_overflow {
+            if self.partial.len() < MAX_LINE_BUF_BYTES {
+                let take = (MAX_LINE_BUF_BYTES - self.partial.len()).min(slice.len());
+                self.partial.extend_from_slice(&slice[..take]);
+                if self.partial.len() >= MAX_LINE_BUF_BYTES {
+                    self.dropping_overflow = true;
+                }
+            } else {
+                self.dropping_overflow = true;
+            }
+        }
+
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// Flush any remaining unterminated partial line on stream EOF.
+    fn flush_partial(&mut self) -> Option<String> {
+        if self.partial.is_empty() {
+            self.dropping_overflow = false;
+            return None;
+        }
+        if self.partial.ends_with(b"\r") {
+            self.partial.pop();
+        }
+        let mut out = String::new();
+        if !self.partial.is_empty() {
+            out.reserve(self.partial.len());
+            push_utf8_lossy(&mut out, &self.partial);
+        }
+        self.clear();
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+}
+
+fn push_utf8_lossy(dst: &mut String, bytes: &[u8]) {
+    match std::str::from_utf8(bytes) {
+        Ok(valid) => dst.push_str(valid),
+        Err(_) => dst.push_str(&String::from_utf8_lossy(bytes)),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -79,7 +199,7 @@ struct OpenFile {
     dev: u64,
     ino: u64,
     offset: u64,
-    partial: Vec<u8>,
+    chunker: LineChunker,
 }
 
 impl OpenFile {
@@ -96,38 +216,28 @@ impl OpenFile {
             dev: meta.dev(),
             ino: meta.ino(),
             offset,
-            partial: Vec::new(),
+            chunker: LineChunker::default(),
         })
     }
 
-    fn drain_lines(&mut self, source_id: usize, tx: &SyncSender<LogEvent>, shutdown: &AtomicBool) {
-        let mut buf = vec![0u8; 65_536];
+    fn drain_lines(
+        &mut self,
+        buf: &mut [u8],
+        source_id: usize,
+        tx: &SyncSender<LogEvent>,
+        shutdown: &AtomicBool,
+    ) {
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 return;
             }
-            match self.file.read(&mut buf) {
+            match self.file.read(buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     self.offset += n as u64;
-                    let mut slice = &buf[..n];
-                    while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                        self.partial.extend_from_slice(&slice[..pos]);
-                        if self.partial.ends_with(b"\r") {
-                            self.partial.pop();
-                        }
-                        let line = String::from_utf8_lossy(&self.partial).into_owned();
-                        self.partial.clear();
-                        if !line.is_empty() && tx.send(LogEvent { source_id, line }).is_err() {
+                    if let Some(data) = self.chunker.push_bytes(&buf[..n]) {
+                        if tx.send(LogEvent { source_id, data }).is_err() {
                             return;
-                        }
-                        slice = &slice[pos + 1..];
-                    }
-                    if !slice.is_empty() {
-                        // Cap incomplete partial lines to avoid unbounded growth on binary garbage.
-                        if self.partial.len() < MAX_LINE_BUF_BYTES {
-                            let take = (MAX_LINE_BUF_BYTES - self.partial.len()).min(slice.len());
-                            self.partial.extend_from_slice(&slice[..take]);
                         }
                     }
                 }
@@ -141,6 +251,16 @@ impl OpenFile {
     }
 }
 
+fn event_matches_target(ev: &Event, target_file_name: Option<&std::ffi::OsStr>) -> bool {
+    let Some(target) = target_file_name else {
+        return true;
+    };
+    if ev.paths.is_empty() {
+        return true;
+    }
+    ev.paths.iter().any(|p| p.file_name() == Some(target))
+}
+
 fn run_file_tailer(
     source_id: usize,
     path: &Path,
@@ -152,21 +272,29 @@ fn run_file_tailer(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let target_file_name = path.file_name();
 
     let (wtx, wrx) = mpsc::channel::<notify::Result<Event>>();
-    let mut _watcher: Option<RecommendedWatcher> = notify::recommended_watcher(move |res| {
+    let mut watcher: Option<RecommendedWatcher> = notify::recommended_watcher(move |res| {
         let _ = wtx.send(res);
     })
     .ok();
+    let mut watch_installed = false;
 
-    if let Some(ref mut watcher) = _watcher {
-        if let Err(e) = watcher.watch(parent, RecursiveMode::NonRecursive) {
-            eprintln!(
-                "[rustban] warn: inotify watch on '{}' failed ({e}); falling back to polling",
-                parent.display()
-            );
+    if let Some(ref mut w) = watcher {
+        match w.watch(parent, RecursiveMode::NonRecursive) {
+            Ok(()) => watch_installed = true,
+            Err(e) => {
+                eprintln!(
+                    "[rustban] warn: inotify watch on '{}' failed ({e}); falling back to polling",
+                    parent.display()
+                );
+            }
         }
     }
+
+    // Allocate the 64 KiB read buffer once per tailer thread instead of per wakeup.
+    let mut read_buf = vec![0u8; READ_BUF_BYTES];
 
     let mut current: Option<OpenFile> = match OpenFile::open(path, start_at_end) {
         Ok(f) => {
@@ -182,29 +310,54 @@ fn run_file_tailer(
     // If starting from start of file (used in tests), drain immediately.
     if !start_at_end {
         if let Some(ref mut open) = current {
-            open.drain_lines(source_id, tx, shutdown);
+            open.drain_lines(&mut read_buf, source_id, tx, shutdown);
         }
     }
 
     while !shutdown.load(Ordering::Relaxed) {
         // Wake immediately on inotify events or every 250ms as fallback/shutdown poll.
-        match wrx.recv_timeout(Duration::from_millis(250)) {
-            Ok(_) => {
+        let should_poll = match wrx.recv_timeout(Duration::from_millis(250)) {
+            Ok(first) => {
+                let mut relevant = match &first {
+                    Ok(ev) => event_matches_target(ev, target_file_name),
+                    Err(_) => true,
+                };
                 // Coalesce burst of inotify events.
-                while wrx.try_recv().is_ok() {}
+                while let Ok(next) = wrx.try_recv() {
+                    if !relevant {
+                        relevant = match &next {
+                            Ok(ev) => event_matches_target(ev, target_file_name),
+                            Err(_) => true,
+                        };
+                    }
+                }
+                relevant
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => true,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 thread::sleep(Duration::from_millis(250));
+                true
             }
-        }
+        };
 
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        if !should_poll {
+            continue;
+        }
+
+        // If the parent directory appeared after startup, attach inotify now.
+        if !watch_installed {
+            if let Some(ref mut w) = watcher {
+                if w.watch(parent, RecursiveMode::NonRecursive).is_ok() {
+                    watch_installed = true;
+                }
+            }
+        }
 
         if let Some(ref mut open) = current {
-            open.drain_lines(source_id, tx, shutdown);
+            open.drain_lines(&mut read_buf, source_id, tx, shutdown);
         }
 
         match fs::metadata(path) {
@@ -212,17 +365,17 @@ fn run_file_tailer(
                 None => {
                     if let Ok(mut f) = OpenFile::open(path, false) {
                         eprintln!("[rustban] opened log file '{}'", path.display());
-                        f.drain_lines(source_id, tx, shutdown);
+                        f.drain_lines(&mut read_buf, source_id, tx, shutdown);
                         current = Some(f);
                     }
                 }
                 Some(ref mut open) => {
                     if meta.dev() != open.dev || meta.ino() != open.ino {
                         // Inode rotated (e.g. logrotate rename + create)
-                        open.drain_lines(source_id, tx, shutdown);
+                        open.drain_lines(&mut read_buf, source_id, tx, shutdown);
                         if let Ok(mut new_open) = OpenFile::open(path, false) {
                             eprintln!("[rustban] detected log rotation on '{}'", path.display());
-                            new_open.drain_lines(source_id, tx, shutdown);
+                            new_open.drain_lines(&mut read_buf, source_id, tx, shutdown);
                             *open = new_open;
                         }
                     } else if meta.len() < open.offset {
@@ -230,8 +383,8 @@ fn run_file_tailer(
                         eprintln!("[rustban] detected log truncation on '{}'", path.display());
                         if open.file.seek(SeekFrom::Start(0)).is_ok() {
                             open.offset = 0;
-                            open.partial.clear();
-                            open.drain_lines(source_id, tx, shutdown);
+                            open.chunker.clear();
+                            open.drain_lines(&mut read_buf, source_id, tx, shutdown);
                         }
                     }
                 }
@@ -376,9 +529,8 @@ fn stream_reader_bounded<R: Read>(
     tx: &SyncSender<LogEvent>,
     shutdown: &AtomicBool,
 ) -> bool {
-    let mut chunk = vec![0u8; 65_536];
-    let mut partial: Vec<u8> = Vec::new();
-    let mut dropping_overflow = false;
+    let mut chunk = vec![0u8; READ_BUF_BYTES];
+    let mut chunker = LineChunker::default();
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -386,45 +538,17 @@ fn stream_reader_bounded<R: Read>(
         }
         match reader.read(&mut chunk) {
             Ok(0) => {
-                if !partial.is_empty() {
-                    if partial.ends_with(b"\r") {
-                        partial.pop();
-                    }
-                    let line = String::from_utf8_lossy(&partial).into_owned();
-                    partial.clear();
-                    if !line.is_empty() && tx.send(LogEvent { source_id, line }).is_err() {
+                if let Some(data) = chunker.flush_partial() {
+                    if tx.send(LogEvent { source_id, data }).is_err() {
                         return false;
                     }
                 }
                 return true;
             }
             Ok(n) => {
-                let mut slice = &chunk[..n];
-                while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                    if !dropping_overflow && partial.len() < MAX_LINE_BUF_BYTES {
-                        let take = (MAX_LINE_BUF_BYTES - partial.len()).min(pos);
-                        partial.extend_from_slice(&slice[..take]);
-                    }
-                    if partial.ends_with(b"\r") {
-                        partial.pop();
-                    }
-                    let line = String::from_utf8_lossy(&partial).into_owned();
-                    partial.clear();
-                    dropping_overflow = false;
-                    if !line.is_empty() && tx.send(LogEvent { source_id, line }).is_err() {
+                if let Some(data) = chunker.push_bytes(&chunk[..n]) {
+                    if tx.send(LogEvent { source_id, data }).is_err() {
                         return false;
-                    }
-                    slice = &slice[pos + 1..];
-                }
-                if !slice.is_empty() && !dropping_overflow {
-                    if partial.len() < MAX_LINE_BUF_BYTES {
-                        let take = (MAX_LINE_BUF_BYTES - partial.len()).min(slice.len());
-                        partial.extend_from_slice(&slice[..take]);
-                        if partial.len() >= MAX_LINE_BUF_BYTES {
-                            dropping_overflow = true;
-                        }
-                    } else {
-                        dropping_overflow = true;
                     }
                 }
             }
@@ -466,19 +590,19 @@ mod tests {
             writeln!(f, "line-1").unwrap();
         }
         let ev1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(ev1.line, "line-1");
+        assert_eq!(ev1.lines().collect::<Vec<_>>(), vec!["line-1"]);
 
         // 2. Rotate via rename + recreate (new inode)
         let rotated = dir.path().join("auth.log.1");
         fs::rename(&log_path, &rotated).unwrap();
         fs::write(&log_path, "line-after-rotate\n").unwrap();
         let ev2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(ev2.line, "line-after-rotate");
+        assert_eq!(ev2.lines().collect::<Vec<_>>(), vec!["line-after-rotate"]);
 
         // 3. Truncate in place (copytruncate) with shorter content
         fs::write(&log_path, "short\n").unwrap();
         let ev3 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(ev3.line, "short");
+        assert_eq!(ev3.lines().collect::<Vec<_>>(), vec!["short"]);
 
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();
@@ -510,15 +634,44 @@ mod tests {
         let ok = stream_reader_bounded(&input[..], 7, &tx, &shutdown);
         assert!(ok);
 
-        let ev1 = rx.recv().unwrap();
-        assert_eq!(ev1.source_id, 7);
-        assert_eq!(ev1.line.len(), MAX_LINE_BUF_BYTES);
+        let mut lines = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            assert_eq!(ev.source_id, 7);
+            lines.extend(ev.lines().map(str::to_string));
+        }
 
-        let ev2 = rx.recv().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_LINE_BUF_BYTES);
         assert_eq!(
-            ev2.line,
+            lines[1],
             "Failed password for root from 203.0.113.88 port 22 ssh2"
         );
+    }
+
+    #[test]
+    fn line_chunker_batches_lines_and_caps_multi_chunk_overflow() {
+        let mut chunker = LineChunker::default();
+        // Multi-line single chunk with CRLF + LF + trailing partial
+        let batch1 = chunker
+            .push_bytes(b"first\r\nsecond\n\npartial-")
+            .expect("expected first batch");
+        assert_eq!(batch1, "first\nsecond");
+
+        let batch2 = chunker
+            .push_bytes(b"complete\n")
+            .expect("expected completed partial");
+        assert_eq!(batch2, "partial-complete");
+
+        // Overflow spanning two chunks must never exceed MAX_LINE_BUF_BYTES
+        let big = vec![b'X'; MAX_LINE_BUF_BYTES + 100];
+        assert!(chunker.push_bytes(&big).is_none());
+        let tail = b"TAIL_SHOULD_BE_DROPPED\nnext-valid-line\n";
+        let batch3 = chunker.push_bytes(tail).expect("expected overflow batch");
+        let lines: Vec<&str> = batch3.split('\n').collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_LINE_BUF_BYTES);
+        assert!(lines[0].bytes().all(|b| b == b'X'));
+        assert_eq!(lines[1], "next-valid-line");
     }
 
     #[test]
