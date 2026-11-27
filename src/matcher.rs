@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::str::FromStr;
 
-use regex::Regex;
+use regex::{CaptureLocations, Regex, RegexSet};
 
 /// Linear-time IPv4 or IPv6 capture token replacing `<HOST>` in jail patterns.
 /// - IPv4 matches dotted quads without consuming trailing `:port`.
@@ -9,9 +9,22 @@ use regex::Regex;
 pub const HOST_PATTERN: &str = r"(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:\.(?:\d{1,3}\.){3}\d{1,3})?)";
 
 #[derive(Debug, Clone)]
+struct CompiledFailRegex {
+    regex: Regex,
+    ip_group: usize,
+}
+
+/// Reusable per-jail capture buffer avoiding per-match heap allocations in `JailMatcher`.
+#[derive(Debug, Clone)]
+pub struct MatchScratch {
+    locs: Vec<CaptureLocations>,
+}
+
+#[derive(Debug, Clone)]
 pub struct JailMatcher {
-    fail_regexes: Vec<Regex>,
-    ignore_regexes: Vec<Regex>,
+    fail_set: Option<RegexSet>,
+    fail_regexes: Vec<CompiledFailRegex>,
+    ignore_set: Option<RegexSet>,
     max_line_bytes: usize,
 }
 
@@ -22,43 +35,166 @@ impl JailMatcher {
         max_line_bytes: usize,
     ) -> Result<Self, String> {
         let mut fail_regexes = Vec::with_capacity(fail_patterns.len());
+        let mut expanded_fails = Vec::with_capacity(fail_patterns.len());
         for raw in fail_patterns {
             let expanded = expand_host_token(raw);
             let re =
                 Regex::new(&expanded).map_err(|e| format!("invalid fail_regex '{raw}': {e}"))?;
-            if re.capture_names().flatten().all(|n| n != "ip") {
-                return Err(format!(
-                    "fail_regex '{raw}' must include '<HOST>' or a named '(?P<ip>...)' capture group"
-                ));
-            }
-            fail_regexes.push(re);
+            let ip_group = re
+                .capture_names()
+                .enumerate()
+                .find_map(|(idx, name)| (name == Some("ip")).then_some(idx))
+                .ok_or_else(|| {
+                    format!(
+                        "fail_regex '{raw}' must include '<HOST>' or a named '(?P<ip>...)' capture group"
+                    )
+                })?;
+            fail_regexes.push(CompiledFailRegex {
+                regex: re,
+                ip_group,
+            });
+            expanded_fails.push(expanded);
         }
 
-        let mut ignore_regexes = Vec::with_capacity(ignore_patterns.len());
-        for raw in ignore_patterns {
-            let expanded = expand_host_token(raw);
-            let re =
-                Regex::new(&expanded).map_err(|e| format!("invalid ignore_regex '{raw}': {e}"))?;
-            ignore_regexes.push(re);
-        }
+        // Compile a single-pass RegexSet prefilter when a jail has multiple fail patterns
+        // so non-matching noise lines are rejected in one DFA scan.
+        let fail_set = if expanded_fails.len() > 1 {
+            Some(
+                RegexSet::new(&expanded_fails)
+                    .map_err(|e| format!("failed to compile fail_regex set: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        let ignore_set = if ignore_patterns.is_empty() {
+            None
+        } else {
+            let expanded_ignores: Vec<String> = ignore_patterns
+                .iter()
+                .map(|raw| expand_host_token(raw))
+                .collect();
+            match RegexSet::new(&expanded_ignores) {
+                Ok(set) => Some(set),
+                Err(_) => {
+                    for (raw, expanded) in ignore_patterns.iter().zip(&expanded_ignores) {
+                        Regex::new(expanded)
+                            .map_err(|e| format!("invalid ignore_regex '{raw}': {e}"))?;
+                    }
+                    return Err("failed to compile ignore_regex set".into());
+                }
+            }
+        };
 
         Ok(Self {
+            fail_set,
             fail_regexes,
-            ignore_regexes,
+            ignore_set,
             max_line_bytes,
         })
+    }
+
+    /// Allocate a reusable capture-locations scratch buffer for zero-allocation matching.
+    pub fn new_scratch(&self) -> MatchScratch {
+        MatchScratch {
+            locs: self
+                .fail_regexes
+                .iter()
+                .map(|f| f.regex.capture_locations())
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn is_ignored(&self, capped: &str) -> bool {
+        self.ignore_set
+            .as_ref()
+            .is_some_and(|set| set.is_match(capped))
+    }
+
+    /// Inspect a single log line using a caller-owned `MatchScratch` buffer (zero heap
+    /// allocations on both matching and non-matching lines).
+    pub fn match_line_with_scratch(
+        &self,
+        line: &str,
+        scratch: &mut MatchScratch,
+    ) -> Option<IpAddr> {
+        let capped = truncate_utf8(line, self.max_line_bytes);
+
+        if let Some(ref set) = self.fail_set {
+            // Single-pass prefilter rejects 99%+ noise lines before touching ignore_regex or captures.
+            if !set.is_match(capped) {
+                return None;
+            }
+            if self.is_ignored(capped) {
+                return None;
+            }
+            for (compiled, locs) in self.fail_regexes.iter().zip(&mut scratch.locs) {
+                if compiled.regex.captures_read(locs, capped).is_some() {
+                    if let Some((start, end)) = locs.get(compiled.ip_group) {
+                        let raw = capped[start..end]
+                            .trim_start_matches('[')
+                            .trim_end_matches(']');
+                        if let Ok(ip) = IpAddr::from_str(raw) {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        // Single fail_regex fast path: run captures_read directly and only check ignore_regex on hit.
+        if let (Some(compiled), Some(locs)) = (self.fail_regexes.first(), scratch.locs.first_mut())
+        {
+            if compiled.regex.captures_read(locs, capped).is_some() {
+                if self.is_ignored(capped) {
+                    return None;
+                }
+                if let Some((start, end)) = locs.get(compiled.ip_group) {
+                    let raw = capped[start..end]
+                        .trim_start_matches('[')
+                        .trim_end_matches(']');
+                    if let Ok(ip) = IpAddr::from_str(raw) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Inspect a single log line and return the extracted `IpAddr` if a fail pattern matches
     /// (and no ignore pattern matches).
     pub fn match_line(&self, line: &str) -> Option<IpAddr> {
         let capped = truncate_utf8(line, self.max_line_bytes);
-        if self.ignore_regexes.iter().any(|re| re.is_match(capped)) {
+
+        if let Some(ref set) = self.fail_set {
+            if !set.is_match(capped) {
+                return None;
+            }
+            if self.is_ignored(capped) {
+                return None;
+            }
+            for compiled in &self.fail_regexes {
+                if let Some(caps) = compiled.regex.captures(capped) {
+                    if let Some(m) = caps.get(compiled.ip_group) {
+                        let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
+                        if let Ok(ip) = IpAddr::from_str(raw) {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
             return None;
         }
-        for re in &self.fail_regexes {
-            if let Some(caps) = re.captures(capped) {
-                if let Some(m) = caps.name("ip") {
+
+        if let Some(compiled) = self.fail_regexes.first() {
+            if let Some(caps) = compiled.regex.captures(capped) {
+                if self.is_ignored(capped) {
+                    return None;
+                }
+                if let Some(m) = caps.get(compiled.ip_group) {
                     let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
                     if let Ok(ip) = IpAddr::from_str(raw) {
                         return Some(ip);
@@ -196,5 +332,52 @@ mod tests {
         let w_nongreedy = lint_fail_regex(r"Failed password for .+? from <HOST> port \d+$");
         assert_eq!(w_nongreedy.len(), 1);
         assert!(w_nongreedy[0].message.contains("non-greedy"));
+    }
+
+    #[test]
+    fn scratch_matching_matches_multi_pattern_priority_and_ignore_set() {
+        let m = JailMatcher::compile(
+            &[
+                r"Failed password for (?:invalid user )?.+ from <HOST> port \d+ ssh2$".into(),
+                r"Invalid user .+ from <HOST> port \d+$".into(),
+                r"Disconnected from (?:authenticating|invalid) user .+ <HOST> port \d+$".into(),
+            ],
+            &[r"for trusted_admin from".into(), r"healthcheck".into()],
+            4096,
+        )
+        .unwrap();
+        let mut scratch = m.new_scratch();
+
+        let cases = [
+            (
+                "Failed password for root from 203.0.113.10 port 44122 ssh2",
+                Some("203.0.113.10".parse().unwrap()),
+            ),
+            (
+                "Invalid user bob from 198.51.100.7 port 51234",
+                Some("198.51.100.7".parse().unwrap()),
+            ),
+            (
+                "Disconnected from invalid user eve 2001:db8:abcd:1::9 port 51234",
+                Some("2001:db8:abcd:1::9".parse().unwrap()),
+            ),
+            (
+                "Failed password for trusted_admin from 203.0.113.10 port 44122 ssh2",
+                None,
+            ),
+            (
+                "Accepted publickey for deploy from 203.0.113.10 port 44122 ssh2",
+                None,
+            ),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(m.match_line(line), expected, "match_line failed on: {line}");
+            assert_eq!(
+                m.match_line_with_scratch(line, &mut scratch),
+                expected,
+                "match_line_with_scratch failed on: {line}"
+            );
+        }
     }
 }
