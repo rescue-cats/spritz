@@ -184,9 +184,9 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
 fn spawn_tailers(config: &Config, sources: Vec<SourceKey>) -> ActiveTailers {
     let stop = Arc::new(AtomicBool::new(false));
     let children = Arc::new(ChildRegistry::default());
-    // Each LogEvent carries up to a 64 KiB line-framed chunk, so 128 slots bounds in-flight RAM
-    // to ~8 MiB while holding tens of thousands of lines during bursts.
-    let (tx, rx) = mpsc::sync_channel::<LogEvent>(128);
+    // Each LogEvent carries up to a 64 KiB line-framed chunk, so 32 slots bounds in-flight RAM
+    // to ~2 MiB while still holding ~25,000 lines during bursts.
+    let (tx, rx) = mpsc::sync_channel::<LogEvent>(32);
     let mut handles = Vec::with_capacity(sources.len());
 
     for (source_id, source_key) in sources.into_iter().enumerate() {
