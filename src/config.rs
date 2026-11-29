@@ -1,12 +1,19 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::ip::IgnoreList;
+
+/// Safety cap for individual TOML configuration and `jails_dir` drop-in files (4 MiB).
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -52,12 +59,20 @@ struct RawConfig {
     jails: BTreeMap<String, RawJail>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJailsDropIn {
+    #[serde(default)]
+    jails: BTreeMap<String, RawJail>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGlobal {
     nft_bin: Option<PathBuf>,
     journalctl_bin: Option<PathBuf>,
     nft_table: Option<String>,
+    jails_dir: Option<PathBuf>,
     find_time: Option<String>,
     ban_time: Option<String>,
     ban_time_multiplier: Option<f64>,
@@ -139,6 +154,7 @@ pub struct Config {
     pub nft_bin: PathBuf,
     pub journalctl_bin: PathBuf,
     pub nft_table: String,
+    pub jails_dir: Option<PathBuf>,
     pub max_line_bytes: usize,
     pub ignore_defaults: bool,
     pub ignore_self: bool,
@@ -156,9 +172,10 @@ impl Config {
     }
 
     pub fn from_file_with_options(path: &Path, include_disabled: bool) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
-        Self::from_toml_str_with_options(&raw, include_disabled)
+        let raw = read_regular_toml_file(path, "config")?;
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let source_label = path.display().to_string();
+        Self::parse_toml_inner(&raw, base_dir, &source_label, include_disabled)
     }
 
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
@@ -166,6 +183,15 @@ impl Config {
     }
 
     pub fn from_toml_str_with_options(input: &str, include_disabled: bool) -> Result<Self, String> {
+        Self::parse_toml_inner(input, None, "main config", include_disabled)
+    }
+
+    fn parse_toml_inner(
+        input: &str,
+        base_dir: Option<&Path>,
+        main_source: &str,
+        include_disabled: bool,
+    ) -> Result<Self, String> {
         let parsed: RawConfig =
             toml::from_str(input).map_err(|e| format!("failed to parse TOML config: {e}"))?;
 
@@ -182,6 +208,24 @@ impl Config {
             .nft_table
             .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_string());
         validate_nft_ident(&nft_table, "global.nft_table")?;
+
+        let jails_dir = match parsed.global.jails_dir {
+            Some(dir) => {
+                if dir.as_os_str().is_empty() {
+                    return Err("global.jails_dir cannot be empty".into());
+                }
+                let resolved = if dir.is_relative() {
+                    match base_dir {
+                        Some(base) => base.join(dir),
+                        None => dir,
+                    }
+                } else {
+                    dir
+                };
+                Some(resolved)
+            }
+            None => None,
+        };
 
         let default_find_time = parse_opt_duration(
             parsed.global.find_time.as_deref(),
@@ -242,8 +286,18 @@ impl Config {
         let global_ignores =
             IgnoreList::from_options(&raw_global_ignore_ips, ignore_defaults, ignore_self)?;
 
-        let mut jails = Vec::new();
+        let mut all_jails: BTreeMap<String, RawJail> = BTreeMap::new();
+        let mut jail_sources: BTreeMap<String, String> = BTreeMap::new();
         for (name, raw_jail) in parsed.jails {
+            jail_sources.insert(name.clone(), main_source.to_string());
+            all_jails.insert(name, raw_jail);
+        }
+        if let Some(ref dir) = jails_dir {
+            load_jails_dir(dir, &mut all_jails, &mut jail_sources)?;
+        }
+
+        let mut jails = Vec::new();
+        for (name, raw_jail) in all_jails {
             if !include_disabled && !raw_jail.enabled {
                 continue;
             }
@@ -376,6 +430,7 @@ impl Config {
             nft_bin,
             journalctl_bin,
             nft_table,
+            jails_dir,
             max_line_bytes,
             ignore_defaults,
             ignore_self,
@@ -387,6 +442,92 @@ impl Config {
             jails,
         })
     }
+}
+
+fn read_regular_toml_file(path: &Path, kind: &str) -> Result<String, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to read {kind} '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {kind} '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular {kind} '{}'",
+            path.display()
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {kind} '{}': {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "{kind} '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_CONFIG_FILE_BYTES
+        ));
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|e| format!("{kind} '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn load_jails_dir(
+    dir: &Path,
+    all_jails: &mut BTreeMap<String, RawJail>,
+    jail_sources: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let dir_meta = fs::metadata(dir)
+        .map_err(|e| format!("failed to read global.jails_dir '{}': {e}", dir.display()))?;
+    if !dir_meta.is_dir() {
+        return Err(format!(
+            "global.jails_dir '{}' is not a directory",
+            dir.display()
+        ));
+    }
+
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read global.jails_dir '{}': {e}", dir.display()))?;
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in '{}': {e}", dir.display()))?;
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !name_str.ends_with(".toml") {
+            continue;
+        }
+        files.push((name_str.to_string(), entry.path()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, path) in files {
+        let raw = read_regular_toml_file(&path, "jail drop-in")?;
+        let drop_in: RawJailsDropIn = toml::from_str(&raw)
+            .map_err(|e| format!("failed to parse jail drop-in '{}': {e}", path.display()))?;
+        let source_label = path.display().to_string();
+        for (jail_name, raw_jail) in drop_in.jails {
+            if let Some(prev_source) = jail_sources.get(&jail_name) {
+                return Err(format!(
+                    "duplicate jail '{jail_name}' defined in both '{prev_source}' and '{source_label}'"
+                ));
+            }
+            jail_sources.insert(jail_name.clone(), source_label.clone());
+            all_jails.insert(jail_name, raw_jail);
+        }
+    }
+
+    Ok(())
 }
 
 pub fn parse_duration_nonzero(s: &str, field: &str) -> Result<Duration, String> {
@@ -938,5 +1079,128 @@ fail_regexes = ['^<HOST> err$']
                 "expected config rejection for case: {label}"
             );
         }
+    }
+
+    #[test]
+    fn loads_jails_dir_drop_ins_and_enforces_strict_rules() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let jails_d = dir.path().join("jails.d");
+        fs::create_dir(&jails_d).unwrap();
+
+        // Main config uses a relative `jails_dir = "jails.d"` resolved against spritz.toml's parent
+        let main_cfg = dir.path().join("spritz.toml");
+        fs::write(
+            &main_cfg,
+            r#"
+[global]
+ban_time = "20m"
+max_retries = 4
+jails_dir = "jails.d"
+
+[jails.inline-ssh]
+systemd_units = "ssh.service"
+fail_regexes = ['from <HOST>$']
+"#,
+        )
+        .unwrap();
+
+        // Drop-in with two jails (one enabled, one disabled)
+        fs::write(
+            jails_d.join("10-nginx.toml"),
+            r#"
+[jails.nginx-auth]
+log_path = "/var/log/nginx/error.log"
+fail_regexes = ['client: <HOST>$']
+
+[jails.nginx-disabled]
+enabled = false
+log_path = "/var/log/nginx/disabled.log"
+fail_regexes = ['^<HOST> bad$']
+"#,
+        )
+        .unwrap();
+
+        // Comment-only empty drop-in is allowed
+        fs::write(jails_d.join("20-empty.toml"), "# intentionally empty\n").unwrap();
+
+        // Non-.toml files and dotfiles must be ignored (even if invalid TOML)
+        fs::write(jails_d.join("README.md"), "not toml {{{{").unwrap();
+        fs::write(jails_d.join("99-disabled.toml.bak"), "not toml {{{{").unwrap();
+        fs::write(jails_d.join(".hidden.toml"), "not toml {{{{").unwrap();
+
+        // Symlink to a regular .toml file must work (NixOS / Stow / Ansible style)
+        #[cfg(unix)]
+        {
+            let external = dir.path().join("caddy-external.toml");
+            fs::write(
+                &external,
+                "[jails.caddy]\nlog_path = \"/var/log/caddy.log\"\nmax_retries = 2\nfail_regexes = ['^<HOST>$']\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&external, jails_d.join("30-caddy.toml")).unwrap();
+        }
+
+        let cfg = Config::from_file(&main_cfg).unwrap();
+        assert_eq!(cfg.jails_dir.as_deref(), Some(jails_d.as_path()));
+        let names: Vec<&str> = cfg.jails.iter().map(|j| j.name.as_str()).collect();
+        #[cfg(unix)]
+        assert_eq!(names, vec!["caddy", "inline-ssh", "nginx-auth"]);
+        #[cfg(not(unix))]
+        assert_eq!(names, vec!["inline-ssh", "nginx-auth"]);
+
+        // Inherited [global] defaults apply to drop-in jails
+        let nginx = cfg.jails.iter().find(|j| j.name == "nginx-auth").unwrap();
+        assert_eq!(nginx.ban_time, Duration::from_secs(1200));
+        assert_eq!(nginx.max_retries, 4);
+
+        // include_disabled surfaces disabled drop-in jails too
+        let all = Config::from_file_with_options(&main_cfg, true).unwrap();
+        assert!(all.jails.iter().any(|j| j.name == "nginx-disabled"));
+
+        // Reject [global] section inside a drop-in file
+        let bad_global = jails_d.join("90-global.toml");
+        fs::write(&bad_global, "[global]\nignore_self = false\n").unwrap();
+        assert!(
+            Config::from_file(&main_cfg).is_err(),
+            "drop-in defining [global] must be rejected"
+        );
+        fs::remove_file(&bad_global).unwrap();
+
+        // Reject duplicate jail name across main config and drop-in (even if disabled)
+        let dup_main = jails_d.join("91-dup.toml");
+        fs::write(
+            &dup_main,
+            "[jails.inline-ssh]\nenabled = false\nlog_path = \"/tmp/x\"\nfail_regexes = ['^<HOST>$']\n",
+        )
+        .unwrap();
+        let err = Config::from_file(&main_cfg).unwrap_err();
+        assert!(
+            err.contains("duplicate jail 'inline-ssh'"),
+            "unexpected duplicate error: {err}"
+        );
+        fs::remove_file(&dup_main).unwrap();
+
+        // Reject duplicate jail name across two drop-ins (even if disabled)
+        let dup_dropin = jails_d.join("92-dup-nginx.toml");
+        fs::write(
+            &dup_dropin,
+            "[jails.nginx-disabled]\nlog_path = \"/tmp/y\"\nfail_regexes = ['^<HOST>$']\n",
+        )
+        .unwrap();
+        let err2 = Config::from_file(&main_cfg).unwrap_err();
+        assert!(
+            err2.contains("duplicate jail 'nginx-disabled'"),
+            "unexpected drop-in duplicate error: {err2}"
+        );
+        fs::remove_file(&dup_dropin).unwrap();
+
+        // Reject missing jails_dir and empty jails_dir
+        assert!(Config::from_toml_str("[global]\njails_dir = \"\"\n").is_err());
+        assert!(Config::from_toml_str(
+            "[global]\njails_dir = \"/nonexistent/spritz/jails.d\"\n[jails.a]\nlog_path = \"/tmp/a\"\nfail_regexes = ['^<HOST>$']\n"
+        )
+        .is_err());
     }
 }
