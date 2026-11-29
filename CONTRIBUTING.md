@@ -28,7 +28,7 @@ cargo clippy --all-targets --locked -- -D warnings
 # Full Docker release build, unit/exploit tests, and live nftables E2E test suite
 ./scripts/test-docker.sh
 
-# Live 8-vector spritz-only security gate (must pass 8/8)
+# Live 13-vector spritz-only security gate (must pass 13/13)
 ./scripts/security-check-docker.sh
 
 # Optional: head-to-head benchmarks against fail2ban
