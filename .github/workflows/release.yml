@@ -39,7 +39,7 @@ jobs:
       - name: Audit Cargo dependencies (RustSec)
         run: cargo audit
 
-      - name: Run live 10-vector spritz security gate
+      - name: Run live 13-vector spritz security gate
         run: |
           SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/security-check-docker.sh --out-dir dist/security
 
@@ -297,7 +297,7 @@ jobs:
             - Synced `Cargo.toml` and `Cargo.lock` to the released SemVer version (if applicable)
             - Updated `benchmarks/results.json`
             - Updated `benchmarks/RESULTS.md`
-            - Verified 10/10 `spritz` live security checks and `cargo audit` passed.
+            - Verified 13/13 `spritz` live security checks and `cargo audit` passed.
           add-paths: |
             Cargo.toml
             Cargo.lock
