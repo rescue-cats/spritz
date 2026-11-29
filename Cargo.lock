@@ -462,11 +462,12 @@ dependencies = [
 
 [[package]]
 name = "spritz"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "clap",
  "humantime",
  "ipnet",
+ "libc",
  "notify",
  "regex",
  "serde",

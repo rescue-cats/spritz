@@ -8,10 +8,10 @@ Reproducible head-to-head benchmark comparing **`spritz`** (release build compil
 
 | Property | Value |
 |---|---|
-| **Date (UTC)** | `2026-11-29T19:24:55Z` |
-| **Host CPU** | `AMD EPYC 7763 64-Core Processor` (4 vCPUs, `x86_64`) |
-| **Linux Kernel** | `7.0.0-1020-azure` |
-| **Container Runtime** | Docker `29.4.2` (`--cap-add=NET_ADMIN`, `debian:bookworm-slim`) |
+| **Date (UTC)** | `2026-11-29T20:52:52Z` |
+| **Host CPU** | `11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz` (8 vCPUs, `x86_64`) |
+| **Linux Kernel** | `6.17.0-40-generic` |
+| **Container Runtime** | Docker `29.6.1` (`--cap-add=NET_ADMIN`, `debian:bookworm-slim`) |
 | **`spritz`** | `spritz 0.4.1` (`nftables v1.0.6 (Lester Gooch #5)`) |
 | **`fail2ban`** | `Fail2Ban v1.0.2 (Python 3.11.2)` (`nftables v1.0.6 (Lester Gooch #5)`) |
 
@@ -28,55 +28,55 @@ Reproducible head-to-head benchmark comparing **`spritz`** (release build compil
 
 | Benchmark | Metric | `spritz` | `fail2ban` | Advantage (`spritz` vs `fail2ban`) |
 |---|---|---:|---:|---|
-| **Disk / Binary** | Binary vs package footprint | 2.44 MiB | 22.84 MiB | **9.4x smaller** |
-| **Container Image** | Minimal runtime Docker image | 5.94 MiB | 43.37 MiB | **7.3x smaller** |
-| **Cold Startup** | Median boot-to-ready (5 runs) | 13.49 ms | 223.58 ms | **16.6x faster / lower** |
-| **Idle Memory** | Steady RSS (`VmRSS`) | 2.38 MiB | 17.66 MiB | **7.4x less RAM** |
-| **Single-IP Ban Latency** | p50 detection → kernel `nft` (20 trials) | 10.76 ms | 156.7 ms | **14.6x faster / lower** |
-| **Single-IP Ban Latency** | p95 detection → kernel `nft` (20 trials) | 11.86 ms | 159.33 ms | **13.4x faster / lower** |
-| **100k Noise Ingestion** | Live throughput | 2,965,863 lines/s | 47,879 lines/s | **61.9x higher** |
-| **100k Noise Ingestion** | Wall time / Peak RSS | 0.034s / 2.89 MiB | 2.089s / 19.36 MiB | **62.0x faster / lower** |
-| **200-Ban Attack Burst** | Wall time (200 real `nft` bans + 5k scanners + 10k noise) | 0.031s (6542.8 bans/s) | 2.248s (89.0 bans/s) | **73.5x faster / lower** |
-| **200-Ban Attack Burst** | Total CPU (daemon + `nft` children) | 10 ms | 2130 ms | **213.0x faster / lower** |
-| **200-Ban Attack Burst** | Peak RSS (`VmHWM`) | 3.72 MiB | 25.87 MiB | **7.0x less RAM** |
-| **CLI Status (201 bans)** | Median `status` query latency (10 runs) | 6.5 ms | 57.9 ms | **8.9x faster / lower** |
-| **50k Spoofed-IP Flood** | Wall time (50k unique IPs × 1 failure) | 0.137s (364,676 IPs/s) | 3.787s (13,203 IPs/s) | **27.6x faster / lower** |
-| **50k Spoofed-IP Flood** | Peak RSS (`VmHWM`) | 8.46 MiB | 69.57 MiB | **8.2x less RAM** |
-| **100-Ban Expiration (5s TTL)** | Userspace + child CPU during expiration | 0.0 ms | 630.0 ms | ∞ (0 ms) |
-| **Offline Regex (100k lines)** | `spritz test` vs `fail2ban-regex` (10k matches) | 0.054s (1,865,672 lines/s) | 2.474s (40,427 lines/s) | **46.1x higher** |
+| **Disk / Binary** | Binary vs package footprint | 3.28 MiB | 22.84 MiB | **7.0x smaller** |
+| **Container Image** | Minimal runtime Docker image | 13.96 MiB | 118.81 MiB | **8.5x smaller** |
+| **Cold Startup** | Median boot-to-ready (5 runs) | 14.03 ms | 188.87 ms | **13.5x faster / lower** |
+| **Idle Memory** | Steady RSS (`VmRSS`) | 3.28 MiB | 17.43 MiB | **5.3x less RAM** |
+| **Single-IP Ban Latency** | p50 detection → kernel `nft` (20 trials) | 11.13 ms | 153.42 ms | **13.8x faster / lower** |
+| **Single-IP Ban Latency** | p95 detection → kernel `nft` (20 trials) | 16.17 ms | 154.83 ms | **9.6x faster / lower** |
+| **100k Noise Ingestion** | Live throughput | 4,554,763 lines/s | 54,453 lines/s | **83.6x higher** |
+| **100k Noise Ingestion** | Wall time / Peak RSS | 0.022s / 3.62 MiB | 1.836s / 19.04 MiB | **83.5x faster / lower** |
+| **200-Ban Attack Burst** | Wall time (200 real `nft` bans + 5k scanners + 10k noise) | 0.021s (9335.0 bans/s) | 1.075s (186.1 bans/s) | **50.2x faster / lower** |
+| **200-Ban Attack Burst** | Total CPU (daemon + `nft` children) | 10 ms | 1200 ms | **120.0x faster / lower** |
+| **200-Ban Attack Burst** | Peak RSS (`VmHWM`) | 4.54 MiB | 25.64 MiB | **5.6x less RAM** |
+| **CLI Status (201 bans)** | Median `status` query latency (10 runs) | 4.58 ms | 42.36 ms | **9.2x faster / lower** |
+| **50k Spoofed-IP Flood** | Wall time (50k unique IPs × 1 failure) | 0.068s (735,331 IPs/s) | 2.299s (21,750 IPs/s) | **33.8x faster / lower** |
+| **50k Spoofed-IP Flood** | Peak RSS (`VmHWM`) | 9.30 MiB | 69.93 MiB | **7.5x less RAM** |
+| **100-Ban Expiration (5s TTL)** | Userspace + child CPU during expiration | 0.0 ms | 370.0 ms | ∞ (0 ms) |
+| **Offline Regex (100k lines)** | `spritz test` vs `fail2ban-regex` (10k matches) | 0.034s (2,985,075 lines/s) | 2.112s (47,358 lines/s) | **63.0x higher** |
 
 ---
 
 ## Detailed Breakdown
 
 ### 1. Startup & Idle Footprint
-- **`spritz`**: `2.44 MiB` stripped static-ish Rust binary, `13.49 ms` median cold start, `2.38 MiB` RSS (`2.37 MiB` PSS), `4` OS threads.
-- **`fail2ban`**: `22.84 MiB` installed package footprint (fail2ban + Python 3.11 + pyinotify), `223.58 ms` median cold start, `17.66 MiB` RSS (`14.99 MiB` PSS), `5` OS threads.
+- **`spritz`**: `3.28 MiB` stripped static-ish Rust binary, `14.03 ms` median cold start, `3.28 MiB` RSS (`3.27 MiB` PSS), `4` OS threads.
+- **`fail2ban`**: `22.84 MiB` installed package footprint (fail2ban + Python 3.11 + pyinotify), `188.87 ms` median cold start, `17.43 MiB` RSS (`14.90 MiB` PSS), `5` OS threads.
 
 ### 2. Single-IP Detection-to-Kernel-Ban Latency (20 live trials)
 Time from writing 3 matching auth-failure log lines until the attacker IP is actively enforced inside the Linux kernel `nftables` set:
-- **`spritz`**: min `6.7 ms`, p50 `10.76 ms`, mean `9.96 ms`, p95 `11.86 ms`, max `12.31 ms`.
-- **`fail2ban`**: min `154.72 ms`, p50 `156.7 ms`, mean `168.92 ms`, p95 `159.33 ms`, max `401.93 ms`.
+- **`spritz`**: min `7.64 ms`, p50 `11.13 ms`, mean `11.35 ms`, p95 `16.17 ms`, max `20.89 ms`.
+- **`fail2ban`**: min `151.5 ms`, p50 `153.42 ms`, mean `165.65 ms`, p95 `154.83 ms`, max `399.61 ms`.
 
 ### 3. High-Volume Noise Log Ingestion (100,000 non-matching lines + 1 sentinel ban)
-- **`spritz`**: `0.034s` (`2,965,863 lines/s`), daemon CPU `30.0 ms`, child CPU `0.0 ms`, peak RSS `2.89 MiB`.
-- **`fail2ban`**: `2.089s` (`47,879 lines/s`), daemon CPU `2090.0 ms`, child CPU `0.0 ms`, peak RSS `19.36 MiB`.
+- **`spritz`**: `0.022s` (`4,554,763 lines/s`), daemon CPU `10.0 ms`, child CPU `0.0 ms`, peak RSS `3.62 MiB`.
+- **`fail2ban`**: `1.836s` (`54,453 lines/s`), daemon CPU `1780.0 ms`, child CPU `0.0 ms`, peak RSS `19.04 MiB`.
 
 ### 4. Distributed Attack Burst (200 real `nftables` bans + 5,000 scanners + 10,000 noise lines)
-- **`spritz`**: `0.031s` (`6542.8 bans/s`), daemon CPU `10.0 ms`, child (`nft`) CPU `0.0 ms`, total CPU `10.0 ms`, peak RSS `3.72 MiB`, steady RSS `3.68 MiB`.
-- **`fail2ban`**: `2.248s` (`89.0 bans/s`), daemon CPU `1170.0 ms`, child (`sh`/`nft`) CPU `960.0 ms`, total CPU `2130.0 ms`, peak RSS `25.87 MiB`, steady RSS `25.87 MiB`.
+- **`spritz`**: `0.021s` (`9335.0 bans/s`), daemon CPU `10.0 ms`, child (`nft`) CPU `0.0 ms`, total CPU `10.0 ms`, peak RSS `4.54 MiB`, steady RSS `4.54 MiB`.
+- **`fail2ban`**: `1.075s` (`186.1 bans/s`), daemon CPU `700.0 ms`, child (`sh`/`nft`) CPU `500.0 ms`, total CPU `1200.0 ms`, peak RSS `25.64 MiB`, steady RSS `25.64 MiB`.
 - *Note*: `spritz` drains queued events and coalesces concurrent bans into atomic batched `nft -f -` transactions, amortizing Linux kernel `nf_tables` netlink commit overhead across bursts while preserving immediate single-IP flush latency.
 
 ### 5. High-Cardinality Spoofed-IP Flood (50,000 unique IPs × 1 failure + 1 sentinel ban)
 Tests memory bounding and tracking overhead under distributed botnet credential stuffing where IPs do not reach `max_retries`:
-- **`spritz`**: `0.137s` (`364,676 unique IPs/s`), daemon CPU `130.0 ms`, peak RSS `8.46 MiB`.
-- **`fail2ban`**: `3.787s` (`13,203 unique IPs/s`), daemon CPU `3300.0 ms`, peak RSS `69.57 MiB`.
+- **`spritz`**: `0.068s` (`735,331 unique IPs/s`), daemon CPU `60.0 ms`, peak RSS `9.30 MiB`.
+- **`fail2ban`**: `2.299s` (`21,750 unique IPs/s`), daemon CPU `2310.0 ms`, peak RSS `69.93 MiB`.
 
 ### 6. Ban Expiration Overhead (100 active bans × 5s TTL)
 Directly tests `spritz`'s core thesis — offloading ban expiration to the Linux kernel via `nftables` timeout sets:
-- **`spritz`**: drained in `5.01s` with **`0.0 ms` daemon CPU** and **`0.0 ms` child (`nft`) CPU** (zero userspace wakeups, zero `nft delete element` subprocesses).
-- **`fail2ban`**: drained in `5.13s` with **`180.0 ms` daemon CPU** and **`450.0 ms` child (`sh`/`nft`) CPU** (100 userspace unban timer wakeups + 100 `nft delete element` subprocesses + SQLite updates).
+- **`spritz`**: drained in `5.03s` with **`0.0 ms` daemon CPU** and **`0.0 ms` child (`nft`) CPU** (zero userspace wakeups, zero `nft delete element` subprocesses).
+- **`fail2ban`**: drained in `5.03s` with **`110.0 ms` daemon CPU** and **`260.0 ms` child (`sh`/`nft`) CPU** (100 userspace unban timer wakeups + 100 `nft delete element` subprocesses + SQLite updates).
 
 ### 7. Offline Regex Engine (`spritz test` vs `fail2ban-regex`, 100k lines / 10k matches)
-- **`spritz test`**: median `0.054s` (`1,865,672 lines/s`, runs: `[0.0536, 0.0535, 0.0536]`).
-- **`fail2ban-regex`**: median `2.474s` (`40,427 lines/s`, runs: `[2.4655, 2.4857, 2.4736]`).
+- **`spritz test`**: median `0.034s` (`2,985,075 lines/s`, runs: `[0.0316, 0.0335, 0.0336]`).
+- **`fail2ban-regex`**: median `2.112s` (`47,358 lines/s`, runs: `[2.114, 1.9997, 2.1116]`).

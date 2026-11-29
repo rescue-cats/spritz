@@ -18,7 +18,7 @@ ban_time = "1h"
 # ban_time_window = "24h"
 max_retries = 5
 max_tracked_ips = 65536
-max_line_bytes = 4096
+max_line_bytes = 16384
 # Daemon log format: "text" (default) or "json" (NDJSON on stderr)
 # log_format = "text"
 
@@ -98,7 +98,7 @@ max_retries = 5
 find_time = "5m"
 ban_time = "1h"
 fail_regex = [
-    '"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*".*"status":(?:403|404)(?:,|\}).*$',
+    '^\{[^{}]*"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*".*"status":(?:403|404)(?:,|\}).*$',
 ]
 
 # --- Postfix SASL auth failures ---
@@ -109,5 +109,5 @@ max_retries = 5
 find_time = "10m"
 ban_time = "1h"
 fail_regex = [
-    'warning: [^\s\[]+\[<HOST>\]: SASL (?:LOGIN|PLAIN|CRAM-MD5) authentication failed(?:[: ].*)?$',
+    '^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+postfix/smtpd\[\d+\]:\s+)?warning: [^\s\[]+\[<HOST>\]: SASL (?:LOGIN|PLAIN|CRAM-MD5) authentication failed(?:[: ].*)?$',
 ]

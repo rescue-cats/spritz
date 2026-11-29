@@ -308,6 +308,9 @@ order = [
     ("redos_and_binary_dos", "8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS"),
     ("ipv4_mapped_v6_evasion", "9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion"),
     ("nft_flush_recovery", "10. External `nftables` Ruleset Flush Survival"),
+    ("fifo_and_device_tailer_isolation", "11. Non-Regular Log File (FIFO & `/dev/zero`) Isolation"),
+    ("truncation_spoofing_and_oversized_evasion", "12. Truncation-`$` Spoofing & >4 KiB Web-Scanner Evasion"),
+    ("postfix_sasl_log_injection", "13. Postfix `non-SMTP command` Log-Injection IP Spoofing"),
 ]
 
 rb_pass = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")

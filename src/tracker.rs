@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::ip::IpKey;
@@ -311,8 +311,10 @@ impl FailureTracker {
     }
 
     fn compact_order(&mut self) {
-        self.order
-            .retain(|(k, ts)| self.hits.get(k).and_then(HitWindow::back) == Some(*ts));
+        let mut seen: HashSet<IpKey> = HashSet::with_capacity(self.hits.len());
+        self.order.retain(|(k, ts)| {
+            self.hits.get(k).and_then(HitWindow::back) == Some(*ts) && seen.insert(*k)
+        });
     }
 
     pub fn tracked_len(&self) -> usize {
@@ -541,8 +543,9 @@ impl EscalationTracker {
     }
 
     fn compact_order(&mut self) {
+        let mut seen: HashSet<IpKey> = HashSet::with_capacity(self.strikes.len());
         self.order
-            .retain(|(k, ts)| self.strikes.get(k).map(|(_, t)| *t) == Some(*ts));
+            .retain(|(k, ts)| self.strikes.get(k).map(|(_, t)| *t) == Some(*ts) && seen.insert(*k));
     }
 
     pub fn tracked_len(&self) -> usize {

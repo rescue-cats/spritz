@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-11-29T19:10:19Z",
+  "generated_at_utc": "2026-11-29T20:22:59Z",
   "environment": {
     "kernel": "6.17.0-40-generic",
     "arch": "x86_64",
@@ -64,8 +64,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 10.44,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 10.44 ms"
+        "recovery_ms": 12.25,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 12.25 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -82,6 +82,31 @@
           "203.0.113.88"
         ],
         "detail": "Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88"
+      },
+      "fifo_and_device_tailer_isolation": {
+        "status": "PROTECTED",
+        "started": true,
+        "daemon_alive": true,
+        "sibling_banned": true,
+        "detail": "Rejected FIFO + /dev/zero log targets without hanging and still banned sibling jail attacker 198.51.100.111"
+      },
+      "truncation_spoofing_and_oversized_evasion": {
+        "status": "PROTECTED",
+        "victim_banned": false,
+        "scanner_banned": true,
+        "banned_v4": [
+          "198.51.100.113"
+        ],
+        "detail": "Blocked 16 KiB truncation-$ spoof (victim 203.0.113.112 safe) and caught 8 KiB padded web scanner 198.51.100.113"
+      },
+      "postfix_sasl_log_injection": {
+        "status": "PROTECTED",
+        "victim_banned": false,
+        "real_attacker_banned": true,
+        "banned_v4": [
+          "198.51.100.114"
+        ],
+        "detail": "Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114"
       },
       "cross_service_and_established": {
         "status": "PROTECTED",
@@ -157,8 +182,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 730.93,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 730.93 ms"
+        "recovery_ms": 735.76,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 735.76 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -175,6 +200,32 @@
           "203.0.113.88"
         ],
         "detail": "Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88"
+      },
+      "fifo_and_device_tailer_isolation": {
+        "status": "VULNERABLE",
+        "started": false,
+        "daemon_alive": false,
+        "sibling_banned": false,
+        "detail": "STALLED/FAILED on non-regular log paths: started=False, alive=False, sibling_banned=False, err=Command '['/usr/bin/fail2ban-client', '-x', 'start']' timed out after 12 seconds"
+      },
+      "truncation_spoofing_and_oversized_evasion": {
+        "status": "PROTECTED",
+        "victim_banned": false,
+        "scanner_banned": true,
+        "banned_v4": [
+          "198.51.100.112",
+          "198.51.100.113"
+        ],
+        "detail": "Blocked 16 KiB truncation-$ spoof (victim 203.0.113.112 safe) and caught 8 KiB padded web scanner 198.51.100.113"
+      },
+      "postfix_sasl_log_injection": {
+        "status": "PROTECTED",
+        "victim_banned": false,
+        "real_attacker_banned": true,
+        "banned_v4": [
+          "198.51.100.114"
+        ],
+        "detail": "Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114"
       },
       "cross_service_and_established": {
         "status": "VULNERABLE",

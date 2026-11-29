@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as FmtWrite;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -83,6 +83,17 @@ impl NftClient {
 
     pub fn is_missing_table_or_set_error(err: &str) -> bool {
         err.contains("No such file or directory") || err.contains("does not exist")
+    }
+
+    /// Returns `true` when an `nft` error is systemic (e.g. missing table, missing `CAP_NET_ADMIN`,
+    /// spawn failure, or kernel set capacity exhaustion), so per-entry fallback retries would be
+    /// futile and would only stall the writer thread.
+    pub fn is_systemic_error(err: &str) -> bool {
+        Self::is_missing_table_or_set_error(err)
+            || err.contains("Operation not permitted")
+            || err.contains("Permission denied")
+            || err.contains("failed to spawn")
+            || err.contains("No space left on device")
     }
 
     pub fn table_name(&self) -> &str {
@@ -214,9 +225,9 @@ impl NftClient {
     /// Build a single atomic `nft -f -` script banning/refreshing multiple IPs in one kernel
     /// netlink transaction. Deduplicates repeated keys within the batch (keeping the latest entry)
     /// so every `add`/`delete` set-element list is valid under nftables >= 0.9.
-    pub fn build_ban_batch_script(
+    pub fn build_ban_batch_script<S: AsRef<str>>(
         &self,
-        bans: &[(IpKey, Duration, String)],
+        bans: &[(IpKey, Duration, S)],
     ) -> Result<String, String> {
         if bans.is_empty() {
             return Ok(String::new());
@@ -227,6 +238,7 @@ impl NftClient {
         let mut order: Vec<IpKey> = Vec::with_capacity(bans.len());
         let mut dedup: HashMap<IpKey, (Duration, &str)> = HashMap::with_capacity(bans.len());
         for (key, timeout, comment) in bans {
+            let comment = comment.as_ref();
             if key.is_unbannable_special() {
                 return Err(format!(
                     "refusing to ban special/non-routable address '{key}'"
@@ -236,12 +248,12 @@ impl NftClient {
             match dedup.get_mut(key) {
                 Some(existing) => {
                     if *timeout >= existing.0 {
-                        *existing = (*timeout, comment.as_str());
+                        *existing = (*timeout, comment);
                     }
                 }
                 None => {
                     order.push(*key);
-                    dedup.insert(*key, (*timeout, comment.as_str()));
+                    dedup.insert(*key, (*timeout, comment));
                 }
             }
         }
@@ -367,7 +379,7 @@ impl NftClient {
         self.apply_script(&script)
     }
 
-    pub fn ban_batch(&self, bans: &[(IpKey, Duration, String)]) -> Result<(), String> {
+    pub fn ban_batch<S: AsRef<str>>(&self, bans: &[(IpKey, Duration, S)]) -> Result<(), String> {
         if bans.is_empty() {
             return Ok(());
         }
@@ -406,30 +418,71 @@ impl NftClient {
         let mut child = Command::new(&self.nft_bin)
             .args(["-f", "-"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn '{}': {e}", self.nft_bin.display()))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(script.as_bytes()) {
-                // Ignore BrokenPipe so we still reap the child and surface nft's real stderr error.
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    return Err(format!("failed writing nft script to stdin: {e}"));
+        let stdin = child.stdin.take();
+        let mut stderr = child.stderr.take();
+        let mut stderr_buf = Vec::new();
+
+        // For scripts larger than half the Linux 64 KiB pipe buffer, stream stdin on a scoped
+        // thread while concurrently draining stderr so both processes can never pipe-deadlock.
+        let write_res: io::Result<()> = if script.len() > 32_768 {
+            std::thread::scope(|scope| {
+                let writer = stdin.map(|mut s| {
+                    scope.spawn(move || -> io::Result<()> {
+                        s.write_all(script.as_bytes())?;
+                        s.flush()
+                    })
+                });
+                if let Some(ref mut err_pipe) = stderr {
+                    let _ = err_pipe.read_to_end(&mut stderr_buf);
                 }
+                match writer {
+                    Some(handle) => match handle.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(io::Error::other("nft stdin writer thread panicked")),
+                    },
+                    None => Ok(()),
+                }
+            })
+        } else {
+            let res = if let Some(mut s) = stdin {
+                s.write_all(script.as_bytes())
+            } else {
+                Ok(())
+            };
+            if let Some(ref mut err_pipe) = stderr {
+                let _ = err_pipe.read_to_end(&mut stderr_buf);
+            }
+            res
+        };
+
+        // Always reap the child even when writing stdin failed, preventing zombie leaks.
+        let status = match child.wait() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on nft: {e}"));
+            }
+        };
+
+        if let Err(e) = write_res {
+            // Ignore BrokenPipe so we surface nft's real stderr error when nft exits early.
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                return Err(format!("failed writing nft script to stdin: {e}"));
             }
         }
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed waiting on nft: {e}"))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr_buf);
             return Err(format!(
                 "nft exited with {}: {}",
-                output.status,
-                stderr.trim()
+                status,
+                stderr_text.trim()
             ));
         }
         Ok(())
@@ -907,22 +960,22 @@ mod tests {
                 (
                     IpKey::V4("203.0.113.9".parse().unwrap()),
                     Duration::from_secs(600),
-                    "sshd".into(),
+                    "sshd",
                 ),
                 (
                     IpKey::V4("203.0.113.9".parse().unwrap()),
                     Duration::from_secs(60),
-                    "nginx".into(),
+                    "nginx",
                 ),
                 (
                     IpKey::V4("203.0.113.10".parse().unwrap()),
                     Duration::from_secs(300),
-                    "sshd".into(),
+                    "sshd",
                 ),
                 (
                     IpKey::from_ip("2001:db8:abcd:1234::5".parse().unwrap()),
                     Duration::from_secs(600),
-                    "sshd".into(),
+                    "sshd",
                 ),
             ])
             .unwrap();
@@ -1040,5 +1093,41 @@ mod tests {
         };
         assert!(format_prometheus_metrics(&missing)
             .contains("spritz_table_exists{table=\"spritz\"} 0\n"));
+    }
+
+    #[test]
+    fn apply_script_handles_large_stdin_and_stderr_without_pipe_deadlock() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let fake_nft = dir.path().join("fake-nft.sh");
+        // Write > 96 KiB to stderr BEFORE reading stdin, then fail: without concurrent stderr
+        // draining, a > 64 KiB stdin script would deadlock on Linux pipe buffers.
+        fs::write(
+            &fake_nft,
+            "#!/bin/sh\n\
+             head -c 100000 /dev/zero | tr '\\0' 'E' >&2\n\
+             cat >/dev/null\n\
+             echo 'Operation not permitted' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_nft, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = NftClient::new(&fake_nft, "spritz", false).unwrap();
+        let big_script = "add table inet spritz\n".repeat(6_000);
+        assert!(big_script.len() > 100_000);
+
+        let err = client.apply_script(&big_script).unwrap_err();
+        assert!(err.contains("Operation not permitted"));
+        assert!(NftClient::is_systemic_error(&err));
+        assert!(NftClient::is_systemic_error("Permission denied"));
+        assert!(NftClient::is_systemic_error("No space left on device"));
+        assert!(NftClient::is_systemic_error("failed to spawn '/nope'"));
+        assert!(!NftClient::is_systemic_error(
+            "syntax error, unexpected junk"
+        ));
     }
 }

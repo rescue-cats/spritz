@@ -38,7 +38,13 @@ FIND_TIME_SECS = 5
 SERVICES = [
     (
         "sshd",
-        r"Failed password for (?:invalid user )?\S+ from <HOST> port \d+ ssh2$",
+        [
+            r"Failed (?:password|publickey) for (?:invalid user )?.+ from <HOST> port \d+ ssh2$",
+            r"Invalid user .+ from <HOST> port \d+$",
+            r"Connection closed by (?:authenticating|invalid) user .+ <HOST> port \d+(?: \[preauth\])?$",
+            r"Disconnected from (?:authenticating|invalid) user .+ <HOST> port \d+(?: \[preauth\])?$",
+            r"maximum authentication attempts exceeded for (?:invalid user )?.+ from <HOST> port \d+ ssh2 \[preauth\]$",
+        ],
         "Nov 27 08:00:00 host sshd[1001]: Failed password for invalid user root from {ip} port 41234 ssh2\n",
         "Nov 27 08:00:00 host sshd[1002]: Accepted publickey for deploy from 198.51.100.250 port 50001 ssh2\n",
     ),
@@ -194,12 +200,14 @@ def write_config():
         "",
     ]
     for i, (name, regex, _, _) in enumerate(SERVICES):
+        patterns = regex if isinstance(regex, list) else [regex]
+        rendered = ", ".join(f"'{p}'" for p in patterns)
         lines.extend(
             [
                 f"[jails.{name}]",
                 "enabled = true",
                 f'log_path = "{log_path(i)}"',
-                f"fail_regex = ['{regex}']",
+                f"fail_regex = [{rendered}]",
                 "",
             ]
         )
