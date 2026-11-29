@@ -8,7 +8,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `include_default_ignores = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/sshd.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`.
 
-## Summary Matrix (`spritz`: 10/10 protected · `fail2ban`: 5/10 protected)
+## Summary Matrix (`spritz`: 13/13 protected · `fail2ban`: 7/13 protected)
 
 | Exploit / Attack Scenario | `spritz` | `fail2ban` (stock Debian) |
 |---|---|---|
@@ -22,6 +22,9 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 | 8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS | **PROTECTED** | **PROTECTED** |
 | 9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion | **PROTECTED** | **PROTECTED** |
 | 10. External `nftables` Ruleset Flush Survival | **PROTECTED** | **PROTECTED** |
+| 11. Non-Regular Log File (FIFO & `/dev/zero`) Isolation | **PROTECTED** | **VULNERABLE** |
+| 12. Truncation-`$` Spoofing & >4 KiB Web-Scanner Evasion | **PROTECTED** | **PROTECTED** |
+| 13. Postfix `non-SMTP command` Log-Injection IP Spoofing | **PROTECTED** | **PROTECTED** |
 
 ---
 
@@ -56,8 +59,8 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`fail2ban`** (**VULNERABLE**): BYPASS: failed to drop UDP 5353 (TCP 2222=True, TCP 8080=True, UDP 5353=False, est_8080=True)
 
 ### 8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS
-- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 10.44 ms
-- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 730.93 ms
+- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 12.25 ms
+- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 735.76 ms
 
 ### 9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion
 - **`spritz`** (**PROTECTED**): Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)
@@ -66,4 +69,16 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 ### 10. External `nftables` Ruleset Flush Survival
 - **`spritz`** (**PROTECTED**): Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88
 - **`fail2ban`** (**PROTECTED**): Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88
+
+### 11. Non-Regular Log File (FIFO & `/dev/zero`) Isolation
+- **`spritz`** (**PROTECTED**): Rejected FIFO + /dev/zero log targets without hanging and still banned sibling jail attacker 198.51.100.111
+- **`fail2ban`** (**VULNERABLE**): STALLED/FAILED on non-regular log paths: started=False, alive=False, sibling_banned=False, err=Command '['/usr/bin/fail2ban-client', '-x', 'start']' timed out after 12 seconds
+
+### 12. Truncation-`$` Spoofing & >4 KiB Web-Scanner Evasion
+- **`spritz`** (**PROTECTED**): Blocked 16 KiB truncation-$ spoof (victim 203.0.113.112 safe) and caught 8 KiB padded web scanner 198.51.100.113
+- **`fail2ban`** (**PROTECTED**): Blocked 16 KiB truncation-$ spoof (victim 203.0.113.112 safe) and caught 8 KiB padded web scanner 198.51.100.113
+
+### 13. Postfix `non-SMTP command` Log-Injection IP Spoofing
+- **`spritz`** (**PROTECTED**): Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114
+- **`fail2ban`** (**PROTECTED**): Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114
 
