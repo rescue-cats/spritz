@@ -19,16 +19,16 @@ Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` +
 
 | Workload | `spritz` | `fail2ban` | Difference |
 |---|---:|---:|---|
-| Binary / package footprint | 2.38 MiB | 22.84 MiB | **9.6x smaller** |
-| Cold startup (median) | 16.35 ms | 186.26 ms | **11.4x faster** |
-| Idle RAM (`VmRSS`) | 2.29 MiB | 17.39 MiB | **7.6x less RAM** |
-| Single-IP ban latency (p50) | 11.34 ms | 153.36 ms | **13.5x faster** |
-| 100k noise log ingestion | 3,272,629 lines/s | 53,518 lines/s | **61.1x faster** |
-| 200-ban attack burst (wall / CPU) | 0.026s / 10 ms | 1.050s / 1,180 ms | **39.6x faster / 118x less CPU** |
-| 50k spoofed-IP flood (wall / peak RSS) | 0.110s / 8.46 MiB | 3.805s / 68.89 MiB | **34.6x faster / 8.1x less RAM** |
-| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 420.0 ms | **Zero userspace CPU** |
-| Offline regex (100k lines, 10k matches) | 0.040s (2.52M lines/s) | 3.277s (30.5k lines/s) | **82.6x faster** |
-| Live 8-vector exploit suite | **8/8 protected** | **3/8 protected** | 4 vulnerable, 1 partial |
+| Binary / package footprint | 2.44 MiB | 22.84 MiB | **9.4x smaller** |
+| Cold startup (median) | 13.72 ms | 185.93 ms | **13.6x faster** |
+| Idle RAM (`VmRSS`) | 2.47 MiB | 17.48 MiB | **7.1x less RAM** |
+| Single-IP ban latency (p50) | 10.98 ms | 153.3 ms | **14.0x faster** |
+| 100k noise log ingestion | 4,318,326 lines/s | 53,816 lines/s | **80.2x faster** |
+| 200-ban attack burst (wall / CPU) | 0.027s / 10 ms | 0.991s / 1,090 ms | **36.6x faster / 109x less CPU** |
+| 50k spoofed-IP flood (wall / peak RSS) | 0.107s / 8.74 MiB | 2.525s / 70.68 MiB | **23.6x faster / 8.1x less RAM** |
+| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 340.0 ms | **Zero userspace CPU** |
+| Offline regex (100k lines, 10k matches) | 0.043s (2.34M lines/s) | 1.810s (55.2k lines/s) | **42.3x faster** |
+| Live 10-vector exploit suite | **10/10 protected** | **5/10 protected** | 4 vulnerable, 1 partial |
 
 ## Quick Start (Systemd)
 
@@ -65,8 +65,8 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/test-docker.sh                               # Release unit, exploit & live nftables E2E tests
 ./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
-./scripts/security-check-docker.sh                     # Live 8-vector security gate (8/8 protected)
-./scripts/security-compare-docker.sh                   # Live 8-vector comparison vs fail2ban
+./scripts/security-check-docker.sh                     # Live 10-vector security gate (10/10 protected)
+./scripts/security-compare-docker.sh                   # Live 10-vector comparison vs fail2ban
 ```
 
 ## License

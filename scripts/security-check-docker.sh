@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--out-dir <dir>]"
-      echo "  Runs the live 8-vector security & exploit check suite against spritz only."
+      echo "  Runs the live 10-vector security & exploit check suite against spritz only."
       echo "  Exits non-zero if any security vector is not PROTECTED."
       exit 0
       ;;
@@ -43,7 +43,7 @@ trap cleanup EXIT
 echo "==> [1/4] Building release spritz E2E Docker image..."
 docker build --target e2e --build-arg "SPRITZ_VERSION=${SPRITZ_VERSION:-}" -t "${SPRITZ_E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
 
-echo "==> [2/4] Running in-container live exploit suite (7 vectors) against spritz..."
+echo "==> [2/4] Running in-container live exploit suite (9 vectors) against spritz..."
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
   "${SPRITZ_E2E_IMAGE}" /security_compare.py spritz > "${TMP_RB_IN}"
@@ -202,7 +202,7 @@ PY
 
 docker rm -f "${NET_CONTAINER}" >/dev/null 2>&1 || true
 
-echo "==> [4/4] Writing security report and verifying 8/8 vectors are PROTECTED..."
+echo "==> [4/4] Writing security report and verifying 10/10 vectors are PROTECTED..."
 python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
 import json, platform, subprocess, sys
 from datetime import datetime, timezone
@@ -222,7 +222,9 @@ order = [
     ("shell_and_nft_injection", "5. Shell & `nftables` Syntax Injection via Logs"),
     ("ipv6_64_rotation_evasion", "6. IPv6 `/64` Host-Bit Rotation Evasion"),
     ("cross_service_and_established", "7. Cross-Service (TCP/UDP) & Established-Session Kill"),
-    ("redos_and_binary_dos", "8. ReDoS & 256 KiB Binary Garbage Log DoS"),
+    ("redos_and_binary_dos", "8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS"),
+    ("ipv4_mapped_v6_evasion", "9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion"),
+    ("nft_flush_recovery", "10. External `nftables` Ruleset Flush Survival"),
 ]
 
 passed = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")

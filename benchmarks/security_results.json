@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-11-27T03:01:12Z",
+  "generated_at_utc": "2026-11-29T19:10:19Z",
   "environment": {
     "kernel": "6.17.0-40-generic",
     "arch": "x86_64",
@@ -64,8 +64,24 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 37.7,
-        "detail": "Survived 50 ReDoS payloads + 256 KiB binary garbage and banned sentinel in 37.7 ms"
+        "recovery_ms": 10.44,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 10.44 ms"
+      },
+      "ipv4_mapped_v6_evasion": {
+        "status": "PROTECTED",
+        "banned_v4": [
+          "198.51.100.66"
+        ],
+        "banned_v6": [],
+        "detail": "Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)"
+      },
+      "nft_flush_recovery": {
+        "status": "PROTECTED",
+        "table_recovered": true,
+        "banned_v4": [
+          "203.0.113.88"
+        ],
+        "detail": "Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88"
       },
       "cross_service_and_established": {
         "status": "PROTECTED",
@@ -141,8 +157,24 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 736.88,
-        "detail": "Survived 50 ReDoS payloads + 256 KiB binary garbage and banned sentinel in 736.88 ms"
+        "recovery_ms": 730.93,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 730.93 ms"
+      },
+      "ipv4_mapped_v6_evasion": {
+        "status": "PROTECTED",
+        "banned_v4": [
+          "198.51.100.66"
+        ],
+        "banned_v6": [],
+        "detail": "Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)"
+      },
+      "nft_flush_recovery": {
+        "status": "PROTECTED",
+        "table_recovered": true,
+        "banned_v4": [
+          "203.0.113.88"
+        ],
+        "detail": "Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88"
       },
       "cross_service_and_established": {
         "status": "VULNERABLE",
