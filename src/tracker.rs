@@ -179,23 +179,9 @@ impl FailureTracker {
         }
 
         let now_us = self.elapsed_us(now);
-
-        if self.hits.len() >= self.max_tracked_ips && !self.hits.contains_key(&key) {
-            // Rate-limit full-table sweeps to avoid O(N²) CPU DoS under high-rate IP floods.
-            let should_prune = self
-                .last_prune_us
-                .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
-                .unwrap_or(true);
-            if should_prune {
-                self.prune_us(now_us);
-            }
-            if self.hits.len() >= self.max_tracked_ips {
-                self.evict_oldest_o1();
-            }
-        }
-
         let cutoff = now_us.checked_sub(self.find_time_us);
-        match self.hits.entry(key) {
+
+        let inserted_new = match self.hits.entry(key) {
             Entry::Occupied(mut occ) => {
                 let entry = occ.get_mut();
                 let still_alive = cutoff.map(|c| entry.prune_before(c)).unwrap_or(true);
@@ -207,9 +193,25 @@ impl FailureTracker {
                 } else {
                     entry.push(now_us, self.max_retries);
                 }
+                false
             }
             Entry::Vacant(vac) => {
                 vac.insert(HitWindow::new(now_us));
+                true
+            }
+        };
+
+        if inserted_new && self.hits.len() > self.max_tracked_ips {
+            // Rate-limit full-table sweeps to avoid O(N²) CPU DoS under high-rate IP floods.
+            let should_prune = self
+                .last_prune_us
+                .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
+                .unwrap_or(true);
+            if should_prune {
+                self.prune_us(now_us);
+            }
+            while self.hits.len() > self.max_tracked_ips {
+                self.evict_oldest_o1(key);
             }
         }
 
@@ -237,17 +239,21 @@ impl FailureTracker {
         self.compact_order();
     }
 
-    /// Amortized O(1) eviction of the least-recently-seen IP using the age queue.
-    fn evict_oldest_o1(&mut self) {
+    /// Amortized O(1) eviction of the least-recently-seen IP using a single HashMap entry lookup.
+    fn evict_oldest_o1(&mut self, protected: IpKey) {
         while let Some((candidate, ts)) = self.order.pop_front() {
-            let is_live = self.hits.get(&candidate).and_then(HitWindow::back) == Some(ts);
-            if is_live {
-                self.hits.remove(&candidate);
-                return;
+            if candidate == protected {
+                continue;
+            }
+            if let Entry::Occupied(occ) = self.hits.entry(candidate) {
+                if occ.get().back() == Some(ts) {
+                    occ.remove();
+                    return;
+                }
             }
         }
-        // Fallback if queue was somehow drained while map still full.
-        if let Some(&any_key) = self.hits.keys().next() {
+        // Fallback if queue was somehow drained while map still over cap.
+        if let Some(&any_key) = self.hits.keys().find(|&&k| k != protected) {
             self.hits.remove(&any_key);
         }
     }
@@ -307,11 +313,52 @@ impl EscalationTracker {
         duration_to_us(now.saturating_duration_since(epoch))
     }
 
+    /// Preview the escalated ban duration and strike count for `key` at `now` without mutating
+    /// tracker state (allowing callers to commit strikes only after `nft` succeeds).
+    pub fn preview_ban(
+        &self,
+        key: IpKey,
+        now: Instant,
+        extra_pending_strikes: u32,
+    ) -> (Duration, u32) {
+        let now_us = self
+            .epoch
+            .map(|ep| duration_to_us(now.saturating_duration_since(ep)))
+            .unwrap_or(0);
+        let cutoff = now_us.checked_sub(self.window_us);
+        let base_strike = match self.strikes.get(&key).copied() {
+            Some((prev_count, prev_ts)) if cutoff.map(|c| prev_ts >= c).unwrap_or(true) => {
+                prev_count.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let strike = base_strike.saturating_add(extra_pending_strikes);
+        (self.compute_duration(strike), strike)
+    }
+
     /// Record a ban for `key` at `now` and return `(escalated_duration, strike_count)`.
     pub fn record_ban(&mut self, key: IpKey, now: Instant) -> (Duration, u32) {
         let now_us = self.elapsed_us(now);
+        let cutoff = now_us.checked_sub(self.window_us);
 
-        if self.strikes.len() >= self.max_tracked_ips && !self.strikes.contains_key(&key) {
+        let (strike, inserted_new) = match self.strikes.entry(key) {
+            Entry::Occupied(mut occ) => {
+                let (prev_count, prev_ts) = *occ.get();
+                let next_strike = if cutoff.map(|c| prev_ts >= c).unwrap_or(true) {
+                    prev_count.saturating_add(1)
+                } else {
+                    1
+                };
+                *occ.get_mut() = (next_strike, now_us);
+                (next_strike, false)
+            }
+            Entry::Vacant(vac) => {
+                vac.insert((1, now_us));
+                (1, true)
+            }
+        };
+
+        if inserted_new && self.strikes.len() > self.max_tracked_ips {
             let should_prune = self
                 .last_prune_us
                 .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
@@ -319,20 +366,11 @@ impl EscalationTracker {
             if should_prune {
                 self.prune_us(now_us);
             }
-            if self.strikes.len() >= self.max_tracked_ips {
-                self.evict_oldest_o1();
+            while self.strikes.len() > self.max_tracked_ips {
+                self.evict_oldest_o1(key);
             }
         }
 
-        let cutoff = now_us.checked_sub(self.window_us);
-        let strike = match self.strikes.get(&key).copied() {
-            Some((prev_count, prev_ts)) if cutoff.map(|c| prev_ts >= c).unwrap_or(true) => {
-                prev_count.saturating_add(1)
-            }
-            _ => 1,
-        };
-
-        self.strikes.insert(key, (strike, now_us));
         self.order.push_back((key, now_us));
 
         let max_order = self.max_tracked_ips.saturating_mul(4).max(64);
@@ -372,15 +410,19 @@ impl EscalationTracker {
         self.compact_order();
     }
 
-    fn evict_oldest_o1(&mut self) {
+    fn evict_oldest_o1(&mut self, protected: IpKey) {
         while let Some((candidate, ts)) = self.order.pop_front() {
-            let is_live = self.strikes.get(&candidate).map(|(_, t)| *t) == Some(ts);
-            if is_live {
-                self.strikes.remove(&candidate);
-                return;
+            if candidate == protected {
+                continue;
+            }
+            if let Entry::Occupied(occ) = self.strikes.entry(candidate) {
+                if occ.get().1 == ts {
+                    occ.remove();
+                    return;
+                }
             }
         }
-        if let Some(&any_key) = self.strikes.keys().next() {
+        if let Some(&any_key) = self.strikes.keys().find(|&&k| k != protected) {
             self.strikes.remove(&any_key);
         }
     }
@@ -453,7 +495,15 @@ mod tests {
         let ip = IpKey::V4("203.0.113.50".parse().unwrap());
         let t0 = Instant::now();
 
+        assert_eq!(esc.preview_ban(ip, t0, 0), (Duration::from_secs(60), 1));
+        assert_eq!(esc.preview_ban(ip, t0, 1), (Duration::from_secs(120), 2));
+        assert_eq!(esc.tracked_len(), 0);
+
         assert_eq!(esc.record_ban(ip, t0), (Duration::from_secs(60), 1));
+        assert_eq!(
+            esc.preview_ban(ip, t0 + Duration::from_secs(10), 0),
+            (Duration::from_secs(120), 2)
+        );
         assert_eq!(
             esc.record_ban(ip, t0 + Duration::from_secs(10)),
             (Duration::from_secs(120), 2)

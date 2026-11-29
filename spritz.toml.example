@@ -74,9 +74,9 @@ max_retries = 5
 find_time = "10m"
 ban_time = "1h"
 fail_regex = [
-    'no user/password was provided for basic authentication, client: <HOST>, server: [^,]+, request: ',
-    'user ".*": password mismatch, client: <HOST>, server: [^,]+, request: ',
-    'user ".*" was not found in "[^"]*", client: <HOST>, server: [^,]+, request: ',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ no user/password was provided for basic authentication, client: <HOST>, server: [^,]+, request: .*$',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user ".*": password mismatch, client: <HOST>, server: [^,]+, request: .*$',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user ".*" was not found in "[^"]*", client: <HOST>, server: [^,]+, request: .*$',
 ]
 
 # --- Nginx Bot / Scanner 404 probes ---
@@ -98,7 +98,7 @@ max_retries = 5
 find_time = "5m"
 ban_time = "1h"
 fail_regex = [
-    '"request":\{"remote_ip":"<HOST>",[^}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*"[^}]*\}.*"status":(?:403|404)(?:,|\})',
+    '"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*".*"status":(?:403|404)(?:,|\}).*$',
 ]
 
 # --- Postfix SASL auth failures ---
