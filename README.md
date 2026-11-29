@@ -1,10 +1,18 @@
-# spritz
+<p align="center">
+  <img src="assets/logo.svg" alt="spritz logo" width="140" />
+</p>
 
-[![CI](https://github.com/rescue-cats/spritz/actions/workflows/ci.yml/badge.svg)](https://github.com/rescue-cats/spritz/actions/workflows/ci.yml)
-[![Release](https://github.com/rescue-cats/spritz/actions/workflows/release.yml/badge.svg)](https://github.com/rescue-cats/spritz/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">spritz</h1>
 
-Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux `nftables` timeout sets — zero database, zero timers, lockout-proof.
+<p align="center">
+  <a href="https://github.com/rescue-cats/spritz/actions/workflows/ci.yml"><img src="https://github.com/rescue-cats/spritz/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/rescue-cats/spritz/actions/workflows/release.yml"><img src="https://github.com/rescue-cats/spritz/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
+
+<p align="center">
+  Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux <code>nftables</code> timeout sets — zero database, zero timers, lockout-proof.
+</p>
 
 ## Highlights
 
