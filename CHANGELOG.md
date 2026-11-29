@@ -10,6 +10,7 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 ## [Unreleased]
 
 ### Added
+- Debian/Ubuntu `.deb` packaging (`amd64` & `arm64`, built with `dpkg-deb` via `scripts/package-deb.sh`) attached to GitHub Releases, plus automated GPG-signed APT repository publishing to GitHub Pages (`gh-pages`, `scripts/build-apt-repo.sh`) and end-to-end Docker verification (`scripts/test-deb-docker.sh`).
 - Optional `[global].jails_dir` drop-in directory support for loading per-service `*.toml` jail files (`[jails.<name>]` only, rejecting `[global]` tampering, duplicate jail names, and non-regular files like FIFOs/devices; live-reloaded on `SIGHUP`).
 - Configuration and operations guide in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md), including full `spritz.toml` reference, IPv6 `/64` semantics, `raw` prerouting behavior, `SIGHUP` reload semantics, Prometheus textfile collector setup, and SemVer stability contract.
 - Declared MSRV (`rust-version = "1.91"`) and package links in `Cargo.toml`.
