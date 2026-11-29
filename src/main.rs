@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,9 +11,10 @@ use spritz::config::{
     DEFAULT_NFT_BIN, DEFAULT_TABLE_NAME,
 };
 use spritz::daemon::run_daemon_with_options;
-use spritz::ip::{is_unbannable_special, IgnoreList, IpKey};
+use spritz::ip::{IgnoreList, IpKey};
 use spritz::matcher::{lint_fail_regexes, JailMatcher};
 use spritz::nft::{format_prometheus_metrics, NftClient};
+use spritz::source::{LineChunker, READ_BUF_BYTES};
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/spritz/spritz.toml";
 
@@ -470,12 +471,12 @@ fn run_test(
         ));
     }
 
-    let mut reader: Box<dyn BufRead> = if log_file == "-" {
-        Box::new(BufReader::new(io::stdin()))
+    let mut reader: Box<dyn Read> = if log_file == "-" {
+        Box::new(io::stdin())
     } else {
         let f = File::open(log_file)
             .map_err(|e| format!("failed to open log file '{log_file}': {e}"))?;
-        Box::new(BufReader::new(f))
+        Box::new(f)
     };
 
     let mut total_lines = 0usize;
@@ -483,31 +484,41 @@ fn run_test(
     let mut ignored_counts = vec![0usize; selected.len()];
     let mut unique_ips: Vec<BTreeSet<IpKey>> = vec![BTreeSet::new(); selected.len()];
 
-    let mut line_buf = String::with_capacity(512);
-    loop {
-        line_buf.clear();
-        let n = reader
-            .read_line(&mut line_buf)
-            .map_err(|e| format!("error reading input: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let line = line_buf.trim_end_matches(['\r', '\n']);
-        total_lines += 1;
-        for (idx, (jail, (matcher, scratch))) in selected.iter().zip(&mut matchers).enumerate() {
-            if let Some(raw_ip) = matcher.match_line_with_scratch(line, scratch) {
-                let key = IpKey::from_ip(raw_ip);
-                if is_unbannable_special(raw_ip)
-                    || key.is_unbannable_special()
-                    || jail.ignore_ips.contains_ip(raw_ip)
-                    || jail.ignore_ips.contains_key(key)
-                {
-                    ignored_counts[idx] += 1;
-                } else {
-                    matched_counts[idx] += 1;
-                    unique_ips[idx].insert(key);
+    let mut chunk = vec![0u8; READ_BUF_BYTES];
+    let mut chunker = LineChunker::default();
+    let mut process_batch = |batch: &str| {
+        for line in batch.split('\n').filter(|s| !s.is_empty()) {
+            total_lines += 1;
+            for (idx, (jail, (matcher, scratch))) in selected.iter().zip(&mut matchers).enumerate()
+            {
+                if let Some(raw_ip) = matcher.match_line_with_scratch(line, scratch) {
+                    let key = IpKey::from_ip(raw_ip);
+                    if key.is_unbannable_special() || jail.ignore_ips.contains_key(key) {
+                        ignored_counts[idx] += 1;
+                    } else {
+                        matched_counts[idx] += 1;
+                        unique_ips[idx].insert(key);
+                    }
                 }
             }
+        }
+    };
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if let Some(batch) = chunker.flush_partial() {
+                    process_batch(&batch);
+                }
+                break;
+            }
+            Ok(n) => {
+                if let Some(batch) = chunker.push_bytes(&chunk[..n]) {
+                    process_batch(&batch);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("error reading input: {e}")),
         }
     }
 

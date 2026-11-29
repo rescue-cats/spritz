@@ -66,7 +66,7 @@ RUN mkdir -p /out && \
     done
 
 # Minimal Alpine runtime image with nftables (runs the fully static musl binary)
-FROM alpine:3.20 AS runtime
+FROM alpine:3.24 AS runtime
 
 RUN apk add --no-cache nftables ca-certificates
 
