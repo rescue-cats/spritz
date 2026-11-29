@@ -11,7 +11,7 @@ Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux `
 - **Kernel-owned bans**: Active bans live in `nftables` O(1) timeout sets (`banned_v4` `/32`, `banned_v6` `/64`) with per-element and per-rule drop counters — no SQLite, no unban timers, no `tokio`, no C FFI.
 - **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop packets before `conntrack` (severing active TCP sessions and protecting containers), with loopback, link-local, `ignore_self` host IPs, `ignore_ips`, and `ignore_interfaces` enforced in both userspace and kernel `return` rules.
 - **Resilient & stateless**: Preserves active bans across restarts and `SIGHUP` reloads, auto-recovers `table inet spritz` if flushed externally, and offers opt-in zero-DB progressive ban escalation (`ban_time_multiplier`).
-- **Fast, safe log ingestion**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers and linear-time ReDoS-safe TOML regexes ([`spritz.toml.example`](spritz.toml.example)).
+- **Fast, safe log ingestion**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers and linear-time ReDoS-safe TOML regexes ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 
 ## Benchmarks (`spritz` vs `fail2ban`)
 
@@ -68,6 +68,13 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/security-check-docker.sh                     # Live 13-vector security gate (13/13 protected)
 ./scripts/security-compare-docker.sh                   # Live 13-vector comparison vs fail2ban
 ```
+
+## Documentation & Stability
+
+- **Configuration & Operations**: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (full `spritz.toml` reference, IPv6 `/64`, `raw` prerouting, `SIGHUP`, Prometheus & JSON schemas)
+- **Changelog**: [`CHANGELOG.md`](CHANGELOG.md)
+- **Security Policy**: [`SECURITY.md`](SECURITY.md)
+- **Versioning**: `spritz` is distributed as a standalone binary. Starting with `v1.0.0`, SemVer covers the CLI, `spritz.toml` schema, and machine-readable outputs (`--json`, `--prometheus`, `--log-format json`); internal Rust modules in `src/lib.rs` are not a public library API.
 
 ## License
 

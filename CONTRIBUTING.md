@@ -16,7 +16,7 @@ Thank you for your interest in contributing to `spritz`!
 ### Prerequisites
 
 - Docker (with Linux kernel `nftables` support for live E2E tests)
-- Rust stable toolchain (optional locally for `cargo fmt` and `cargo clippy`)
+- Rust stable toolchain (`>= 1.91`, optional locally for `cargo fmt` and `cargo clippy`)
 
 ### Running Checks
 
@@ -37,7 +37,7 @@ cargo clippy --all-targets --locked -- -D warnings
 
 ## Pull Requests
 
-1. Fork the repository and create a topic branch from `main`.
-2. Keep changes focused and include unit/integration tests (and exploit regression tests for any security-relevant change).
-3. Ensure `cargo fmt`, `cargo clippy --all-targets --locked -- -D warnings`, and `./scripts/test-docker.sh` all pass.
-4. Open a pull request describing the motivation, changes, and verification performed.
+1. Fork the repository and create a feature branch from `develop` (`feature/<short-description>`).
+2. Keep changes focused, include unit/integration tests (and exploit regression tests for any security-relevant change), and update [`CHANGELOG.md`](CHANGELOG.md) under `[Unreleased]`.
+3. Ensure `cargo fmt`, `cargo clippy --all-targets --locked -- -D warnings`, `./scripts/test-docker.sh`, and (for security-sensitive changes) `./scripts/security-check-docker.sh` all pass.
+4. Open a pull request against `develop` describing the motivation, changes, and verification performed.

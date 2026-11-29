@@ -92,7 +92,7 @@ jobs:
           # Smoke-test static musl binary inside Alpine (zero glibc)
           docker run --rm -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz:/usr/local/bin/spritz:ro" \
             -v "${PWD}/spritz.toml.example:/etc/spritz/spritz.toml:ro" \
-            alpine:3.20 /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
+            alpine:3.24 /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
 
       - name: Package release archives & checksums
         run: |
@@ -104,7 +104,9 @@ jobs:
             PKG_DIR="dist/spritz-${TAG}-${target}"
             mkdir -p "${PKG_DIR}"
             cp "dist/${target}/spritz" "${PKG_DIR}/spritz"
-            cp spritz.toml.example contrib/spritz.service LICENSE README.md "${PKG_DIR}/"
+            cp spritz.toml.example contrib/spritz.service LICENSE README.md CHANGELOG.md "${PKG_DIR}/"
+            mkdir -p "${PKG_DIR}/docs"
+            cp docs/CONFIGURATION.md "${PKG_DIR}/docs/"
             chmod 0755 "${PKG_DIR}/spritz"
 
             tar -C dist -czf "${STAGE}/spritz-${TAG}-${target}.tar.gz" "spritz-${TAG}-${target}"
