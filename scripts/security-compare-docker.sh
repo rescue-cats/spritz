@@ -305,7 +305,9 @@ order = [
     ("shell_and_nft_injection", "5. Shell & `nftables` Syntax Injection via Logs"),
     ("ipv6_64_rotation_evasion", "6. IPv6 `/64` Host-Bit Rotation Evasion"),
     ("cross_service_and_established", "7. Cross-Service (TCP/UDP) & Established-Session Kill"),
-    ("redos_and_binary_dos", "8. ReDoS & 256 KiB Binary Garbage Log DoS"),
+    ("redos_and_binary_dos", "8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS"),
+    ("ipv4_mapped_v6_evasion", "9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion"),
+    ("nft_flush_recovery", "10. External `nftables` Ruleset Flush Survival"),
 ]
 
 rb_pass = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")

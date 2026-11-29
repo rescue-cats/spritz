@@ -2,39 +2,64 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::config::{Config, JailConfig, LogFormat, LogSourceKind};
+use crate::config::{BanEscalation, Config, JailConfig, LogFormat, LogSourceKind};
 use crate::ip::{discover_local_interface_ips, IgnoreList, IpKey};
 use crate::logging::emit_json_log;
 pub use crate::logging::format_utc_rfc3339;
 use crate::matcher::{JailMatcher, MatchScratch};
 use crate::nft::NftClient;
 use crate::source::{
-    spawn_file_tailer_with_hub, spawn_journald_tailer_with_format, ChildRegistry, FileWatcherHub,
-    LogEvent,
+    spawn_journald_tailer_with_format, spawn_multiplexed_file_tailer, BufferPool, ChildRegistry,
+    FileSourceSpec, LogEvent, MultiplexedFileTailer,
 };
 use crate::tracker::{EscalationTracker, FailureTracker};
+
+const MAX_LINES_PER_BATCH: usize = 8192;
+const MAX_BANS_PER_BATCH: usize = 256;
+const NFT_RECOVER_COOLDOWN: Duration = Duration::from_secs(5);
 
 struct CompiledJail {
     config: JailConfig,
     matcher: JailMatcher,
     scratch: MatchScratch,
     tracker: FailureTracker,
+}
+
+#[derive(Debug, Clone)]
+struct WriterJailSpec {
+    name: Arc<str>,
+    ban_time: Duration,
+    escalation: Option<BanEscalation>,
+    max_tracked_ips: usize,
+}
+
+struct WriterJailState {
+    name: Arc<str>,
+    ban_time: Duration,
     escalation: Option<EscalationTracker>,
 }
 
-struct PendingBan {
+#[derive(Debug, Clone, Copy)]
+struct BanTrigger {
+    key: IpKey,
+    jail_idx: usize,
+    now: Instant,
+}
+
+struct PendingWriterBan {
     key: IpKey,
     ban_time: Duration,
     strike: u32,
     jail_idx: usize,
-    jail_name: String,
+    jail_name: Arc<str>,
+    now: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -49,20 +74,499 @@ enum SourceKey {
 struct ActiveTailers {
     stop: Arc<AtomicBool>,
     children: Arc<ChildRegistry>,
-    watcher_hub: Arc<FileWatcherHub>,
-    rx: mpsc::Receiver<LogEvent>,
-    handles: Vec<JoinHandle<()>>,
+    file_tailer: Option<MultiplexedFileTailer>,
+    pool: BufferPool,
+    rx: Receiver<LogEvent>,
+    journal_handles: Vec<JoinHandle<()>>,
 }
 
 impl ActiveTailers {
     fn shutdown(self) {
         self.stop.store(true, Ordering::Relaxed);
         self.children.kill_all();
-        self.watcher_hub.wake_all();
-        drop(self.rx);
-        for h in self.handles {
+        if let Some(ft) = self.file_tailer {
+            ft.wake_for_shutdown();
+            drop(self.rx);
+            ft.join();
+        } else {
+            drop(self.rx);
+        }
+        for h in self.journal_handles {
             let _ = h.join();
         }
+    }
+}
+
+enum NftCommand {
+    BanBatch(Vec<BanTrigger>),
+    PruneEscalations(Instant),
+    RefreshWhitelists {
+        ignores: IgnoreList,
+        ack: SyncSender<Result<(), String>>,
+    },
+    Reload {
+        nft: NftClient,
+        ignores: IgnoreList,
+        ignore_interfaces: Vec<String>,
+        log_format: LogFormat,
+        full_init: bool,
+        new_jails: Vec<WriterJailSpec>,
+        now: Instant,
+        ack: SyncSender<Result<(), String>>,
+    },
+}
+
+struct NftWriterHandle {
+    tx: Option<SyncSender<NftCommand>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl NftWriterHandle {
+    fn spawn(
+        nft: NftClient,
+        global_ignores: IgnoreList,
+        ignore_interfaces: Vec<String>,
+        log_format: LogFormat,
+        jail_specs: Vec<WriterJailSpec>,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<NftCommand>(32);
+        let handle = thread::Builder::new()
+            .name("nft-writer".to_string())
+            .spawn(move || {
+                run_nft_writer(
+                    rx,
+                    nft,
+                    global_ignores,
+                    ignore_interfaces,
+                    log_format,
+                    jail_specs,
+                );
+            })
+            .expect("failed to spawn nft writer thread");
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn send_bans(&self, batch: Vec<BanTrigger>) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(NftCommand::BanBatch(batch));
+        }
+    }
+
+    fn send_prune(&self, now: Instant) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(NftCommand::PruneEscalations(now));
+        }
+    }
+
+    fn refresh_whitelists(&self, ignores: IgnoreList) -> Result<(), String> {
+        let Some(ref tx) = self.tx else {
+            return Err("nft writer thread is not running".into());
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(NftCommand::RefreshWhitelists {
+            ignores,
+            ack: ack_tx,
+        })
+        .map_err(|_| "nft writer channel closed".to_string())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "nft writer exited before acknowledging whitelist refresh".to_string())?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reload(
+        &self,
+        nft: NftClient,
+        ignores: IgnoreList,
+        ignore_interfaces: Vec<String>,
+        log_format: LogFormat,
+        full_init: bool,
+        new_jails: Vec<WriterJailSpec>,
+        now: Instant,
+    ) -> Result<(), String> {
+        let Some(ref tx) = self.tx else {
+            return Err("nft writer thread is not running".into());
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(NftCommand::Reload {
+            nft,
+            ignores,
+            ignore_interfaces,
+            log_format,
+            full_init,
+            new_jails,
+            now,
+            ack: ack_tx,
+        })
+        .map_err(|_| "nft writer channel closed".to_string())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "nft writer exited before acknowledging reload".to_string())?
+    }
+
+    fn shutdown(mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn build_writer_jails(
+    specs: Vec<WriterJailSpec>,
+    prev_jails: &mut Vec<WriterJailState>,
+    now: Instant,
+) -> Vec<WriterJailState> {
+    let mut prev_escalations: HashMap<Arc<str>, EscalationTracker> = HashMap::new();
+    for old in prev_jails.drain(..) {
+        if let Some(esc) = old.escalation {
+            prev_escalations.insert(old.name, esc);
+        }
+    }
+
+    specs
+        .into_iter()
+        .map(|spec| {
+            let escalation = spec.escalation.map(|esc_cfg| {
+                if let Some(mut existing) = prev_escalations.remove(&spec.name) {
+                    existing.reconfigure(
+                        spec.ban_time,
+                        esc_cfg.multiplier,
+                        esc_cfg.max_ban_time,
+                        esc_cfg.window,
+                        spec.max_tracked_ips,
+                        now,
+                    );
+                    existing
+                } else {
+                    EscalationTracker::new(
+                        spec.ban_time,
+                        esc_cfg.multiplier,
+                        esc_cfg.max_ban_time,
+                        esc_cfg.window,
+                        spec.max_tracked_ips,
+                    )
+                }
+            });
+            WriterJailState {
+                name: spec.name,
+                ban_time: spec.ban_time,
+                escalation,
+            }
+        })
+        .collect()
+}
+
+fn run_nft_writer(
+    rx: Receiver<NftCommand>,
+    mut nft: NftClient,
+    mut global_ignores: IgnoreList,
+    mut ignore_interfaces: Vec<String>,
+    mut log_format: LogFormat,
+    initial_specs: Vec<WriterJailSpec>,
+) {
+    let mut empty = Vec::new();
+    let mut jails = build_writer_jails(initial_specs, &mut empty, Instant::now());
+    let mut last_nft_recover: Option<Instant> = None;
+    let mut deferred_cmd: Option<NftCommand> = None;
+    let mut triggers: Vec<BanTrigger> = Vec::new();
+    let mut pending_bans: Vec<PendingWriterBan> = Vec::new();
+    let mut nft_batch: Vec<(IpKey, Duration, String)> = Vec::new();
+
+    loop {
+        let cmd = match deferred_cmd.take() {
+            Some(c) => c,
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+
+        match cmd {
+            NftCommand::BanBatch(first_batch) => {
+                triggers.clear();
+                triggers.extend(first_batch);
+
+                // Coalesce any additional ban batches that queued up while `nft` was committing
+                // the previous transaction, stopping before any non-ban control command so FIFO
+                // ordering with Reload / RefreshWhitelists is strictly preserved.
+                while triggers.len() < MAX_BANS_PER_BATCH {
+                    match rx.try_recv() {
+                        Ok(NftCommand::BanBatch(more)) => triggers.extend(more),
+                        Ok(other) => {
+                            deferred_cmd = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                apply_ban_triggers(
+                    &triggers,
+                    &mut jails,
+                    &nft,
+                    &global_ignores,
+                    &ignore_interfaces,
+                    log_format,
+                    &mut last_nft_recover,
+                    &mut pending_bans,
+                    &mut nft_batch,
+                );
+            }
+            NftCommand::PruneEscalations(now) => {
+                for jail in &mut jails {
+                    if let Some(ref mut esc) = jail.escalation {
+                        esc.prune(now);
+                    }
+                }
+            }
+            NftCommand::RefreshWhitelists { ignores, ack } => {
+                let res = match nft.refresh_whitelists(&ignores) {
+                    Ok(()) => {
+                        global_ignores = ignores;
+                        Ok(())
+                    }
+                    Err(e) if NftClient::is_missing_table_or_set_error(&e) => {
+                        match nft.init_with_interfaces(&ignores, &ignore_interfaces) {
+                            Ok(()) => {
+                                global_ignores = ignores;
+                                Ok(())
+                            }
+                            Err(re) => Err(re),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = ack.send(res);
+            }
+            NftCommand::Reload {
+                nft: new_nft,
+                ignores: new_ignores,
+                ignore_interfaces: new_ifaces,
+                log_format: new_log_format,
+                full_init,
+                new_jails,
+                now,
+                ack,
+            } => {
+                let apply_res = if full_init {
+                    new_nft.init_with_interfaces(&new_ignores, &new_ifaces)
+                } else {
+                    // Preserve prerouting chain rule counters when ignore_interfaces did not change;
+                    // automatically fall back to full init if the table was deleted externally.
+                    match new_nft.refresh_whitelists(&new_ignores) {
+                        Ok(()) => Ok(()),
+                        Err(e) if NftClient::is_missing_table_or_set_error(&e) => {
+                            new_nft.init_with_interfaces(&new_ignores, &new_ifaces)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                match apply_res {
+                    Ok(()) => {
+                        nft = new_nft;
+                        global_ignores = new_ignores;
+                        ignore_interfaces = new_ifaces;
+                        log_format = new_log_format;
+                        jails = build_writer_jails(new_jails, &mut jails, now);
+                        let _ = ack.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = ack.send(Err(e));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ban_triggers(
+    triggers: &[BanTrigger],
+    jails: &mut [WriterJailState],
+    nft: &NftClient,
+    global_ignores: &IgnoreList,
+    ignore_interfaces: &[String],
+    log_format: LogFormat,
+    last_nft_recover: &mut Option<Instant>,
+    pending_bans: &mut Vec<PendingWriterBan>,
+    nft_batch: &mut Vec<(IpKey, Duration, String)>,
+) {
+    pending_bans.clear();
+    for trig in triggers {
+        let Some(jail) = jails.get(trig.jail_idx) else {
+            continue;
+        };
+        let (ban_time, strike) = match jail.escalation.as_ref() {
+            Some(esc) => {
+                let extra_pending = pending_bans
+                    .iter()
+                    .filter(|pb| pb.jail_idx == trig.jail_idx && pb.key == trig.key)
+                    .count() as u32;
+                esc.preview_ban(trig.key, trig.now, extra_pending)
+            }
+            None => (jail.ban_time, 1),
+        };
+        pending_bans.push(PendingWriterBan {
+            key: trig.key,
+            ban_time,
+            strike,
+            jail_idx: trig.jail_idx,
+            jail_name: Arc::clone(&jail.name),
+            now: trig.now,
+        });
+    }
+
+    if pending_bans.is_empty() {
+        return;
+    }
+
+    nft_batch.clear();
+    nft_batch.extend(
+        pending_bans
+            .iter()
+            .map(|pb| (pb.key, pb.ban_time, pb.jail_name.to_string())),
+    );
+
+    let mut batch_res = nft.ban_batch(nft_batch);
+
+    // Self-healing recovery: if an external tool (e.g. `systemctl restart nftables`, `ufw`,
+    // `firewalld`, or `spritz teardown`) removed `table inet <name>`, rebuild the table/sets/rules
+    // once per cooldown and retry the batch atomically.
+    if let Err(ref err) = batch_res {
+        if NftClient::is_missing_table_or_set_error(err)
+            && last_nft_recover
+                .map(|t| t.elapsed() >= NFT_RECOVER_COOLDOWN)
+                .unwrap_or(true)
+        {
+            *last_nft_recover = Some(Instant::now());
+            match log_format {
+                LogFormat::Text => eprintln!(
+                    "[spritz] warn: nftables table 'inet {}' missing ({err}); re-initializing",
+                    nft.table_name()
+                ),
+                LogFormat::Json => emit_json_log(
+                    "warn",
+                    "nft_table_missing",
+                    json!({ "table": nft.table_name(), "error": err }),
+                ),
+            }
+            match nft.init_with_interfaces(global_ignores, ignore_interfaces) {
+                Ok(()) => {
+                    match log_format {
+                        LogFormat::Text => eprintln!(
+                            "[spritz] recovered nftables table 'inet {}'",
+                            nft.table_name()
+                        ),
+                        LogFormat::Json => emit_json_log(
+                            "info",
+                            "nft_table_recovered",
+                            json!({ "table": nft.table_name() }),
+                        ),
+                    }
+                    batch_res = nft.ban_batch(nft_batch);
+                }
+                Err(re) => match log_format {
+                    LogFormat::Text => eprintln!(
+                        "[spritz] ERROR failed to recover nftables table 'inet {}': {re}",
+                        nft.table_name()
+                    ),
+                    LogFormat::Json => emit_json_log(
+                        "error",
+                        "nft_table_recover_error",
+                        json!({ "table": nft.table_name(), "error": re }),
+                    ),
+                },
+            }
+        }
+    }
+
+    match batch_res {
+        Ok(()) => {
+            for pb in pending_bans.iter() {
+                commit_and_log_ban(pb, jails, log_format);
+            }
+        }
+        Err(e) => {
+            match log_format {
+                LogFormat::Text => eprintln!(
+                    "[spritz] ERROR failed to apply ban batch ({} entries): {e}",
+                    pending_bans.len()
+                ),
+                LogFormat::Json => emit_json_log(
+                    "error",
+                    "ban_batch_error",
+                    json!({ "count": pending_bans.len(), "error": e }),
+                ),
+            }
+            // Skip per-entry fallback if the table/set itself is missing so we don't spawn up to
+            // 256 doomed subprocesses during recovery cooldown.
+            if pending_bans.len() > 1 && !NftClient::is_missing_table_or_set_error(&e) {
+                for pb in pending_bans.iter() {
+                    match nft.ban(pb.key, pb.ban_time, &pb.jail_name) {
+                        Ok(()) => commit_and_log_ban(pb, jails, log_format),
+                        Err(ie) => match log_format {
+                            LogFormat::Text => eprintln!(
+                                "[spritz] ERROR failed to ban ip={} jail={}: {ie}",
+                                pb.key, pb.jail_name
+                            ),
+                            LogFormat::Json => emit_json_log(
+                                "error",
+                                "ban_error",
+                                json!({
+                                    "ip": pb.key.to_string(),
+                                    "jail": pb.jail_name.as_ref(),
+                                    "error": ie,
+                                }),
+                            ),
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn commit_and_log_ban(pb: &PendingWriterBan, jails: &mut [WriterJailState], log_format: LogFormat) {
+    let (ban_time, strike) = match jails
+        .get_mut(pb.jail_idx)
+        .and_then(|j| j.escalation.as_mut())
+    {
+        Some(esc) => esc.record_ban(pb.key, pb.now),
+        None => (pb.ban_time, pb.strike),
+    };
+    match log_format {
+        LogFormat::Text => {
+            if strike > 1 {
+                eprintln!(
+                    "[spritz] BAN jail={} ip={} timeout={}s strike={}",
+                    pb.jail_name,
+                    pb.key,
+                    ban_time.as_secs(),
+                    strike
+                );
+            } else {
+                eprintln!(
+                    "[spritz] BAN jail={} ip={} timeout={}s",
+                    pb.jail_name,
+                    pb.key,
+                    ban_time.as_secs()
+                );
+            }
+        }
+        LogFormat::Json => emit_json_log(
+            "info",
+            "ban",
+            json!({
+                "jail": pb.jail_name.as_ref(),
+                "ip": pb.key.to_string(),
+                "timeout_secs": ban_time.as_secs(),
+                "strike": strike,
+            }),
+        ),
     }
 }
 
@@ -89,6 +593,7 @@ pub fn run_daemon_with_options(
 
 struct CompiledRuntime {
     jails: Vec<CompiledJail>,
+    writer_jails: Vec<WriterJailSpec>,
     sources: Vec<SourceKey>,
     source_subscribers: Vec<Vec<usize>>,
 }
@@ -99,6 +604,7 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
     }
 
     let mut compiled_jails = Vec::with_capacity(config.jails.len());
+    let mut writer_jails = Vec::with_capacity(config.jails.len());
     let mut source_map: HashMap<SourceKey, usize> = HashMap::new();
     let mut sources: Vec<SourceKey> = Vec::new();
     let mut source_subscribers: Vec<Vec<usize>> = Vec::new();
@@ -115,22 +621,18 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
             jail_cfg.max_retries,
             jail_cfg.max_tracked_ips,
         );
-        let escalation = jail_cfg.escalation.map(|esc| {
-            EscalationTracker::new(
-                jail_cfg.ban_time,
-                esc.multiplier,
-                esc.max_ban_time,
-                esc.window,
-                jail_cfg.max_tracked_ips,
-            )
-        });
         let jail_idx = compiled_jails.len();
         compiled_jails.push(CompiledJail {
             config: jail_cfg.clone(),
             matcher,
             scratch,
             tracker,
-            escalation,
+        });
+        writer_jails.push(WriterJailSpec {
+            name: Arc::from(jail_cfg.name.as_str()),
+            ban_time: jail_cfg.ban_time,
+            escalation: jail_cfg.escalation,
+            max_tracked_ips: jail_cfg.max_tracked_ips,
         });
 
         let key = match &jail_cfg.source {
@@ -158,38 +660,59 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
 
     Ok(CompiledRuntime {
         jails: compiled_jails,
+        writer_jails,
         sources,
         source_subscribers,
     })
 }
 
+fn carry_over_failure_trackers(
+    old_jails: Vec<CompiledJail>,
+    new_jails: &mut [CompiledJail],
+    now: Instant,
+) {
+    let mut old_map: HashMap<String, FailureTracker> = old_jails
+        .into_iter()
+        .map(|j| (j.config.name, j.tracker))
+        .collect();
+    for jail in new_jails.iter_mut() {
+        if let Some(mut prev) = old_map.remove(&jail.config.name) {
+            prev.reconfigure(
+                jail.config.find_time,
+                jail.config.max_retries,
+                jail.config.max_tracked_ips,
+                now,
+            );
+            jail.tracker = prev;
+        }
+    }
+}
+
 fn spawn_tailers(config: &Config, sources: Vec<SourceKey>, log_format: LogFormat) -> ActiveTailers {
     let stop = Arc::new(AtomicBool::new(false));
     let children = Arc::new(ChildRegistry::default());
-    let watcher_hub = FileWatcherHub::new();
     // Each LogEvent carries up to a 64 KiB line-framed chunk, so 32 slots bounds in-flight RAM
     // to ~2 MiB while still holding ~25,000 lines during bursts.
     let (tx, rx) = mpsc::sync_channel::<LogEvent>(32);
-    let mut handles = Vec::with_capacity(sources.len());
+    let pool = BufferPool::new(32);
+
+    let mut file_specs: Vec<FileSourceSpec> = Vec::new();
+    let mut journal_handles: Vec<JoinHandle<()>> = Vec::new();
 
     for (source_id, source_key) in sources.into_iter().enumerate() {
         match source_key {
             SourceKey::File(path) => {
-                handles.push(spawn_file_tailer_with_hub(
+                file_specs.push(FileSourceSpec {
                     source_id,
                     path,
-                    true,
-                    tx.clone(),
-                    Arc::clone(&stop),
-                    Arc::clone(&watcher_hub),
-                    log_format,
-                ));
+                    start_at_end: true,
+                });
             }
             SourceKey::Journald {
                 units,
                 syslog_identifier,
             } => {
-                handles.push(spawn_journald_tailer_with_format(
+                journal_handles.push(spawn_journald_tailer_with_format(
                     source_id,
                     config.journalctl_bin.clone(),
                     units,
@@ -198,18 +721,32 @@ fn spawn_tailers(config: &Config, sources: Vec<SourceKey>, log_format: LogFormat
                     Arc::clone(&stop),
                     Arc::clone(&children),
                     log_format,
+                    Some(pool.clone()),
                 ));
             }
         }
     }
+
+    let file_tailer = if file_specs.is_empty() {
+        None
+    } else {
+        Some(spawn_multiplexed_file_tailer(
+            file_specs,
+            tx.clone(),
+            Arc::clone(&stop),
+            log_format,
+            Some(pool.clone()),
+        ))
+    };
     drop(tx);
 
     ActiveTailers {
         stop,
         children,
-        watcher_hub,
+        file_tailer,
+        pool,
         rx,
-        handles,
+        journal_handles,
     }
 }
 
@@ -221,13 +758,14 @@ fn run_daemon_inner(
 ) -> Result<(), String> {
     let CompiledRuntime {
         jails: mut compiled_jails,
+        writer_jails: initial_writer_jails,
         sources: initial_sources,
         mut source_subscribers,
     } = compile_jails_and_sources(initial_config)?;
     let mut active_cfg = initial_config.clone();
     let mut log_format = log_format_override.unwrap_or(active_cfg.log_format);
 
-    let mut nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.table_name, dry_run)?
+    let nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.table_name, dry_run)?
         .with_log_format(log_format);
     nft.init_with_interfaces(&active_cfg.global_ignores, &active_cfg.ignore_interfaces)?;
     match log_format {
@@ -258,14 +796,17 @@ fn run_daemon_inner(
     signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&reload_requested))
         .map_err(|e| format!("failed to register SIGHUP handler: {e}"))?;
 
+    let nft_writer = NftWriterHandle::spawn(
+        nft,
+        active_cfg.global_ignores.clone(),
+        active_cfg.ignore_interfaces.clone(),
+        log_format,
+        initial_writer_jails,
+    );
     let mut tailers = spawn_tailers(&active_cfg, initial_sources, log_format);
 
     let mut last_prune = Instant::now();
     let prune_interval = Duration::from_secs(60);
-
-    // Rate-limit automatic nftables table self-healing if an external tool flushes the ruleset.
-    let mut last_nft_recover: Option<Instant> = None;
-    const NFT_RECOVER_COOLDOWN: Duration = Duration::from_secs(5);
 
     // Only read /proc/net/* periodically when the user explicitly opted into ignore_self_refresh.
     let mut last_local_ips: Vec<IpAddr> =
@@ -276,62 +817,80 @@ fn run_daemon_inner(
         };
     let mut last_self_refresh = Instant::now();
 
-    const MAX_LINES_PER_BATCH: usize = 8192;
-    const MAX_BANS_PER_BATCH: usize = 256;
-    let mut pending_bans: Vec<PendingBan> = Vec::new();
-    let mut nft_batch: Vec<(IpKey, Duration, String)> = Vec::new();
-
     while !shutdown.load(Ordering::Relaxed) {
         if reload_requested.swap(false, Ordering::AcqRel) {
             if let Some(path) = config_path {
-                match reload_configuration(path, &active_cfg, dry_run, log_format_override) {
-                    Ok(ReloadOutcome {
+                let now = Instant::now();
+                match prepare_reload(path, &active_cfg, dry_run, log_format_override) {
+                    Ok(ReloadPlan {
                         config: new_cfg,
                         nft: new_nft,
                         log_format: new_log_format,
+                        full_init,
                         runtime:
                             CompiledRuntime {
-                                jails: new_jails,
+                                jails: mut new_jails,
+                                writer_jails: new_writer_jails,
                                 sources: new_sources,
                                 source_subscribers: new_subs,
                             },
-                    }) => {
-                        tailers.shutdown();
-                        log_format = new_log_format;
-                        tailers = spawn_tailers(&new_cfg, new_sources, log_format);
-                        active_cfg = new_cfg;
-                        nft = new_nft;
-                        compiled_jails = new_jails;
-                        source_subscribers = new_subs;
-                        last_local_ips =
-                            if active_cfg.ignore_self && active_cfg.ignore_self_refresh.is_some() {
+                    }) => match nft_writer.reload(
+                        new_nft,
+                        new_cfg.global_ignores.clone(),
+                        new_cfg.ignore_interfaces.clone(),
+                        new_log_format,
+                        full_init,
+                        new_writer_jails,
+                        now,
+                    ) {
+                        Ok(()) => {
+                            let old_jails = std::mem::take(&mut compiled_jails);
+                            carry_over_failure_trackers(old_jails, &mut new_jails, now);
+                            tailers.shutdown();
+                            log_format = new_log_format;
+                            tailers = spawn_tailers(&new_cfg, new_sources, log_format);
+                            active_cfg = new_cfg;
+                            compiled_jails = new_jails;
+                            source_subscribers = new_subs;
+                            last_local_ips = if active_cfg.ignore_self
+                                && active_cfg.ignore_self_refresh.is_some()
+                            {
                                 discover_local_interface_ips()
                             } else {
                                 Vec::new()
                             };
-                        last_self_refresh = Instant::now();
-                        match log_format {
-                            LogFormat::Text => eprintln!(
-                                "[spritz] reloaded config from '{}' (jails={}, whitelisted_v4={}, whitelisted_v6={}, ignore_interfaces={})",
-                                path.display(),
-                                active_cfg.jails.len(),
-                                active_cfg.global_ignores.v4_cidrs().len(),
-                                active_cfg.global_ignores.v6_cidrs().len(),
-                                active_cfg.ignore_interfaces.len()
-                            ),
-                            LogFormat::Json => emit_json_log(
-                                "info",
-                                "reload",
-                                json!({
-                                    "config_path": path.display().to_string(),
-                                    "jails": active_cfg.jails.len(),
-                                    "whitelisted_v4": active_cfg.global_ignores.v4_cidrs().len(),
-                                    "whitelisted_v6": active_cfg.global_ignores.v6_cidrs().len(),
-                                    "ignore_interfaces": active_cfg.ignore_interfaces.len(),
-                                }),
-                            ),
+                            last_self_refresh = Instant::now();
+                            match log_format {
+                                LogFormat::Text => eprintln!(
+                                    "[spritz] reloaded config from '{}' (jails={}, whitelisted_v4={}, whitelisted_v6={}, ignore_interfaces={})",
+                                    path.display(),
+                                    active_cfg.jails.len(),
+                                    active_cfg.global_ignores.v4_cidrs().len(),
+                                    active_cfg.global_ignores.v6_cidrs().len(),
+                                    active_cfg.ignore_interfaces.len()
+                                ),
+                                LogFormat::Json => emit_json_log(
+                                    "info",
+                                    "reload",
+                                    json!({
+                                        "config_path": path.display().to_string(),
+                                        "jails": active_cfg.jails.len(),
+                                        "whitelisted_v4": active_cfg.global_ignores.v4_cidrs().len(),
+                                        "whitelisted_v6": active_cfg.global_ignores.v6_cidrs().len(),
+                                        "ignore_interfaces": active_cfg.ignore_interfaces.len(),
+                                    }),
+                                ),
+                            }
                         }
-                    }
+                        Err(e) => match log_format {
+                            LogFormat::Text => eprintln!(
+                                "[spritz] ERROR SIGHUP reload rejected (keeping previous config active): {e}"
+                            ),
+                            LogFormat::Json => {
+                                emit_json_log("error", "reload_error", json!({ "error": e }))
+                            }
+                        },
+                    },
                     Err(e) => match log_format {
                         LogFormat::Text => eprintln!(
                             "[spritz] ERROR SIGHUP reload rejected (keeping previous config active): {e}"
@@ -358,20 +917,19 @@ fn run_daemon_inner(
         match tailers.rx.recv_timeout(Duration::from_millis(250)) {
             Ok(first_event) => {
                 let now = Instant::now();
-                pending_bans.clear();
+                let mut triggers: Vec<BanTrigger> = Vec::new();
                 let mut lines_processed = process_log_event(
                     &first_event,
                     &source_subscribers,
                     &mut compiled_jails,
                     now,
-                    &mut pending_bans,
+                    &mut triggers,
                 );
+                tailers.pool.recycle(first_event.data);
 
                 // Drain any already-queued chunks without blocking so attack bursts coalesce into
-                // a single atomic `nft -f -` transaction while single bans flush immediately.
-                while lines_processed < MAX_LINES_PER_BATCH
-                    && pending_bans.len() < MAX_BANS_PER_BATCH
-                {
+                // a single atomic `nft -f -` transaction while single bans dispatch immediately.
+                while lines_processed < MAX_LINES_PER_BATCH && triggers.len() < MAX_BANS_PER_BATCH {
                     match tailers.rx.try_recv() {
                         Ok(ev) => {
                             lines_processed += process_log_event(
@@ -379,126 +937,16 @@ fn run_daemon_inner(
                                 &source_subscribers,
                                 &mut compiled_jails,
                                 now,
-                                &mut pending_bans,
+                                &mut triggers,
                             );
+                            tailers.pool.recycle(ev.data);
                         }
                         Err(_) => break,
                     }
                 }
 
-                if !pending_bans.is_empty() {
-                    nft_batch.clear();
-                    nft_batch.extend(
-                        pending_bans
-                            .iter()
-                            .map(|pb| (pb.key, pb.ban_time, pb.jail_name.clone())),
-                    );
-
-                    let mut batch_res = nft.ban_batch(&nft_batch);
-
-                    // Self-healing recovery: if an external tool (e.g. `systemctl restart nftables`,
-                    // `ufw`, `firewalld`, or `spritz teardown`) removed `table inet <name>`, rebuild
-                    // the table/sets/rules once per cooldown and retry the batch atomically.
-                    if let Err(ref err) = batch_res {
-                        if NftClient::is_missing_table_or_set_error(err)
-                            && last_nft_recover
-                                .map(|t| t.elapsed() >= NFT_RECOVER_COOLDOWN)
-                                .unwrap_or(true)
-                        {
-                            last_nft_recover = Some(Instant::now());
-                            match log_format {
-                                LogFormat::Text => eprintln!(
-                                    "[spritz] warn: nftables table 'inet {}' missing ({err}); re-initializing",
-                                    active_cfg.table_name
-                                ),
-                                LogFormat::Json => emit_json_log(
-                                    "warn",
-                                    "nft_table_missing",
-                                    json!({ "table": active_cfg.table_name, "error": err }),
-                                ),
-                            }
-                            match nft.init_with_interfaces(
-                                &active_cfg.global_ignores,
-                                &active_cfg.ignore_interfaces,
-                            ) {
-                                Ok(()) => {
-                                    match log_format {
-                                        LogFormat::Text => eprintln!(
-                                            "[spritz] recovered nftables table 'inet {}'",
-                                            active_cfg.table_name
-                                        ),
-                                        LogFormat::Json => emit_json_log(
-                                            "info",
-                                            "nft_table_recovered",
-                                            json!({ "table": active_cfg.table_name }),
-                                        ),
-                                    }
-                                    batch_res = nft.ban_batch(&nft_batch);
-                                }
-                                Err(re) => match log_format {
-                                    LogFormat::Text => eprintln!(
-                                        "[spritz] ERROR failed to recover nftables table 'inet {}': {re}",
-                                        active_cfg.table_name
-                                    ),
-                                    LogFormat::Json => emit_json_log(
-                                        "error",
-                                        "nft_table_recover_error",
-                                        json!({ "table": active_cfg.table_name, "error": re }),
-                                    ),
-                                },
-                            }
-                        }
-                    }
-
-                    match batch_res {
-                        Ok(()) => {
-                            for pb in &pending_bans {
-                                commit_and_log_ban(pb, &mut compiled_jails, now, log_format);
-                            }
-                        }
-                        Err(e) => {
-                            match log_format {
-                                LogFormat::Text => eprintln!(
-                                    "[spritz] ERROR failed to apply ban batch ({} entries): {e}",
-                                    pending_bans.len()
-                                ),
-                                LogFormat::Json => emit_json_log(
-                                    "error",
-                                    "ban_batch_error",
-                                    json!({ "count": pending_bans.len(), "error": e }),
-                                ),
-                            }
-                            if pending_bans.len() > 1 {
-                                for pb in &pending_bans {
-                                    match nft.ban(pb.key, pb.ban_time, &pb.jail_name) {
-                                        Ok(()) => {
-                                            commit_and_log_ban(
-                                                pb,
-                                                &mut compiled_jails,
-                                                now,
-                                                log_format,
-                                            );
-                                        }
-                                        Err(ie) => match log_format {
-                                            LogFormat::Text => eprintln!(
-                                                "[spritz] ERROR failed to ban ip={} jail={}: {ie}",
-                                                pb.key, pb.jail_name
-                                            ),
-                                            LogFormat::Json => emit_json_log(
-                                                "error",
-                                                "ban_error",
-                                                json!({
-                                                    "ip": pb.key.to_string(),
-                                                    "jail": pb.jail_name,
-                                                    "error": ie,
-                                                }),
-                                            ),
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if !triggers.is_empty() {
+                    nft_writer.send_bans(triggers);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -511,7 +959,11 @@ fn run_daemon_inner(
                     last_self_refresh = Instant::now();
                     let current_local_ips = discover_local_interface_ips();
                     if current_local_ips != last_local_ips {
-                        match refresh_self_ignores(&mut active_cfg, &mut compiled_jails, &nft) {
+                        match refresh_self_ignores(
+                            &mut active_cfg,
+                            &mut compiled_jails,
+                            &nft_writer,
+                        ) {
                             Ok(()) => {
                                 last_local_ips = current_local_ips;
                                 match log_format {
@@ -550,10 +1002,8 @@ fn run_daemon_inner(
             let now = Instant::now();
             for jail in &mut compiled_jails {
                 jail.tracker.prune(now);
-                if let Some(ref mut esc) = jail.escalation {
-                    esc.prune(now);
-                }
             }
+            nft_writer.send_prune(now);
             last_prune = now;
         }
     }
@@ -570,22 +1020,24 @@ fn run_daemon_inner(
         ),
     }
     tailers.shutdown();
+    nft_writer.shutdown();
     Ok(())
 }
 
-struct ReloadOutcome {
+struct ReloadPlan {
     config: Config,
     nft: NftClient,
     log_format: LogFormat,
+    full_init: bool,
     runtime: CompiledRuntime,
 }
 
-fn reload_configuration(
+fn prepare_reload(
     config_path: &Path,
     current_cfg: &Config,
     dry_run: bool,
     log_format_override: Option<LogFormat>,
-) -> Result<ReloadOutcome, String> {
+) -> Result<ReloadPlan, String> {
     let new_cfg = Config::from_file(config_path)?;
     if new_cfg.table_name != current_cfg.table_name {
         return Err(format!(
@@ -597,11 +1049,12 @@ fn reload_configuration(
     let log_format = log_format_override.unwrap_or(new_cfg.log_format);
     let new_nft =
         NftClient::new(&new_cfg.nft_bin, &new_cfg.table_name, dry_run)?.with_log_format(log_format);
-    new_nft.init_with_interfaces(&new_cfg.global_ignores, &new_cfg.ignore_interfaces)?;
-    Ok(ReloadOutcome {
+    let full_init = new_cfg.ignore_interfaces != current_cfg.ignore_interfaces;
+    Ok(ReloadPlan {
         config: new_cfg,
         nft: new_nft,
         log_format,
+        full_init,
         runtime,
     })
 }
@@ -609,14 +1062,14 @@ fn reload_configuration(
 fn refresh_self_ignores(
     active_cfg: &mut Config,
     compiled_jails: &mut [CompiledJail],
-    nft: &NftClient,
+    nft_writer: &NftWriterHandle,
 ) -> Result<(), String> {
     let new_global = IgnoreList::from_options(
         &active_cfg.raw_global_ignore_ips,
         active_cfg.include_default_ignores,
         true,
     )?;
-    nft.refresh_whitelists(&new_global)?;
+    nft_writer.refresh_whitelists(new_global.clone())?;
     for jail in compiled_jails.iter_mut() {
         let mut updated = new_global.clone();
         if !jail.config.raw_ignore_ips.is_empty() {
@@ -629,57 +1082,12 @@ fn refresh_self_ignores(
     Ok(())
 }
 
-fn commit_and_log_ban(
-    pb: &PendingBan,
-    compiled_jails: &mut [CompiledJail],
-    now: Instant,
-    log_format: LogFormat,
-) {
-    let (ban_time, strike) = match compiled_jails
-        .get_mut(pb.jail_idx)
-        .and_then(|j| j.escalation.as_mut())
-    {
-        Some(esc) => esc.record_ban(pb.key, now),
-        None => (pb.ban_time, pb.strike),
-    };
-    match log_format {
-        LogFormat::Text => {
-            if strike > 1 {
-                eprintln!(
-                    "[spritz] BAN jail={} ip={} timeout={}s strike={}",
-                    pb.jail_name,
-                    pb.key,
-                    ban_time.as_secs(),
-                    strike
-                );
-            } else {
-                eprintln!(
-                    "[spritz] BAN jail={} ip={} timeout={}s",
-                    pb.jail_name,
-                    pb.key,
-                    ban_time.as_secs()
-                );
-            }
-        }
-        LogFormat::Json => emit_json_log(
-            "info",
-            "ban",
-            json!({
-                "jail": pb.jail_name,
-                "ip": pb.key.to_string(),
-                "timeout_secs": ban_time.as_secs(),
-                "strike": strike,
-            }),
-        ),
-    }
-}
-
 fn process_log_event(
     event: &LogEvent,
     source_subscribers: &[Vec<usize>],
     compiled_jails: &mut [CompiledJail],
     now: Instant,
-    pending_bans: &mut Vec<PendingBan>,
+    triggers: &mut Vec<BanTrigger>,
 ) -> usize {
     let mut lines_processed = 0usize;
     let Some(jail_indices) = source_subscribers.get(event.source_id) else {
@@ -699,23 +1107,7 @@ fn process_log_event(
                     continue;
                 }
                 if jail.tracker.record_failure(key, now) {
-                    let (ban_time, strike) = match jail.escalation.as_ref() {
-                        Some(esc) => {
-                            let extra_pending = pending_bans
-                                .iter()
-                                .filter(|pb| pb.jail_idx == jail_idx && pb.key == key)
-                                .count() as u32;
-                            esc.preview_ban(key, now, extra_pending)
-                        }
-                        None => (jail.config.ban_time, 1),
-                    };
-                    pending_bans.push(PendingBan {
-                        key,
-                        ban_time,
-                        strike,
-                        jail_idx,
-                        jail_name: jail.config.name.clone(),
-                    });
+                    triggers.push(BanTrigger { key, jail_idx, now });
                 }
             }
         }
@@ -734,5 +1126,53 @@ mod tests {
         // 2026-11-27T01:23:45Z
         let t = UNIX_EPOCH + Duration::from_secs(1_795_742_625);
         assert_eq!(format_utc_rfc3339(t), "2026-11-27T01:23:45Z");
+    }
+
+    #[test]
+    fn reload_preserves_failure_and_escalation_trackers_for_surviving_jails() {
+        let cfg_toml = r#"
+[global]
+ban_time = "60s"
+ban_time_multiplier = 2.0
+ban_time_max = "600s"
+ban_time_window = "3600s"
+max_retries = 3
+
+[jails.sshd]
+log_path = "/tmp/sshd.log"
+fail_regex = ['from <HOST>$']
+"#;
+        let cfg = Config::from_toml_str(cfg_toml).unwrap();
+        let mut rt1 = compile_jails_and_sources(&cfg).unwrap();
+        let t0 = Instant::now();
+        let ip = IpKey::V4("203.0.113.55".parse().unwrap());
+
+        // Record 2 of 3 failures in rt1
+        assert!(!rt1.jails[0].tracker.record_failure(ip, t0));
+        assert!(!rt1.jails[0]
+            .tracker
+            .record_failure(ip, t0 + Duration::from_secs(1)));
+
+        // Carry over FailureTracker into newly compiled runtime (simulating SIGHUP)
+        let mut rt2 = compile_jails_and_sources(&cfg).unwrap();
+        carry_over_failure_trackers(rt1.jails, &mut rt2.jails, t0 + Duration::from_secs(2));
+        // 3rd failure immediately triggers ban because prior 2 hits survived reload
+        assert!(rt2.jails[0]
+            .tracker
+            .record_failure(ip, t0 + Duration::from_secs(3)));
+
+        // Carry over EscalationTracker into newly built writer jails (simulating SIGHUP)
+        let mut empty = Vec::new();
+        let mut w1 = build_writer_jails(rt1.writer_jails, &mut empty, t0);
+        let (d1, s1) = w1[0].escalation.as_mut().unwrap().record_ban(ip, t0);
+        assert_eq!((d1, s1), (Duration::from_secs(60), 1));
+
+        let mut w2 = build_writer_jails(rt2.writer_jails, &mut w1, t0 + Duration::from_secs(5));
+        let (d2, s2) = w2[0]
+            .escalation
+            .as_mut()
+            .unwrap()
+            .record_ban(ip, t0 + Duration::from_secs(10));
+        assert_eq!((d2, s2), (Duration::from_secs(120), 2));
     }
 }

@@ -67,8 +67,10 @@ print(f"  Flood CPU           : {r['cpu']['total_cpu_ms']:.0f} ms total (daemon=
 print(f"  Idle RSS (8 jails)  : {fmt_mib(r['idle_mem']['rss_kib'])}")
 print(f"  Flood Peak RSS      : {fmt_mib(r['flood_mem']['hwm_kib'])}")
 print(f"  Post-Prune RSS / PSS: {fmt_mib(r['post_prune_mem']['rss_kib'])} / {fmt_mib(r['post_prune_mem']['pss_kib'])}")
-print(f"  Post-Prune live ban : {r['post_prune_ban_ms']:.2f} ms")
+print(f"  Copytruncate ban    : {r['copytruncate_ban_ms']:.2f} ms (colliding basename)")
+print(f"  Post-SIGHUP live ban: {r['post_prune_ban_ms']:.2f} ms")
 print("")
 
 assert r["actual_bans"] >= r["expected_bans"], f"missed bans: {r['actual_bans']}/{r['expected_bans']}"
+assert r["idle_mem"]["threads"] <= 4 and r["flood_mem"]["threads"] <= 4, f"thread cap exceeded: idle={r['idle_mem']['threads']} flood={r['flood_mem']['threads']}"
 PY

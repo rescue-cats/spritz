@@ -2,19 +2,20 @@
 """
 Multi-File Distributed Scan Stress Test for spritz.
 
-Simulates a coordinated botnet scanning 8 independent services simultaneously
-(8 separate log files -> 8 concurrent file-tailer threads + 1 main event loop):
+Simulates a coordinated botnet scanning 8 independent services simultaneously across
+separate directories (including 4 distinct directories sharing the same `access.log`
+basename, multiplexed onto 1 file-tailer thread + 1 inotify thread + 1 NftWriter thread):
   - Phase 1 (Flood): 8 concurrent writer threads blast 8 files simultaneously with:
       * 10,000 unique scanner IPs per file (80,000 total unique IPs, 1 failure each)
       * 10,000 benign noise lines per file (80,000 total noise lines)
       * 50 real attackers per file x 3 failures (400 real kernel nftables bans)
       * 1 final sentinel attacker per file x 3 failures (8 sentinels -> 408 total bans)
     Total: 161,224 log lines across 8 files, 80,408 unique IPs, 408 kernel bans.
-    Each jail caps FailureTracker at max_tracked_ips = 5,000 (40,000 live entries total),
-    forcing continuous O(1) eviction churn across all 8 jails.
-  - Phase 2 (Post-Scan Prune & Responsiveness): Wait past find_time (5s), trigger
-    FailureTracker::prune() across all 8 jails, record post-prune VmRSS / PSS, and verify
-    a fresh live ban still lands promptly in kernel nftables.
+    Asserts constant O(1) OS thread count (<= 4 threads for 8 concurrent files).
+  - Phase 2 (Post-Scan Prune, copytruncate, SIGHUP & Responsiveness): Wait past find_time (5s),
+    trigger FailureTracker::prune() across all 8 jails, perform an in-place copytruncate on a
+    colliding-basename file, send SIGHUP, and verify fresh live bans land promptly in nftables
+    on both standard and truncated colliding-basename files.
 """
 
 import json
@@ -89,6 +90,10 @@ CFG_PATH = "/tmp/spritz-stress.toml"
 
 
 def log_path(idx: int) -> str:
+    # Jails 4..7 intentionally share the exact same basename (`access.log`) in separate
+    # directories to stress-test `(parent, file_name)` multiplexed watcher routing.
+    if idx >= 4:
+        return f"/tmp/stress-svc-{idx}/access.log"
     return f"/tmp/stress-jail-{idx}.log"
 
 
@@ -235,6 +240,7 @@ def main():
     flush_nft()
     write_config()
     for i in range(NUM_JAILS):
+        os.makedirs(os.path.dirname(log_path(i)), exist_ok=True)
         with open(log_path(i), "w"):
             pass
 
@@ -261,6 +267,10 @@ def main():
         time.sleep(0.15)
 
         idle_mem = read_proc_mem(proc.pid)
+        if idle_mem["threads"] > 4:
+            raise RuntimeError(
+                f"expected multiplexed file tailer to stay <= 4 OS threads for {NUM_JAILS} files, got {idle_mem['threads']}"
+            )
         cpu_before = read_proc_cpu_ms(proc.pid)
 
         barrier = threading.Barrier(NUM_JAILS)
@@ -294,14 +304,39 @@ def main():
 
         if len(banned) < expected_bans:
             raise RuntimeError(f"missed bans: got {len(banned)}/{expected_bans}")
+        if peak_mem["threads"] > 4:
+            raise RuntimeError(
+                f"thread count grew unexpectedly during flood: {peak_mem['threads']} > 4"
+            )
 
-        # Phase 2: Wait past find_time, trigger FailureTracker::prune() in all 8 jails, verify live ban
+        # Phase 2: Wait past find_time, trigger prune across all 8 jails, test copytruncate on a
+        # colliding-basename file (`stress-svc-4/access.log`) + live SIGHUP reload, and verify
+        # prompt bans on both standard and truncated colliding-basename files.
         time.sleep(FIND_TIME_SECS + 0.6)
         for i in range(NUM_JAILS):
             _, _, fail_tmpl, _ = SERVICES[i]
             with open(log_path(i), "a") as f:
                 f.write(fail_tmpl.format(ip=f"55.{i + 1}.99.99"))
-        time.sleep(0.6)
+        time.sleep(0.4)
+
+        # Exercise in-place copytruncate on colliding-basename file #4 (truncate to shorter content)
+        _, _, trunc_tmpl, _ = SERVICES[4]
+        trunc_probe_ip = "44.99.99.44"
+        with open(log_path(4), "w") as f:
+            for _ in range(3):
+                f.write(trunc_tmpl.format(ip=trunc_probe_ip))
+            f.flush()
+            os.fsync(f.fileno())
+        t_trunc = time.perf_counter()
+        while trunc_probe_ip not in nft_banned_v4():
+            if time.perf_counter() - t_trunc > 10.0:
+                raise RuntimeError("copytruncate colliding-basename probe ban timed out")
+            time.sleep(0.005)
+        copytruncate_ban_ms = round((time.perf_counter() - t_trunc) * 1000.0, 2)
+
+        # Exercise stateful SIGHUP under 8-file load and verify post-reload responsiveness
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.4)
         post_prune_mem = read_proc_mem(proc.pid)
 
         _, _, fail_tmpl, _ = SERVICES[0]
@@ -329,6 +364,7 @@ def main():
             "idle_mem": idle_mem,
             "flood_mem": peak_mem,
             "post_prune_mem": post_prune_mem,
+            "copytruncate_ban_ms": copytruncate_ban_ms,
             "post_prune_ban_ms": post_prune_ban_ms,
         }
         print(json.dumps(res, indent=2))
