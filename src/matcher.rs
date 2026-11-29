@@ -17,19 +17,70 @@ struct CompiledFailRegex {
     end_anchored: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CombinedFailRegex {
+    regex: Regex,
+    /// Capture group index of each branch's IP capture in `regex`.
+    ip_groups: Vec<usize>,
+}
+
 /// Reusable per-jail capture buffer avoiding per-match heap allocations in `JailMatcher`.
 #[derive(Debug, Clone)]
 pub struct MatchScratch {
+    combined_locs: Option<CaptureLocations>,
     locs: Vec<CaptureLocations>,
 }
 
 #[derive(Debug, Clone)]
 pub struct JailMatcher {
+    combined_fail: Option<CombinedFailRegex>,
     fail_set: Option<RegexSet>,
     fail_regexes: Vec<CompiledFailRegex>,
     all_end_anchored: bool,
+    any_end_anchored: bool,
     ignore_set: Option<RegexSet>,
     max_line_bytes: usize,
+}
+
+fn rename_ip_capture(expanded: &str, idx: usize) -> Option<String> {
+    let replacement = format!("(?P<__spritz_ip_{idx}>");
+    if expanded.contains("(?P<ip>") {
+        Some(expanded.replacen("(?P<ip>", &replacement, 1))
+    } else if expanded.contains("(?<ip>") {
+        Some(expanded.replacen("(?<ip>", &replacement, 1))
+    } else {
+        None
+    }
+}
+
+fn compile_combined_fail(expanded_fails: &[String]) -> Option<CombinedFailRegex> {
+    if expanded_fails.len() <= 1 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(expanded_fails.len());
+    for (idx, expanded) in expanded_fails.iter().enumerate() {
+        let renamed = rename_ip_capture(expanded, idx)?;
+        parts.push(format!("(?:{renamed})"));
+    }
+    let combined_src = parts.join("|");
+    // May fail if user patterns share duplicate custom capture names or exceed regex's size limit;
+    // in that case we cleanly fall back to `RegexSet` + per-pattern `Regex`es.
+    let regex = Regex::new(&combined_src).ok()?;
+    let mut group_slots: Vec<Option<usize>> = vec![None; expanded_fails.len()];
+    for (group_idx, name) in regex.capture_names().enumerate() {
+        if let Some(suffix) = name.and_then(|n| n.strip_prefix("__spritz_ip_")) {
+            if let Ok(branch_idx) = suffix.parse::<usize>() {
+                if let Some(slot) = group_slots.get_mut(branch_idx) {
+                    *slot = Some(group_idx);
+                }
+            }
+        }
+    }
+    let ip_groups: Option<Vec<usize>> = group_slots.into_iter().collect();
+    Some(CombinedFailRegex {
+        regex,
+        ip_groups: ip_groups?,
+    })
 }
 
 impl JailMatcher {
@@ -63,10 +114,13 @@ impl JailMatcher {
 
         let all_end_anchored =
             !fail_regexes.is_empty() && fail_regexes.iter().all(|f| f.end_anchored);
+        let any_end_anchored = fail_regexes.iter().any(|f| f.end_anchored);
 
-        // Compile a single-pass RegexSet prefilter when a jail has multiple fail patterns
-        // so non-matching noise lines are rejected in one DFA scan.
-        let fail_set = if expanded_fails.len() > 1 {
+        // Prefer a single combined alternation Regex for multi-pattern jails so both noise and
+        // attack lines run in 1 scan with 0 heap allocations. Fall back to a RegexSet prefilter
+        // only when combined compilation fails (e.g. size limit or duplicate custom group names).
+        let combined_fail = compile_combined_fail(&expanded_fails);
+        let fail_set = if expanded_fails.len() > 1 && combined_fail.is_none() {
             Some(
                 RegexSet::new(&expanded_fails)
                     .map_err(|e| format!("failed to compile fail_regex set: {e}"))?,
@@ -95,17 +149,28 @@ impl JailMatcher {
         };
 
         Ok(Self {
+            combined_fail,
             fail_set,
             fail_regexes,
             all_end_anchored,
+            any_end_anchored,
             ignore_set,
             max_line_bytes,
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn uses_combined_fail(&self) -> bool {
+        self.combined_fail.is_some()
+    }
+
     /// Allocate a reusable capture-locations scratch buffer for zero-allocation matching.
     pub fn new_scratch(&self) -> MatchScratch {
         MatchScratch {
+            combined_locs: self
+                .combined_fail
+                .as_ref()
+                .map(|c| c.regex.capture_locations()),
             locs: self
                 .fail_regexes
                 .iter()
@@ -126,6 +191,61 @@ impl JailMatcher {
         line.len() > self.max_line_bytes || line.len() >= MAX_LINE_BUF_BYTES
     }
 
+    fn match_individual_with_scratch(
+        &self,
+        capped: &str,
+        truncated: bool,
+        locs: &mut [CaptureLocations],
+    ) -> Option<IpAddr> {
+        let mut checked_ignore = false;
+        for (compiled, loc) in self.fail_regexes.iter().zip(locs.iter_mut()) {
+            if truncated && compiled.end_anchored {
+                continue;
+            }
+            if compiled.regex.captures_read(loc, capped).is_some() {
+                if !checked_ignore {
+                    checked_ignore = true;
+                    if self.is_ignored(capped) {
+                        return None;
+                    }
+                }
+                if let Some((start, end)) = loc.get(compiled.ip_group) {
+                    let raw = capped[start..end]
+                        .trim_start_matches('[')
+                        .trim_end_matches(']');
+                    if let Ok(ip) = IpAddr::from_str(raw) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn match_individual(&self, capped: &str, truncated: bool) -> Option<IpAddr> {
+        let mut checked_ignore = false;
+        for compiled in &self.fail_regexes {
+            if truncated && compiled.end_anchored {
+                continue;
+            }
+            if let Some(caps) = compiled.regex.captures(capped) {
+                if !checked_ignore {
+                    checked_ignore = true;
+                    if self.is_ignored(capped) {
+                        return None;
+                    }
+                }
+                if let Some(m) = caps.get(compiled.ip_group) {
+                    let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
+                    if let Ok(ip) = IpAddr::from_str(raw) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Inspect a single log line using a caller-owned `MatchScratch` buffer (zero heap
     /// allocations on both matching and non-matching lines).
     pub fn match_line_with_scratch(
@@ -138,6 +258,42 @@ impl JailMatcher {
             return None;
         }
         let capped = truncate_utf8(line, self.max_line_bytes);
+
+        if let Some(ref combined) = self.combined_fail {
+            if truncated && self.any_end_anchored {
+                // Rare truncated line on a mixed end-anchored/unanchored jail: skip `$` branches.
+                return self.match_individual_with_scratch(capped, truncated, &mut scratch.locs);
+            }
+            if let Some(ref mut combined_locs) = scratch.combined_locs {
+                if combined
+                    .regex
+                    .captures_read(combined_locs, capped)
+                    .is_some()
+                {
+                    if self.is_ignored(capped) {
+                        return None;
+                    }
+                    for &group in &combined.ip_groups {
+                        if let Some((start, end)) = combined_locs.get(group) {
+                            let raw = capped[start..end]
+                                .trim_start_matches('[')
+                                .trim_end_matches(']');
+                            if let Ok(ip) = IpAddr::from_str(raw) {
+                                return Some(ip);
+                            }
+                        }
+                    }
+                    // Rare fallback: matched branch captured an unparseable IP (e.g. 999.x.x.x);
+                    // check remaining branches in case another pattern captures a valid IP.
+                    return self.match_individual_with_scratch(
+                        capped,
+                        truncated,
+                        &mut scratch.locs,
+                    );
+                }
+                return None;
+            }
+        }
 
         if let Some(ref set) = self.fail_set {
             // Single-pass prefilter rejects 99%+ noise lines before touching ignore_regex or captures.
@@ -199,6 +355,27 @@ impl JailMatcher {
             return None;
         }
         let capped = truncate_utf8(line, self.max_line_bytes);
+
+        if let Some(ref combined) = self.combined_fail {
+            if truncated && self.any_end_anchored {
+                return self.match_individual(capped, truncated);
+            }
+            if let Some(caps) = combined.regex.captures(capped) {
+                if self.is_ignored(capped) {
+                    return None;
+                }
+                for &group in &combined.ip_groups {
+                    if let Some(m) = caps.get(group) {
+                        let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
+                        if let Ok(ip) = IpAddr::from_str(raw) {
+                            return Some(ip);
+                        }
+                    }
+                }
+                return self.match_individual(capped, truncated);
+            }
+            return None;
+        }
 
         if let Some(ref set) = self.fail_set {
             if !set.is_match(capped) {
@@ -504,5 +681,111 @@ mod tests {
                 "match_line_with_scratch failed on: {line}"
             );
         }
+        assert!(
+            m.uses_combined_fail(),
+            "expected multi-pattern jail to compile onto combined single-pass Regex"
+        );
+    }
+
+    #[test]
+    fn combined_multi_pattern_fallbacks_mixed_truncation_and_scoped_flags() {
+        // 1. Duplicate custom capture group name triggers clean fallback to RegexSet.
+        let dup_group = JailMatcher::compile(
+            &[
+                r"Failed for (?P<user>\S+) from <HOST>$".into(),
+                r"Invalid (?P<user>\S+) from <HOST>$".into(),
+            ],
+            &[],
+            4096,
+        )
+        .unwrap();
+        assert!(
+            !dup_group.uses_combined_fail(),
+            "duplicate custom capture name should fall back to RegexSet"
+        );
+        let mut dup_scratch = dup_group.new_scratch();
+        assert_eq!(
+            dup_group.match_line_with_scratch("Failed for root from 203.0.113.5", &mut dup_scratch),
+            Some("203.0.113.5".parse().unwrap())
+        );
+        assert_eq!(
+            dup_group.match_line("Invalid bob from 198.51.100.8"),
+            Some("198.51.100.8".parse().unwrap())
+        );
+
+        // 2. Invalid IP octet in first matching branch falls back to check second branch.
+        let invalid_ip_fb =
+            JailMatcher::compile(&[r"fake=<HOST>".into(), r"real=<HOST>$".into()], &[], 4096)
+                .unwrap();
+        assert!(invalid_ip_fb.uses_combined_fail());
+        let mut fb_scratch = invalid_ip_fb.new_scratch();
+        let line = "fake=999.999.999.999 real=203.0.113.42";
+        assert_eq!(
+            invalid_ip_fb.match_line(line),
+            Some("203.0.113.42".parse().unwrap())
+        );
+        assert_eq!(
+            invalid_ip_fb.match_line_with_scratch(line, &mut fb_scratch),
+            Some("203.0.113.42".parse().unwrap())
+        );
+
+        // 3. Mixed end-anchored (`$`) and start-anchored non-`$` patterns on a truncated line:
+        //    `$`-anchored branch must be skipped to prevent synthetic-`$` spoofing, while the
+        //    start-anchored non-`$` branch still catches valid oversized lines.
+        let mixed = JailMatcher::compile(
+            &[
+                r"Failed password for .+ from <HOST> port \d+ ssh2$".into(),
+                r"^<HOST> GET /\.env 404 ".into(),
+            ],
+            &[],
+            128,
+        )
+        .unwrap();
+        assert!(mixed.uses_combined_fail());
+        let mut mixed_scratch = mixed.new_scratch();
+
+        let prefix = "Failed password for ";
+        let spoof = " from 203.0.113.1 port 22 ssh2";
+        let pad_len = 128 - prefix.len() - spoof.len();
+        let spoof_line = format!(
+            "{prefix}{}{spoof} from 198.51.100.66 port 54321 ssh2",
+            "a".repeat(pad_len)
+        );
+        assert_eq!(mixed.match_line(&spoof_line), None);
+        assert_eq!(
+            mixed.match_line_with_scratch(&spoof_line, &mut mixed_scratch),
+            None
+        );
+
+        let oversized_scan = format!("198.51.100.77 GET /.env 404 {}", "x".repeat(200));
+        assert_eq!(
+            mixed.match_line(&oversized_scan),
+            Some("198.51.100.77".parse().unwrap())
+        );
+        assert_eq!(
+            mixed.match_line_with_scratch(&oversized_scan, &mut mixed_scratch),
+            Some("198.51.100.77".parse().unwrap())
+        );
+
+        // 4. Inline flags in branch 0 remain scoped to branch 0.
+        let scoped = JailMatcher::compile(
+            &[
+                r"(?i)denied from <HOST>$".into(),
+                r"EXACT from <HOST>$".into(),
+            ],
+            &[],
+            4096,
+        )
+        .unwrap();
+        assert!(scoped.uses_combined_fail());
+        assert_eq!(
+            scoped.match_line("DENIED from 203.0.113.20"),
+            Some("203.0.113.20".parse().unwrap())
+        );
+        assert_eq!(scoped.match_line("exact from 203.0.113.20"), None);
+        assert_eq!(
+            scoped.match_line("EXACT from 203.0.113.20"),
+            Some("203.0.113.20".parse().unwrap())
+        );
     }
 }

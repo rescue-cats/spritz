@@ -276,7 +276,7 @@ fn run_nft_writer(
     let mut deferred_cmd: Option<NftCommand> = None;
     let mut triggers: Vec<BanTrigger> = Vec::new();
     let mut pending_bans: Vec<PendingWriterBan> = Vec::new();
-    let mut nft_batch: Vec<(IpKey, Duration, String)> = Vec::new();
+    let mut nft_batch: Vec<(IpKey, Duration, Arc<str>)> = Vec::new();
     let mut seen_in_batch: HashSet<(usize, IpKey)> = HashSet::new();
     let mut recent_bans: HashMap<(usize, IpKey), Instant> = HashMap::new();
 
@@ -409,7 +409,7 @@ fn apply_ban_triggers(
     log_format: LogFormat,
     last_nft_recover: &mut Option<Instant>,
     pending_bans: &mut Vec<PendingWriterBan>,
-    nft_batch: &mut Vec<(IpKey, Duration, String)>,
+    nft_batch: &mut Vec<(IpKey, Duration, Arc<str>)>,
     seen_in_batch: &mut HashSet<(usize, IpKey)>,
     recent_bans: &mut HashMap<(usize, IpKey), Instant>,
 ) {
@@ -454,7 +454,7 @@ fn apply_ban_triggers(
     nft_batch.extend(
         pending_bans
             .iter()
-            .map(|pb| (pb.key, pb.ban_time, pb.jail_name.to_string())),
+            .map(|pb| (pb.key, pb.ban_time, Arc::clone(&pb.jail_name))),
     );
 
     let mut batch_res = nft.ban_batch(nft_batch);
