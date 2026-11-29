@@ -3,6 +3,8 @@ use std::str::FromStr;
 
 use regex::{CaptureLocations, Regex, RegexSet};
 
+use crate::source::MAX_LINE_BUF_BYTES;
+
 /// Linear-time IPv4 or IPv6 capture token replacing `<HOST>` in jail patterns.
 /// - IPv4 matches dotted quads without consuming trailing `:port`.
 /// - IPv6 matches standard and IPv4-mapped IPv6 addresses (e.g. `::ffff:203.0.113.42`).
@@ -12,6 +14,7 @@ pub const HOST_PATTERN: &str = r"(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0
 struct CompiledFailRegex {
     regex: Regex,
     ip_group: usize,
+    end_anchored: bool,
 }
 
 /// Reusable per-jail capture buffer avoiding per-match heap allocations in `JailMatcher`.
@@ -24,6 +27,7 @@ pub struct MatchScratch {
 pub struct JailMatcher {
     fail_set: Option<RegexSet>,
     fail_regexes: Vec<CompiledFailRegex>,
+    all_end_anchored: bool,
     ignore_set: Option<RegexSet>,
     max_line_bytes: usize,
 }
@@ -52,9 +56,13 @@ impl JailMatcher {
             fail_regexes.push(CompiledFailRegex {
                 regex: re,
                 ip_group,
+                end_anchored: ends_with_unescaped_dollar(raw),
             });
             expanded_fails.push(expanded);
         }
+
+        let all_end_anchored =
+            !fail_regexes.is_empty() && fail_regexes.iter().all(|f| f.end_anchored);
 
         // Compile a single-pass RegexSet prefilter when a jail has multiple fail patterns
         // so non-matching noise lines are rejected in one DFA scan.
@@ -89,6 +97,7 @@ impl JailMatcher {
         Ok(Self {
             fail_set,
             fail_regexes,
+            all_end_anchored,
             ignore_set,
             max_line_bytes,
         })
@@ -112,6 +121,11 @@ impl JailMatcher {
             .is_some_and(|set| set.is_match(capped))
     }
 
+    #[inline]
+    fn is_truncated(&self, line: &str) -> bool {
+        line.len() > self.max_line_bytes || line.len() >= MAX_LINE_BUF_BYTES
+    }
+
     /// Inspect a single log line using a caller-owned `MatchScratch` buffer (zero heap
     /// allocations on both matching and non-matching lines).
     pub fn match_line_with_scratch(
@@ -119,6 +133,10 @@ impl JailMatcher {
         line: &str,
         scratch: &mut MatchScratch,
     ) -> Option<IpAddr> {
+        let truncated = self.is_truncated(line);
+        if truncated && self.all_end_anchored {
+            return None;
+        }
         let capped = truncate_utf8(line, self.max_line_bytes);
 
         if let Some(ref set) = self.fail_set {
@@ -132,6 +150,9 @@ impl JailMatcher {
             // Jump directly to matching regex index(es) rather than re-scanning every pattern.
             for idx in set.matches(capped) {
                 let compiled = &self.fail_regexes[idx];
+                if truncated && compiled.end_anchored {
+                    continue;
+                }
                 let locs = &mut scratch.locs[idx];
                 if compiled.regex.captures_read(locs, capped).is_some() {
                     if let Some((start, end)) = locs.get(compiled.ip_group) {
@@ -150,6 +171,9 @@ impl JailMatcher {
         // Single fail_regex fast path: run captures_read directly and only check ignore_regex on hit.
         if let (Some(compiled), Some(locs)) = (self.fail_regexes.first(), scratch.locs.first_mut())
         {
+            if truncated && compiled.end_anchored {
+                return None;
+            }
             if compiled.regex.captures_read(locs, capped).is_some() {
                 if self.is_ignored(capped) {
                     return None;
@@ -170,6 +194,10 @@ impl JailMatcher {
     /// Inspect a single log line and return the extracted `IpAddr` if a fail pattern matches
     /// (and no ignore pattern matches).
     pub fn match_line(&self, line: &str) -> Option<IpAddr> {
+        let truncated = self.is_truncated(line);
+        if truncated && self.all_end_anchored {
+            return None;
+        }
         let capped = truncate_utf8(line, self.max_line_bytes);
 
         if let Some(ref set) = self.fail_set {
@@ -181,6 +209,9 @@ impl JailMatcher {
             }
             for idx in set.matches(capped) {
                 let compiled = &self.fail_regexes[idx];
+                if truncated && compiled.end_anchored {
+                    continue;
+                }
                 if let Some(caps) = compiled.regex.captures(capped) {
                     if let Some(m) = caps.get(compiled.ip_group) {
                         let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
@@ -194,6 +225,9 @@ impl JailMatcher {
         }
 
         if let Some(compiled) = self.fail_regexes.first() {
+            if truncated && compiled.end_anchored {
+                return None;
+            }
             if let Some(caps) = compiled.regex.captures(capped) {
                 if self.is_ignored(capped) {
                     return None;
@@ -216,33 +250,58 @@ pub struct RegexWarning {
     pub message: String,
 }
 
+fn ends_with_unescaped_dollar(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if !trimmed.ends_with('$') {
+        return false;
+    }
+    let backslashes = trimmed[..trimmed.len() - 1]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    backslashes % 2 == 0
+}
+
 /// Inspect a `fail_regex` pattern for common log-injection / spoofing footguns:
 /// - Unanchored end (`$`) when `<HOST>` is not anchored at start-of-line (`^<HOST>`).
 /// - Non-greedy wildcard (`.*?` or `.+?`) preceding `<HOST>` / `(?P<ip>...)`, which can let
 ///   attacker-controlled usernames or URIs inject a spoofed victim IP earlier on the line.
+/// - Unanchored start (`^`) combined with a trailing wildcard (`.*` or `.+`) after `<HOST>`,
+///   which defeats `$` end-anchoring and allows attacker-controlled log fields to spoof `<HOST>`.
 pub fn lint_fail_regex(pattern: &str) -> Vec<RegexWarning> {
     let mut warnings = Vec::new();
     let trimmed = pattern.trim();
 
-    let host_pos = trimmed.find("<HOST>").or_else(|| trimmed.find("(?P<ip>"));
+    let host_token = trimmed
+        .find("<HOST>")
+        .map(|pos| (pos, "<HOST>".len()))
+        .or_else(|| trimmed.find("(?P<ip>").map(|pos| (pos, "(?P<ip>".len())));
 
     let anchored_at_start_host = trimmed.starts_with("^<HOST>")
         || trimmed.starts_with("^(?P<ip>")
         || trimmed.starts_with("^\\[?<HOST>");
 
-    if !anchored_at_start_host && !trimmed.ends_with('$') {
+    if !anchored_at_start_host && !ends_with_unescaped_dollar(trimmed) {
         warnings.push(RegexWarning {
             pattern: pattern.to_string(),
             message: "fail_regex does not end with '$' — consider anchoring to end-of-line to prevent trailing log-injection spoofing".to_string(),
         });
     }
 
-    if let Some(pos) = host_pos {
+    if let Some((pos, token_len)) = host_token {
         let prefix = &trimmed[..pos];
         if prefix.contains(".*?") || prefix.contains(".+?") {
             warnings.push(RegexWarning {
                 pattern: pattern.to_string(),
                 message: "non-greedy wildcard (.*? or .+?) before <HOST> may match a spoofed IP inside attacker-controlled text (use greedy .* or .+ with an end anchor instead)".to_string(),
+            });
+        }
+        let suffix = &trimmed[pos + token_len..];
+        if !trimmed.starts_with('^') && (suffix.contains(".*") || suffix.contains(".+")) {
+            warnings.push(RegexWarning {
+                pattern: pattern.to_string(),
+                message: "fail_regex is not anchored at start-of-line ('^') and has a trailing wildcard (.* or .+) after <HOST> — attacker-controlled text can inject a spoofed IP while matching '$' (anchor with '^')".to_string(),
             });
         }
     }
@@ -345,6 +404,59 @@ mod tests {
         let w_nongreedy = lint_fail_regex(r"Failed password for .+? from <HOST> port \d+$");
         assert_eq!(w_nongreedy.len(), 1);
         assert!(w_nongreedy[0].message.contains("non-greedy"));
+
+        // Unanchored start + trailing wildcard after <HOST> -> warning even with '$'
+        let w_trailing_wild = lint_fail_regex(
+            r"warning: [^\s\[]+\[<HOST>\]: SASL LOGIN authentication failed(?:[: ].*)?$",
+        );
+        assert_eq!(w_trailing_wild.len(), 1);
+        assert!(w_trailing_wild[0].message.contains("start-of-line"));
+
+        // Same pattern start-anchored -> clean
+        assert!(lint_fail_regex(
+            r"^warning: [^\s\[]+\[<HOST>\]: SASL LOGIN authentication failed(?:[: ].*)?$"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn skips_end_anchored_patterns_on_truncated_lines() {
+        let m = JailMatcher::compile(
+            &[r"Failed password for .+ from <HOST> port \d+ ssh2$".into()],
+            &[],
+            128,
+        )
+        .unwrap();
+        let mut scratch = m.new_scratch();
+
+        // Pad so a spoofed victim IP ends right at byte 128 while real attacker IP is past byte 128
+        let prefix = "Failed password for ";
+        let spoof = " from 203.0.113.1 port 22 ssh2";
+        let pad_len = 128 - prefix.len() - spoof.len();
+        let line = format!(
+            "{prefix}{}{spoof} from 198.51.100.66 port 54321 ssh2",
+            "a".repeat(pad_len)
+        );
+        assert!(line.len() > 128);
+        assert_eq!(
+            &line[..128],
+            format!("{prefix}{}{spoof}", "a".repeat(pad_len))
+        );
+        assert_eq!(m.match_line(&line), None);
+        assert_eq!(m.match_line_with_scratch(&line, &mut scratch), None);
+
+        // Start-anchored non-$ pattern still matches on a >max_line_bytes line if match is in prefix
+        let start_m = JailMatcher::compile(&[r"^<HOST> GET /\.env 404 ".into()], &[], 128).unwrap();
+        let mut start_scratch = start_m.new_scratch();
+        let long_req = format!("198.51.100.66 GET /.env 404 {}", "x".repeat(200));
+        assert_eq!(
+            start_m.match_line(&long_req),
+            Some("198.51.100.66".parse().unwrap())
+        );
+        assert_eq!(
+            start_m.match_line_with_scratch(&long_req, &mut start_scratch),
+            Some("198.51.100.66".parse().unwrap())
+        );
     }
 
     #[test]

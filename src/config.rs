@@ -25,7 +25,7 @@ pub const DEFAULT_BAN_TIME_MAX_SECS: u64 = 86_400;
 pub const DEFAULT_BAN_TIME_WINDOW_SECS: u64 = 86_400;
 pub const DEFAULT_MAX_RETRIES: usize = 5;
 pub const DEFAULT_MAX_TRACKED_IPS: usize = 65_536;
-pub const DEFAULT_MAX_LINE_BYTES: usize = 4096;
+pub const DEFAULT_MAX_LINE_BYTES: usize = 16_384;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -448,12 +448,23 @@ PREROUTING_CHAIN="$(docker exec "${CONTAINER_NAME}" nft list chain inet spritz p
 grep -Fq 'iifname' <<< "${PREROUTING_CHAIN}" || fail "SIGHUP did not install iifname rule: ${PREROUTING_CHAIN}"
 
 # Verify progressive ban escalation (5s -> 10s -> SIGHUP preserving strikes & rule counters -> 20s)
+# and confirm that a single 6-line burst (2x max_retries) stays at strike 1 (5s) instead of jumping to 10s.
 for expected_ttl in 5 10; do
-  docker exec "${CONTAINER_NAME}" /bin/sh -c '
-    for p in 50001 50002 50003; do
-      echo "Failed password for invalid user root from 198.51.100.88 port ${p} ssh2" >> /tmp/test-auth.log
-    done
-  '
+  if [[ "${expected_ttl}" == "5" ]]; then
+    docker exec "${CONTAINER_NAME}" /bin/sh -c '
+      for p in 50001 50002 50003 50004 50005 50006; do
+        echo "Failed password for invalid user root from 198.51.100.88 port ${p} ssh2" >> /tmp/test-auth.log
+      done
+    '
+  else
+    # Wait past the 2s burst-dedup cooldown before simulating a distinct repeat offense.
+    sleep 2.2
+    docker exec "${CONTAINER_NAME}" /bin/sh -c '
+      for p in 50007 50008 50009; do
+        echo "Failed password for invalid user root from 198.51.100.88 port ${p} ssh2" >> /tmp/test-auth.log
+      done
+    '
+  fi
   python3 -c "
 import json, subprocess, time
 last_status = None
