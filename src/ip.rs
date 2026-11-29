@@ -248,11 +248,74 @@ pub fn parse_if_inet6(content: &str) -> Vec<Ipv6Addr> {
     result
 }
 
-/// Collection of whitelisted IPv4/IPv6 CIDR prefixes.
+/// Collection of whitelisted IPv4/IPv6 CIDR prefixes with O(log N) binary-search lookup.
 #[derive(Debug, Clone, Default)]
 pub struct IgnoreList {
     v4: Vec<Ipv4Net>,
     v6: Vec<Ipv6Net>,
+    v4_ranges: Vec<(u32, u32)>,
+    v6_ranges: Vec<(u128, u128)>,
+    v6_prefix64_ranges: Vec<(u64, u64)>,
+}
+
+fn merge_u32_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn merge_u64_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn merge_u128_ranges(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+#[inline]
+fn contains_in_ranges<T: Copy + Ord>(ranges: &[(T, T)], val: T) -> bool {
+    let idx = ranges.partition_point(|&(start, _)| start <= val);
+    idx > 0 && val <= ranges[idx - 1].1
 }
 
 impl IgnoreList {
@@ -318,9 +381,33 @@ impl IgnoreList {
         self.v4.dedup();
         self.v6.sort();
         self.v6.dedup();
+
+        self.v4_ranges = merge_u32_ranges(
+            self.v4
+                .iter()
+                .map(|net| (u32::from(net.network()), u32::from(net.broadcast())))
+                .collect(),
+        );
+        self.v6_ranges = merge_u128_ranges(
+            self.v6
+                .iter()
+                .map(|net| (u128::from(net.network()), u128::from(net.broadcast())))
+                .collect(),
+        );
+        self.v6_prefix64_ranges = merge_u64_ranges(
+            self.v6
+                .iter()
+                .map(|net| {
+                    let start = (u128::from(net.network()) >> 64) as u64;
+                    let end = (u128::from(net.broadcast()) >> 64) as u64;
+                    (start, end)
+                })
+                .collect(),
+        );
     }
 
-    /// Check whether a raw `IpAddr` matches any ignored CIDR.
+    /// Check whether a raw `IpAddr` matches any ignored CIDR in O(log N) time.
+    #[inline]
     pub fn contains_ip(&self, ip: IpAddr) -> bool {
         let normalized = match ip {
             IpAddr::V6(v6) => v6
@@ -330,25 +417,22 @@ impl IgnoreList {
             other => other,
         };
         match normalized {
-            IpAddr::V4(v4) => self.v4.iter().any(|net| net.contains(&v4)),
-            IpAddr::V6(v6) => self.v6.iter().any(|net| net.contains(&v6)),
+            IpAddr::V4(v4) => contains_in_ranges(&self.v4_ranges, u32::from(v4)),
+            IpAddr::V6(v6) => contains_in_ranges(&self.v6_ranges, u128::from(v6)),
         }
     }
 
-    /// Check whether an `IpKey` matches OR overlaps any ignored CIDR.
+    /// Check whether an `IpKey` matches OR overlaps any ignored CIDR in O(log N) time.
     ///
     /// For IPv6 `/64` keys, if *any* whitelisted CIDR (including a `/128` host/admin IP or `::1/128`)
     /// lies inside that `/64` prefix, we return `true` so banning the `/64` cannot bypass the
     /// whitelist or cause collateral lockout of a whitelisted IPv6 host.
+    #[inline]
     pub fn contains_key(&self, key: IpKey) -> bool {
         match key {
-            IpKey::V4(v4) => self.v4.iter().any(|net| net.contains(&v4)),
+            IpKey::V4(v4) => contains_in_ranges(&self.v4_ranges, u32::from(v4)),
             IpKey::V6Prefix(prefix) => {
-                let prefix_addr = v6_prefix_to_addr(prefix);
-                let prefix_net = Ipv6Net::new(prefix_addr, 64).expect("valid /64");
-                self.v6
-                    .iter()
-                    .any(|net| net.contains(&prefix_addr) || prefix_net.contains(&net.addr()))
+                contains_in_ranges(&self.v6_prefix64_ranges, u64::from_be_bytes(prefix))
             }
         }
     }

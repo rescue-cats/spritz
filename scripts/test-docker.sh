@@ -447,8 +447,8 @@ print('    Verified SIGHUP reload updated whitelist_v4 and preserved active kern
 PREROUTING_CHAIN="$(docker exec "${CONTAINER_NAME}" nft list chain inet spritz prerouting)"
 grep -Fq 'iifname' <<< "${PREROUTING_CHAIN}" || fail "SIGHUP did not install iifname rule: ${PREROUTING_CHAIN}"
 
-# Verify progressive ban escalation (5s -> 10s -> 20s) in live kernel nftables timeouts
-for expected_ttl in 5 10 20; do
+# Verify progressive ban escalation (5s -> 10s -> SIGHUP preserving strikes & rule counters -> 20s)
+for expected_ttl in 5 10; do
   docker exec "${CONTAINER_NAME}" /bin/sh -c '
     for p in 50001 50002 50003; do
       echo "Failed password for invalid user root from 198.51.100.88 port ${p} ssh2" >> /tmp/test-auth.log
@@ -470,7 +470,49 @@ for _ in range(25):
 assert matched, f'expected 198.51.100.88 banned with timeout=${expected_ttl}s, got: {last_status}'
 " || fail "Progressive ban escalation failed for expected timeout=${expected_ttl}s"
 done
-echo "    Verified progressive ban escalation in kernel nftables: 5s -> 10s -> 20s (capped)"
+
+# Reload config with unchanged ignore_interfaces: must preserve prerouting rule handles/counters AND EscalationTracker strikes
+PRE_HANDLE="$(docker exec "${CONTAINER_NAME}" nft -a list chain inet spritz prerouting | grep '@banned_v4' | awk '{print $NF}')"
+docker exec "${CONTAINER_NAME}" /bin/sh -c 'sed -i "s/198.51.100.200\/32/198.51.100.200\/32\", \"198.51.100.210\/32/" /tmp/spritz-e2e.toml && kill -HUP 1'
+python3 -c "
+import json, subprocess, time
+ok = False
+for _ in range(25):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    wl = d.get('whitelist_v4', [])
+    logs = subprocess.check_output(['docker', 'logs', '${CONTAINER_NAME}'], stderr=subprocess.STDOUT, text=True)
+    if ('198.51.100.210' in wl or '198.51.100.210/32' in wl) and logs.count(\"tailing file '/tmp/test-auth.log'\") >= 3:
+        ok = True
+        break
+    time.sleep(0.2)
+assert ok, 'Stateful SIGHUP whitelist reload did not complete'
+" || fail "Stateful SIGHUP whitelist reload failed"
+POST_HANDLE="$(docker exec "${CONTAINER_NAME}" nft -a list chain inet spritz prerouting | grep '@banned_v4' | awk '{print $NF}')"
+[[ "${PRE_HANDLE}" == "${POST_HANDLE}" ]] || fail "SIGHUP with unchanged ignore_interfaces flushed prerouting chain (handle ${PRE_HANDLE} -> ${POST_HANDLE})"
+
+# 3rd offense after SIGHUP must still escalate straight to 20s (proving EscalationTracker survived reload)
+docker exec "${CONTAINER_NAME}" /bin/sh -c '
+  for p in 50004 50005 50006; do
+    echo "Failed password for invalid user root from 198.51.100.88 port ${p} ssh2" >> /tmp/test-auth.log
+  done
+'
+python3 -c "
+import json, subprocess, time
+last_status = None
+matched = False
+for _ in range(25):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    last_status = d
+    matches = [b for b in d.get('bans', []) if b['ip'] == '198.51.100.88']
+    if len(matches) == 1 and matches[0]['timeout_secs'] == 20:
+        matched = True
+        break
+    time.sleep(0.2)
+assert matched, f'expected 198.51.100.88 to escalate to 20s across SIGHUP, got: {last_status}'
+" || fail "EscalationTracker did not survive SIGHUP reload"
+echo "    Verified progressive ban escalation (5s -> 10s -> 20s) and stateful SIGHUP (rule counters & strikes preserved)"
 
 # Verify Prometheus exposition output from CLI status
 PROM_OUT="$(docker exec "${CONTAINER_NAME}" spritz status --prometheus)"

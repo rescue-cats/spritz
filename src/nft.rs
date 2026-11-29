@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -246,48 +247,68 @@ impl NftClient {
         }
 
         let t = &self.table_name;
-        let mut v4_prime = Vec::new();
-        let mut v4_del = Vec::new();
-        let mut v4_final = Vec::new();
-        let mut v6_prime = Vec::new();
-        let mut v6_del = Vec::new();
-        let mut v6_final = Vec::new();
+        let mut v4_prime = String::new();
+        let mut v4_del = String::new();
+        let mut v4_final = String::new();
+        let mut v6_prime = String::new();
+        let mut v6_del = String::new();
+        let mut v6_final = String::new();
 
         for key in order {
             let (timeout, comment) = dedup[&key];
             let secs = timeout.as_secs().max(1);
-            let elem = key.nft_element();
-            if key.is_v4() {
-                v4_prime.push(format!("{elem} timeout 1s"));
-                v4_del.push(elem.clone());
-                v4_final.push(format!("{elem} timeout {secs}s comment \"{comment}\""));
+            let (prime, del, fin) = if key.is_v4() {
+                (&mut v4_prime, &mut v4_del, &mut v4_final)
             } else {
-                v6_prime.push(format!("{elem} timeout 1s"));
-                v6_del.push(elem.clone());
-                v6_final.push(format!("{elem} timeout {secs}s comment \"{comment}\""));
+                (&mut v6_prime, &mut v6_del, &mut v6_final)
+            };
+            if !prime.is_empty() {
+                prime.push_str(", ");
+                del.push_str(", ");
+                fin.push_str(", ");
             }
+            let addr = key.as_ip();
+            let _ = write!(prime, "{addr} timeout 1s");
+            let _ = write!(del, "{addr}");
+            let _ = write!(fin, "{addr} timeout {secs}s comment \"{comment}\"");
         }
 
-        let mut script = String::with_capacity(bans.len() * 96);
+        let mut script = String::with_capacity(
+            v4_prime.len()
+                + v4_del.len()
+                + v4_final.len()
+                + v6_prime.len()
+                + v6_del.len()
+                + v6_final.len()
+                + 256,
+        );
         if !v4_final.is_empty() {
-            script.push_str(&format!(
-                "add element inet {t} {SET_BANNED_V4} {{ {} }}\n\
-                 delete element inet {t} {SET_BANNED_V4} {{ {} }}\n\
-                 add element inet {t} {SET_BANNED_V4} {{ {} }}\n",
-                v4_prime.join(", "),
-                v4_del.join(", "),
-                v4_final.join(", "),
-            ));
+            let _ = writeln!(
+                script,
+                "add element inet {t} {SET_BANNED_V4} {{ {v4_prime} }}"
+            );
+            let _ = writeln!(
+                script,
+                "delete element inet {t} {SET_BANNED_V4} {{ {v4_del} }}"
+            );
+            let _ = writeln!(
+                script,
+                "add element inet {t} {SET_BANNED_V4} {{ {v4_final} }}"
+            );
         }
         if !v6_final.is_empty() {
-            script.push_str(&format!(
-                "add element inet {t} {SET_BANNED_V6} {{ {} }}\n\
-                 delete element inet {t} {SET_BANNED_V6} {{ {} }}\n\
-                 add element inet {t} {SET_BANNED_V6} {{ {} }}\n",
-                v6_prime.join(", "),
-                v6_del.join(", "),
-                v6_final.join(", "),
-            ));
+            let _ = writeln!(
+                script,
+                "add element inet {t} {SET_BANNED_V6} {{ {v6_prime} }}"
+            );
+            let _ = writeln!(
+                script,
+                "delete element inet {t} {SET_BANNED_V6} {{ {v6_del} }}"
+            );
+            let _ = writeln!(
+                script,
+                "add element inet {t} {SET_BANNED_V6} {{ {v6_final} }}"
+            );
         }
         Ok(script)
     }
