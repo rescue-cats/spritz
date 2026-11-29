@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,9 @@ use crate::logging::emit_log;
 /// Cap incomplete/single log lines to 64 KiB so giant/binary lines cannot exhaust memory.
 pub const MAX_LINE_BUF_BYTES: usize = 65_536;
 pub const READ_BUF_BYTES: usize = 65_536;
+/// Max 64 KiB chunks drained from one file per round-robin turn (1 MiB) so a noisy file flood
+/// cannot starve other watched files sharing the multiplexed tailer thread.
+const MAX_CHUNKS_PER_PASS: usize = 16;
 
 /// One or more complete UTF-8 log lines read from a log source, separated by `\n`.
 ///
@@ -417,8 +420,20 @@ struct OpenFile {
 
 impl OpenFile {
     fn open(path: &Path, seek_to_end: bool) -> std::io::Result<Self> {
-        let mut file = File::open(path)?;
+        // Open with O_NONBLOCK so a FIFO (named pipe) with no writer can never hang open(2),
+        // then verify via fstat that the opened fd refers to a regular file (rejecting FIFOs,
+        // sockets, and device nodes like /dev/zero while allowing symlinks to regular log files).
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
         let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to tail non-regular file",
+            ));
+        }
         let offset = if seek_to_end {
             file.seek(SeekFrom::End(0))?
         } else {
@@ -433,6 +448,9 @@ impl OpenFile {
         })
     }
 
+    /// Drain up to `MAX_CHUNKS_PER_PASS` chunks from this file.
+    /// Returns `true` if the per-pass budget was reached before EOF (caller should schedule
+    /// another round-robin pass immediately so no single noisy file can starve sibling files).
     fn drain_lines(
         &mut self,
         buf: &mut [u8],
@@ -441,14 +459,16 @@ impl OpenFile {
         shutdown: &AtomicBool,
         log_format: LogFormat,
         pool: Option<&BufferPool>,
-    ) {
-        loop {
+    ) -> bool {
+        let mut chunks_read = 0usize;
+        while chunks_read < MAX_CHUNKS_PER_PASS {
             if shutdown.load(Ordering::Relaxed) {
-                return;
+                return false;
             }
             match self.file.read(buf) {
-                Ok(0) => break,
+                Ok(0) => return false,
                 Ok(n) => {
+                    chunks_read += 1;
                     self.offset += n as u64;
                     let mut out = pool.map(BufferPool::take).unwrap_or_default();
                     if self.chunker.push_bytes_into(&buf[..n], &mut out) {
@@ -459,7 +479,7 @@ impl OpenFile {
                             })
                             .is_err()
                         {
-                            return;
+                            return false;
                         }
                     } else if let Some(p) = pool {
                         p.recycle(out);
@@ -474,10 +494,11 @@ impl OpenFile {
                         || format!("[spritz] error reading log file: {e}"),
                         || json!({ "source_id": source_id, "error": e.to_string() }),
                     );
-                    break;
+                    return false;
                 }
             }
         }
+        true
     }
 
     fn flush_partial(
@@ -503,6 +524,7 @@ struct ManagedFile {
     path: PathBuf,
     parent: PathBuf,
     watch_installed: bool,
+    warned_non_regular: bool,
     current: Option<OpenFile>,
 }
 
@@ -563,65 +585,128 @@ fn poll_managed_file(
     shutdown: &AtomicBool,
     log_format: LogFormat,
     pool: Option<&BufferPool>,
-) {
+) -> bool {
     // Check path metadata BEFORE draining so copytruncate (where a file is truncated to 0
     // and quickly rewritten) is detected before `open.offset` can advance past the truncation.
     match fs::metadata(&f.path) {
-        Ok(meta) => match f.current {
-            None => {
-                if let Ok(mut opened) = OpenFile::open(&f.path, false) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                if !f.warned_non_regular {
+                    f.warned_non_regular = true;
                     emit_log(
                         log_format,
-                        "info",
-                        "open_file",
-                        || format!("[spritz] opened log file '{}'", f.path.display()),
+                        "warn",
+                        "non_regular_file",
+                        || {
+                            format!(
+                                "[spritz] warn: refusing to tail non-regular file '{}'",
+                                f.path.display()
+                            )
+                        },
                         || json!({ "path": f.path.display().to_string() }),
                     );
-                    opened.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
-                    f.current = Some(opened);
                 }
-            }
-            Some(ref mut open) => {
-                if meta.dev() != open.dev || meta.ino() != open.ino {
-                    // Inode rotated (e.g. logrotate rename + create): finish draining old fd first.
+                if let Some(ref mut open) = f.current {
                     open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
                     open.flush_partial(f.source_id, tx, pool);
-                    if let Ok(mut new_open) = OpenFile::open(&f.path, false) {
+                }
+                f.current = None;
+                return false;
+            }
+            f.warned_non_regular = false;
+            match f.current {
+                None => {
+                    if let Ok(mut opened) = OpenFile::open(&f.path, false) {
                         emit_log(
                             log_format,
                             "info",
-                            "log_rotation",
-                            || format!("[spritz] detected log rotation on '{}'", f.path.display()),
+                            "open_file",
+                            || format!("[spritz] opened log file '{}'", f.path.display()),
                             || json!({ "path": f.path.display().to_string() }),
                         );
-                        new_open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
-                        *open = new_open;
+                        let more = opened.drain_lines(
+                            read_buf,
+                            f.source_id,
+                            tx,
+                            shutdown,
+                            log_format,
+                            pool,
+                        );
+                        f.current = Some(opened);
+                        return more;
                     }
-                } else if meta.len() < open.offset {
-                    // Truncated in place (e.g. logrotate copytruncate)
-                    emit_log(
-                        log_format,
-                        "info",
-                        "log_truncation",
-                        || format!("[spritz] detected log truncation on '{}'", f.path.display()),
-                        || json!({ "path": f.path.display().to_string() }),
-                    );
-                    if open.file.seek(SeekFrom::Start(0)).is_ok() {
-                        open.offset = 0;
-                        open.chunker.clear();
+                    false
+                }
+                Some(ref mut open) => {
+                    if meta.dev() != open.dev || meta.ino() != open.ino {
+                        // Inode rotated (e.g. logrotate rename + create): finish draining old fd first.
                         open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
+                        open.flush_partial(f.source_id, tx, pool);
+                        if let Ok(mut new_open) = OpenFile::open(&f.path, false) {
+                            emit_log(
+                                log_format,
+                                "info",
+                                "log_rotation",
+                                || {
+                                    format!(
+                                        "[spritz] detected log rotation on '{}'",
+                                        f.path.display()
+                                    )
+                                },
+                                || json!({ "path": f.path.display().to_string() }),
+                            );
+                            let more = new_open.drain_lines(
+                                read_buf,
+                                f.source_id,
+                                tx,
+                                shutdown,
+                                log_format,
+                                pool,
+                            );
+                            *open = new_open;
+                            return more;
+                        }
+                        false
+                    } else if meta.len() < open.offset {
+                        // Truncated in place (e.g. logrotate copytruncate)
+                        emit_log(
+                            log_format,
+                            "info",
+                            "log_truncation",
+                            || {
+                                format!(
+                                    "[spritz] detected log truncation on '{}'",
+                                    f.path.display()
+                                )
+                            },
+                            || json!({ "path": f.path.display().to_string() }),
+                        );
+                        if open.file.seek(SeekFrom::Start(0)).is_ok() {
+                            open.offset = 0;
+                            open.chunker.clear();
+                            return open.drain_lines(
+                                read_buf,
+                                f.source_id,
+                                tx,
+                                shutdown,
+                                log_format,
+                                pool,
+                            );
+                        }
+                        false
+                    } else {
+                        open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool)
                     }
-                } else {
-                    open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
                 }
             }
-        },
+        }
         Err(_) => {
             // File temporarily absent during rotation; drain any remaining tail written to the
             // open fd before unlink and keep waiting for recreation.
             if let Some(ref mut open) = f.current {
-                open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
+                return open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
             }
+            false
         }
     }
 }
@@ -671,11 +756,13 @@ fn run_multiplexed_file_tailer(
     let mut read_buf = vec![0u8; READ_BUF_BYTES];
 
     let mut files: Vec<ManagedFile> = Vec::with_capacity(specs.len());
-    for spec in specs {
+    let mut more_pending = vec![false; specs.len()];
+    for (idx, spec) in specs.into_iter().enumerate() {
         let parent = parent_dir(&spec.path);
         let watch_installed =
             ensure_parent_watch(&mut watcher, &mut watched_dirs, &parent, true, log_format);
 
+        let mut warned_non_regular = false;
         let mut current = match OpenFile::open(&spec.path, spec.start_at_end) {
             Ok(f) => {
                 emit_log(
@@ -686,6 +773,22 @@ fn run_multiplexed_file_tailer(
                     || json!({ "path": spec.path.display().to_string() }),
                 );
                 Some(f)
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                warned_non_regular = true;
+                emit_log(
+                    log_format,
+                    "warn",
+                    "non_regular_file",
+                    || {
+                        format!(
+                            "[spritz] warn: refusing to tail non-regular file '{}'",
+                            spec.path.display()
+                        )
+                    },
+                    || json!({ "path": spec.path.display().to_string() }),
+                );
+                None
             }
             Err(e) => {
                 emit_log(
@@ -706,7 +809,7 @@ fn run_multiplexed_file_tailer(
 
         if !spec.start_at_end {
             if let Some(ref mut open) = current {
-                open.drain_lines(
+                more_pending[idx] = open.drain_lines(
                     &mut read_buf,
                     spec.source_id,
                     tx,
@@ -722,6 +825,7 @@ fn run_multiplexed_file_tailer(
             path: spec.path,
             parent,
             watch_installed,
+            warned_non_regular,
             current,
         });
     }
@@ -736,12 +840,16 @@ fn run_multiplexed_file_tailer(
             Duration::from_millis(250)
         };
 
+        let has_more_pending = more_pending.iter().any(|&m| m);
         let is_periodic_sweep = {
             let (lock, cvar) = &**wake;
             let Ok(mut state) = lock.lock() else {
                 break;
             };
-            let has_pending = state.shutdown || state.all_dirty || state.dirty.iter().any(|&d| d);
+            let has_pending = has_more_pending
+                || state.shutdown
+                || state.all_dirty
+                || state.dirty.iter().any(|&d| d);
             if !has_pending {
                 if let Ok((guard, _)) = cvar.wait_timeout(state, poll_wait) {
                     state = guard;
@@ -752,11 +860,12 @@ fn run_multiplexed_file_tailer(
             if state.shutdown || shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            let sweep = state.all_dirty || !state.dirty.iter().any(|&d| d);
+            let sweep = state.all_dirty || (!has_more_pending && !state.dirty.iter().any(|&d| d));
             state.all_dirty = false;
-            for (dst, src) in dirty_flags.iter_mut().zip(state.dirty.iter_mut()) {
-                *dst = sweep || *src;
-                *src = false;
+            for idx in 0..dirty_flags.len() {
+                dirty_flags[idx] = sweep || state.dirty[idx] || more_pending[idx];
+                state.dirty[idx] = false;
+                more_pending[idx] = false;
             }
             sweep
         };
@@ -789,7 +898,8 @@ fn run_multiplexed_file_tailer(
                     }
                 }
             }
-            poll_managed_file(f, &mut read_buf, tx, shutdown, log_format, pool.as_ref());
+            more_pending[idx] =
+                poll_managed_file(f, &mut read_buf, tx, shutdown, log_format, pool.as_ref());
         }
     }
 }
@@ -1198,6 +1308,7 @@ mod tests {
             path: log_path.clone(),
             parent: dir.path().to_path_buf(),
             watch_installed: true,
+            warned_non_regular: false,
             current: Some(OpenFile::open(&log_path, true).unwrap()),
         };
         assert_eq!(managed.current.as_ref().unwrap().offset, 100);
@@ -1317,5 +1428,120 @@ mod tests {
         let status = taken.wait().unwrap();
         assert!(!status.success());
         registry.unregister(&handle);
+    }
+
+    #[test]
+    fn multiplexed_tailer_rejects_fifo_and_device_without_blocking_sibling_files() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("evil.fifo");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_fifo is a valid NUL-terminated path in our temporary directory.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let dev_zero_link = dir.path().join("zero.log");
+        symlink("/dev/zero", &dev_zero_link).unwrap();
+
+        let healthy_path = dir.path().join("healthy.log");
+        fs::write(&healthy_path, "init\n").unwrap();
+
+        let (tx, rx) = mpsc::sync_channel(64);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tailer = spawn_multiplexed_file_tailer(
+            vec![
+                FileSourceSpec {
+                    source_id: 1,
+                    path: fifo_path,
+                    start_at_end: true,
+                },
+                FileSourceSpec {
+                    source_id: 2,
+                    path: dev_zero_link,
+                    start_at_end: true,
+                },
+                FileSourceSpec {
+                    source_id: 3,
+                    path: healthy_path.clone(),
+                    start_at_end: true,
+                },
+            ],
+            tx,
+            Arc::clone(&shutdown),
+            LogFormat::Text,
+            None,
+        );
+
+        thread::sleep(Duration::from_millis(150));
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&healthy_path)
+                .unwrap();
+            writeln!(f, "healthy-event").unwrap();
+        }
+
+        let ev = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(ev.source_id, 3);
+        assert_eq!(ev.lines().collect::<Vec<_>>(), vec!["healthy-event"]);
+
+        shutdown.store(true, Ordering::Relaxed);
+        tailer.join();
+    }
+
+    #[test]
+    fn poll_managed_file_yields_after_per_pass_budget_for_round_robin_fairness() {
+        let dir = tempdir().unwrap();
+        let noisy_path = dir.path().join("noisy.log");
+        // Write > 1 MiB (MAX_CHUNKS_PER_PASS * READ_BUF_BYTES) so one pass must yield.
+        let line = format!("{}\n", "X".repeat(63));
+        let payload = line.repeat((MAX_CHUNKS_PER_PASS + 4) * (READ_BUF_BYTES / 64));
+        fs::write(&noisy_path, &payload).unwrap();
+
+        let mut managed = ManagedFile {
+            source_id: 0,
+            path: noisy_path.clone(),
+            parent: dir.path().to_path_buf(),
+            watch_installed: true,
+            warned_non_regular: false,
+            current: Some(OpenFile::open(&noisy_path, false).unwrap()),
+        };
+
+        let (tx, rx) = mpsc::sync_channel(64);
+        let shutdown = AtomicBool::new(false);
+        let mut read_buf = vec![0u8; READ_BUF_BYTES];
+
+        let more = poll_managed_file(
+            &mut managed,
+            &mut read_buf,
+            &tx,
+            &shutdown,
+            LogFormat::Text,
+            None,
+        );
+        assert!(
+            more,
+            "expected poll_managed_file to yield after MAX_CHUNKS_PER_PASS"
+        );
+
+        let mut received = 0usize;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, MAX_CHUNKS_PER_PASS);
+
+        // Second pass drains the remainder and signals EOF (false).
+        let more2 = poll_managed_file(
+            &mut managed,
+            &mut read_buf,
+            &tx,
+            &shutdown,
+            LogFormat::Text,
+            None,
+        );
+        assert!(!more2, "expected second pass to finish draining");
     }
 }
