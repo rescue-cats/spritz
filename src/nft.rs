@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::config::{validate_comment_safe, validate_interface_name, validate_nft_ident};
+use crate::config::{
+    validate_comment_safe, validate_interface_name, validate_nft_ident, LogFormat,
+};
 use crate::ip::{IgnoreList, IpKey};
+use crate::logging::emit_json_log;
 
 pub const SET_WHITELIST_V4: &str = "whitelist_v4";
 pub const SET_WHITELIST_V6: &str = "whitelist_v6";
@@ -21,6 +24,7 @@ pub struct NftClient {
     nft_bin: PathBuf,
     table_name: String,
     dry_run: bool,
+    log_format: LogFormat,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,6 +45,14 @@ pub struct TableStatus {
     pub whitelist_v4: Vec<String>,
     pub whitelist_v6: Vec<String>,
     pub bans: Vec<BanEntry>,
+    #[serde(default)]
+    pub total_dropped_packets_v4: u64,
+    #[serde(default)]
+    pub total_dropped_bytes_v4: u64,
+    #[serde(default)]
+    pub total_dropped_packets_v6: u64,
+    #[serde(default)]
+    pub total_dropped_bytes_v6: u64,
 }
 
 impl NftClient {
@@ -55,7 +67,21 @@ impl NftClient {
             nft_bin: nft_bin.into(),
             table_name,
             dry_run,
+            log_format: LogFormat::Text,
         })
+    }
+
+    pub fn with_log_format(mut self, log_format: LogFormat) -> Self {
+        self.log_format = log_format;
+        self
+    }
+
+    pub fn set_log_format(&mut self, log_format: LogFormat) {
+        self.log_format = log_format;
+    }
+
+    pub fn is_missing_table_or_set_error(err: &str) -> bool {
+        err.contains("No such file or directory") || err.contains("does not exist")
     }
 
     pub fn table_name(&self) -> &str {
@@ -140,10 +166,10 @@ impl NftClient {
             "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_WHITELIST_V6} return\n"
         ));
         s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_BANNED_V4} drop\n"
+            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_BANNED_V4} counter drop\n"
         ));
         s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:ffff:: @{SET_BANNED_V6} drop\n"
+            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:ffff:: @{SET_BANNED_V6} counter drop\n"
         ));
         Ok(s)
     }
@@ -195,7 +221,8 @@ impl NftClient {
             return Ok(String::new());
         }
 
-        // Preserve insertion order while deduplicating repeated keys (last entry wins).
+        // Preserve insertion order while deduplicating repeated keys (longest timeout wins so
+        // a shorter jail ban in the same batch never downgrades a longer or escalated ban).
         let mut order: Vec<IpKey> = Vec::with_capacity(bans.len());
         let mut dedup: HashMap<IpKey, (Duration, &str)> = HashMap::with_capacity(bans.len());
         for (key, timeout, comment) in bans {
@@ -205,10 +232,17 @@ impl NftClient {
                 ));
             }
             validate_comment_safe(comment, "ban comment")?;
-            if !dedup.contains_key(key) {
-                order.push(*key);
+            match dedup.get_mut(key) {
+                Some(existing) => {
+                    if *timeout >= existing.0 {
+                        *existing = (*timeout, comment.as_str());
+                    }
+                }
+                None => {
+                    order.push(*key);
+                    dedup.insert(*key, (*timeout, comment.as_str()));
+                }
             }
-            dedup.insert(*key, (*timeout, comment.as_str()));
         }
 
         let t = &self.table_name;
@@ -337,7 +371,14 @@ impl NftClient {
 
     pub fn apply_script(&self, script: &str) -> Result<(), String> {
         if self.dry_run {
-            eprintln!("[dry-run] nft -f - <<EOF\n{script}EOF");
+            match self.log_format {
+                LogFormat::Text => eprintln!("[dry-run] nft -f - <<EOF\n{script}EOF"),
+                LogFormat::Json => emit_json_log(
+                    "info",
+                    "dry_run_nft",
+                    json!({ "table": self.table_name, "script": script }),
+                ),
+            }
             return Ok(());
         }
 
@@ -350,9 +391,12 @@ impl NftClient {
             .map_err(|e| format!("failed to spawn '{}': {e}", self.nft_bin.display()))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(script.as_bytes())
-                .map_err(|e| format!("failed writing nft script to stdin: {e}"))?;
+            if let Err(e) = stdin.write_all(script.as_bytes()) {
+                // Ignore BrokenPipe so we still reap the child and surface nft's real stderr error.
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(format!("failed writing nft script to stdin: {e}"));
+                }
+            }
         }
 
         let output = child
@@ -381,13 +425,17 @@ impl NftClient {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("No such file or directory") || stderr.contains("does not exist") {
+            if Self::is_missing_table_or_set_error(&stderr) {
                 return Ok(TableStatus {
                     table: self.table_name.clone(),
                     exists: false,
                     whitelist_v4: Vec::new(),
                     whitelist_v6: Vec::new(),
                     bans: Vec::new(),
+                    total_dropped_packets_v4: 0,
+                    total_dropped_bytes_v4: 0,
+                    total_dropped_packets_v6: 0,
+                    total_dropped_bytes_v6: 0,
                 });
             }
             return Err(format!(
@@ -414,8 +462,52 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
     let mut whitelist_v4 = Vec::new();
     let mut whitelist_v6 = Vec::new();
     let mut bans = Vec::new();
+    let mut total_dropped_packets_v4 = 0u64;
+    let mut total_dropped_bytes_v4 = 0u64;
+    let mut total_dropped_packets_v6 = 0u64;
+    let mut total_dropped_bytes_v6 = 0u64;
 
     for item in items {
+        if let Some(rule_obj) = item.get("rule") {
+            if rule_obj.get("chain").and_then(|v| v.as_str()) == Some(CHAIN_PREROUTING) {
+                if let Some(exprs) = rule_obj.get("expr").and_then(|v| v.as_array()) {
+                    let mut target_set: Option<&str> = None;
+                    let mut rule_packets = 0u64;
+                    let mut rule_bytes = 0u64;
+                    for expr in exprs {
+                        if let Some(m) = expr.get("match") {
+                            if let Some(right) = m.get("right").and_then(|v| v.as_str()) {
+                                if right == format!("@{SET_BANNED_V4}") {
+                                    target_set = Some(SET_BANNED_V4);
+                                } else if right == format!("@{SET_BANNED_V6}") {
+                                    target_set = Some(SET_BANNED_V6);
+                                }
+                            }
+                        } else if let Some(c) = expr.get("counter") {
+                            rule_packets = json_number_as_u64(c.get("packets")).unwrap_or(0);
+                            rule_bytes = json_number_as_u64(c.get("bytes")).unwrap_or(0);
+                        }
+                    }
+                    match target_set {
+                        Some(SET_BANNED_V4) => {
+                            total_dropped_packets_v4 =
+                                total_dropped_packets_v4.saturating_add(rule_packets);
+                            total_dropped_bytes_v4 =
+                                total_dropped_bytes_v4.saturating_add(rule_bytes);
+                        }
+                        Some(SET_BANNED_V6) => {
+                            total_dropped_packets_v6 =
+                                total_dropped_packets_v6.saturating_add(rule_packets);
+                            total_dropped_bytes_v6 =
+                                total_dropped_bytes_v6.saturating_add(rule_bytes);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+
         let Some(set_obj) = item.get("set") else {
             continue;
         };
@@ -470,6 +562,10 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
         whitelist_v4,
         whitelist_v6,
         bans,
+        total_dropped_packets_v4,
+        total_dropped_bytes_v4,
+        total_dropped_packets_v6,
+        total_dropped_bytes_v6,
     })
 }
 
@@ -477,7 +573,7 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
 /// Reads straight from nftables state with zero HTTP server or daemon IPC.
 pub fn format_prometheus_metrics(status: &TableStatus) -> String {
     let tbl = escape_prom_label(&status.table);
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(768);
 
     out.push_str(
         "# HELP spritz_table_exists Whether the spritz nftables table exists (1 = yes, 0 = no).\n",
@@ -513,33 +609,74 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
         status.whitelist_v6.len()
     ));
 
-    let mut per_jail: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    // True monotonic lifetime drop counters maintained directly by kernel prerouting drop rules
+    // (never decrease when individual set elements expire).
+    out.push_str(
+        "# HELP spritz_dropped_packets_total Monotonic total packets dropped by nftables ban rules.\n",
+    );
+    out.push_str("# TYPE spritz_dropped_packets_total counter\n");
+    out.push_str(&format!(
+        "spritz_dropped_packets_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+        status.total_dropped_packets_v4
+    ));
+    out.push_str(&format!(
+        "spritz_dropped_packets_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+        status.total_dropped_packets_v6
+    ));
+
+    out.push_str(
+        "# HELP spritz_dropped_bytes_total Monotonic total bytes dropped by nftables ban rules.\n",
+    );
+    out.push_str("# TYPE spritz_dropped_bytes_total counter\n");
+    out.push_str(&format!(
+        "spritz_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+        status.total_dropped_bytes_v4
+    ));
+    out.push_str(&format!(
+        "spritz_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+        status.total_dropped_bytes_v6
+    ));
+
+    // Per-jail breakdowns over currently active ban elements (gauges, since entries expire).
+    let mut per_jail: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
     for b in &status.bans {
         let jail = b.comment.as_deref().unwrap_or("unknown");
-        let entry = per_jail.entry(jail).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(b.packets);
-        entry.1 = entry.1.saturating_add(b.bytes);
+        let entry = per_jail.entry(jail).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(b.packets);
+        entry.2 = entry.2.saturating_add(b.bytes);
     }
 
     out.push_str(
-        "# HELP spritz_dropped_packets_total Packets dropped by active nftables ban entries.\n",
+        "# HELP spritz_active_bans_by_jail Currently active bans grouped by jail/reason.\n",
     );
-    out.push_str("# TYPE spritz_dropped_packets_total counter\n");
-    for (jail, (packets, _)) in &per_jail {
+    out.push_str("# TYPE spritz_active_bans_by_jail gauge\n");
+    for (jail, (count, _, _)) in &per_jail {
         let j = escape_prom_label(jail);
         out.push_str(&format!(
-            "spritz_dropped_packets_total{{table=\"{tbl}\",jail=\"{j}\"}} {packets}\n"
+            "spritz_active_bans_by_jail{{table=\"{tbl}\",jail=\"{j}\"}} {count}\n"
         ));
     }
 
     out.push_str(
-        "# HELP spritz_dropped_bytes_total Bytes dropped by active nftables ban entries.\n",
+        "# HELP spritz_active_ban_dropped_packets Packets dropped by currently active ban entries per jail.\n",
     );
-    out.push_str("# TYPE spritz_dropped_bytes_total counter\n");
-    for (jail, (_, bytes)) in &per_jail {
+    out.push_str("# TYPE spritz_active_ban_dropped_packets gauge\n");
+    for (jail, (_, packets, _)) in &per_jail {
         let j = escape_prom_label(jail);
         out.push_str(&format!(
-            "spritz_dropped_bytes_total{{table=\"{tbl}\",jail=\"{j}\"}} {bytes}\n"
+            "spritz_active_ban_dropped_packets{{table=\"{tbl}\",jail=\"{j}\"}} {packets}\n"
+        ));
+    }
+
+    out.push_str(
+        "# HELP spritz_active_ban_dropped_bytes Bytes dropped by currently active ban entries per jail.\n",
+    );
+    out.push_str("# TYPE spritz_active_ban_dropped_bytes gauge\n");
+    for (jail, (_, _, bytes)) in &per_jail {
+        let j = escape_prom_label(jail);
+        out.push_str(&format!(
+            "spritz_active_ban_dropped_bytes{{table=\"{tbl}\",jail=\"{j}\"}} {bytes}\n"
         ));
     }
 
@@ -688,6 +825,22 @@ mod tests {
                   "counter": {"packets": 4, "bytes": 320}
                 }
               }]
+            }},
+            {"rule": {
+              "family": "inet", "table": "spritz", "chain": "prerouting", "handle": 9,
+              "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": "@banned_v4"}},
+                {"counter": {"packets": 120, "bytes": 7200}},
+                {"drop": null}
+              ]
+            }},
+            {"rule": {
+              "family": "inet", "table": "spritz", "chain": "prerouting", "handle": 10,
+              "expr": [
+                {"match": {"op": "==", "left": {"&": []}, "right": "@banned_v6"}},
+                {"counter": {"packets": 9, "bytes": 720}},
+                {"drop": null}
+              ]
             }}
           ]
         }"#;
@@ -702,6 +855,10 @@ mod tests {
         assert_eq!(status.bans[1].ip, "203.0.113.42");
         assert_eq!(status.bans[1].comment.as_deref(), Some("sshd"));
         assert_eq!(status.bans[1].packets, 17);
+        assert_eq!(status.total_dropped_packets_v4, 120);
+        assert_eq!(status.total_dropped_bytes_v4, 7200);
+        assert_eq!(status.total_dropped_packets_v6, 9);
+        assert_eq!(status.total_dropped_bytes_v6, 720);
     }
 
     #[test]
@@ -711,7 +868,8 @@ mod tests {
         let init = client.build_init_script(&ignores);
         assert!(init.contains("add table inet spritz"));
         assert!(init.contains("ip saddr @whitelist_v4 return"));
-        assert!(init.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 drop"));
+        assert!(init.contains("ip saddr @banned_v4 counter drop"));
+        assert!(init.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 counter drop"));
         assert!(!init.contains("flush set inet spritz banned_v4"));
 
         let ban = client
@@ -727,12 +885,12 @@ mod tests {
             .build_ban_batch_script(&[
                 (
                     IpKey::V4("203.0.113.9".parse().unwrap()),
-                    Duration::from_secs(60),
+                    Duration::from_secs(600),
                     "sshd".into(),
                 ),
                 (
                     IpKey::V4("203.0.113.9".parse().unwrap()),
-                    Duration::from_secs(300),
+                    Duration::from_secs(60),
                     "nginx".into(),
                 ),
                 (
@@ -747,9 +905,9 @@ mod tests {
                 ),
             ])
             .unwrap();
-        // Deduplicated: 203.0.113.9 appears once in each of the 3 IPv4 lines with latest timeout/comment
+        // Deduplicated: 203.0.113.9 appears once in each of the 3 IPv4 lines and keeps the longer 600s ban
         assert_eq!(batch.matches("203.0.113.9").count(), 3);
-        assert!(batch.contains("203.0.113.9 timeout 300s comment \"nginx\""));
+        assert!(batch.contains("203.0.113.9 timeout 600s comment \"sshd\""));
         assert!(batch.contains("203.0.113.10 timeout 300s comment \"sshd\""));
         assert!(batch.contains("add element inet spritz banned_v6 { 2001:db8:abcd:1234:: timeout 600s comment \"sshd\" }"));
     }
@@ -771,7 +929,7 @@ mod tests {
             .find(r#"add rule inet spritz prerouting iifname { "lo", "wg0" } return"#)
             .expect("missing iifname return rule");
         let drop_pos = with_if
-            .find("ip saddr @banned_v4 drop")
+            .find("ip saddr @banned_v4 counter drop")
             .expect("missing drop rule");
         assert!(if_pos < drop_pos);
 
@@ -788,6 +946,10 @@ mod tests {
             exists: true,
             whitelist_v4: vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()],
             whitelist_v6: vec!["::1".into()],
+            total_dropped_packets_v4: 100,
+            total_dropped_bytes_v4: 6000,
+            total_dropped_packets_v6: 5,
+            total_dropped_bytes_v6: 400,
             bans: vec![
                 BanEntry {
                     ip: "203.0.113.1".into(),
@@ -825,10 +987,23 @@ mod tests {
         assert!(prom.contains("spritz_active_bans{table=\"spritz\",family=\"ipv6\"} 1\n"));
         assert!(prom.contains("spritz_whitelist_entries{table=\"spritz\",family=\"ipv4\"} 2\n"));
         assert!(prom.contains("spritz_whitelist_entries{table=\"spritz\",family=\"ipv6\"} 1\n"));
-        assert!(prom.contains("spritz_dropped_packets_total{table=\"spritz\",jail=\"sshd\"} 15\n"));
-        assert!(prom.contains("spritz_dropped_bytes_total{table=\"spritz\",jail=\"sshd\"} 1000\n"));
+        assert!(
+            prom.contains("spritz_dropped_packets_total{table=\"spritz\",family=\"ipv4\"} 100\n")
+        );
+        assert!(prom.contains("spritz_dropped_packets_total{table=\"spritz\",family=\"ipv6\"} 5\n"));
+        assert!(
+            prom.contains("spritz_dropped_bytes_total{table=\"spritz\",family=\"ipv4\"} 6000\n")
+        );
+        assert!(prom.contains("spritz_dropped_bytes_total{table=\"spritz\",family=\"ipv6\"} 400\n"));
+        assert!(prom.contains("spritz_active_bans_by_jail{table=\"spritz\",jail=\"sshd\"} 2\n"));
+        assert!(
+            prom.contains("spritz_active_ban_dropped_packets{table=\"spritz\",jail=\"sshd\"} 15\n")
+        );
+        assert!(
+            prom.contains("spritz_active_ban_dropped_bytes{table=\"spritz\",jail=\"sshd\"} 1000\n")
+        );
         assert!(prom.contains(
-            "spritz_dropped_packets_total{table=\"spritz\",jail=\"quote\\\"slash\\\\jail\"} 2\n"
+            "spritz_active_ban_dropped_packets{table=\"spritz\",jail=\"quote\\\"slash\\\\jail\"} 2\n"
         ));
 
         let missing = TableStatus {
@@ -837,6 +1012,10 @@ mod tests {
             whitelist_v4: vec![],
             whitelist_v6: vec![],
             bans: vec![],
+            total_dropped_packets_v4: 0,
+            total_dropped_bytes_v4: 0,
+            total_dropped_packets_v6: 0,
+            total_dropped_bytes_v6: 0,
         };
         assert!(format_prometheus_metrics(&missing)
             .contains("spritz_table_exists{table=\"spritz\"} 0\n"));

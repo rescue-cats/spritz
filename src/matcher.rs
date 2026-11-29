@@ -5,8 +5,8 @@ use regex::{CaptureLocations, Regex, RegexSet};
 
 /// Linear-time IPv4 or IPv6 capture token replacing `<HOST>` in jail patterns.
 /// - IPv4 matches dotted quads without consuming trailing `:port`.
-/// - IPv6 matches standard and IPv4-mapped IPv6 addresses.
-pub const HOST_PATTERN: &str = r"(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:\.(?:\d{1,3}\.){3}\d{1,3})?)";
+/// - IPv6 matches standard and IPv4-mapped IPv6 addresses (e.g. `::ffff:203.0.113.42`).
+pub const HOST_PATTERN: &str = r"(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{0,4}))";
 
 #[derive(Debug, Clone)]
 struct CompiledFailRegex {
@@ -129,7 +129,10 @@ impl JailMatcher {
             if self.is_ignored(capped) {
                 return None;
             }
-            for (compiled, locs) in self.fail_regexes.iter().zip(&mut scratch.locs) {
+            // Jump directly to matching regex index(es) rather than re-scanning every pattern.
+            for idx in set.matches(capped) {
+                let compiled = &self.fail_regexes[idx];
+                let locs = &mut scratch.locs[idx];
                 if compiled.regex.captures_read(locs, capped).is_some() {
                     if let Some((start, end)) = locs.get(compiled.ip_group) {
                         let raw = capped[start..end]
@@ -176,7 +179,8 @@ impl JailMatcher {
             if self.is_ignored(capped) {
                 return None;
             }
-            for compiled in &self.fail_regexes {
+            for idx in set.matches(capped) {
+                let compiled = &self.fail_regexes[idx];
                 if let Some(caps) = compiled.regex.captures(capped) {
                     if let Some(m) = caps.get(compiled.ip_group) {
                         let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
@@ -294,6 +298,15 @@ mod tests {
                 "Failed password for invalid user bob from 2001:db8:abcd:1::9 port 51234 ssh2"
             ),
             Some("2001:db8:abcd:1::9".parse().unwrap())
+        );
+        // Dual-stack IPv4-mapped IPv6 addresses must match <HOST>
+        assert_eq!(
+            m.match_line("Failed password for root from ::ffff:203.0.113.42 port 44122 ssh2"),
+            Some("::ffff:203.0.113.42".parse().unwrap())
+        );
+        assert_eq!(
+            m.match_line("error client: [::ffff:198.51.100.7]:443 denied"),
+            Some("::ffff:198.51.100.7".parse().unwrap())
         );
         assert_eq!(
             m.match_line("error client: 198.51.100.12:8080 denied"),

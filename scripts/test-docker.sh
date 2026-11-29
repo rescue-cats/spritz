@@ -476,22 +476,51 @@ echo "    Verified progressive ban escalation in kernel nftables: 5s -> 10s -> 2
 PROM_OUT="$(docker exec "${CONTAINER_NAME}" spritz status --prometheus)"
 grep -Fq 'spritz_table_exists{table="spritz"} 1' <<< "${PROM_OUT}" || fail "Prometheus output missing table_exists: ${PROM_OUT}"
 grep -Fq 'spritz_active_bans{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_bans: ${PROM_OUT}"
-grep -Fq 'spritz_dropped_packets_total{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing dropped_packets_total: ${PROM_OUT}"
+grep -Fq 'spritz_dropped_packets_total{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing monotonic dropped_packets_total: ${PROM_OUT}"
+grep -Fq 'spritz_active_bans_by_jail{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_bans_by_jail: ${PROM_OUT}"
+grep -Fq 'spritz_active_ban_dropped_packets{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_ban_dropped_packets: ${PROM_OUT}"
 echo "    Verified spritz status --prometheus metrics output"
 
-# Verify --log-format json emits valid NDJSON on stderr in dry-run
+# Verify --log-format json emits 100% valid NDJSON on stderr (zero leaked plain-text lines)
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'timeout 1s spritz run -c /tmp/spritz-e2e.toml --dry-run --log-format json 2>&1 || true' | python3 -c '
 import json, sys
 events = []
-for line in sys.stdin:
-    line = line.strip()
-    if line.startswith("{"):
-        events.append(json.loads(line))
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    events.append(json.loads(line))
 assert any(e.get("event") == "init" and e.get("table") == "spritz" for e in events), f"missing JSON init event: {events}"
-print("    Verified --log-format json NDJSON daemon logging")
+assert any(e.get("event") == "tail_file" for e in events), f"missing JSON tail_file event: {events}"
+print(f"    Verified --log-format json pure NDJSON daemon logging ({len(events)} JSON lines, 0 plain-text leaks)")
 ' || fail "JSON log format verification failed"
 
+# Verify self-healing nftables recovery when table is externally removed while daemon is running
+docker exec "${CONTAINER_NAME}" spritz teardown >/dev/null
+docker exec "${CONTAINER_NAME}" /bin/sh -c '
+  for p in 60001 60002 60003; do
+    echo "Failed password for invalid user root from 198.51.100.99 port ${p} ssh2" >> /tmp/test-auth.log
+  done
+'
+python3 -c "
+import json, subprocess, time
+recovered = False
+last_status = None
+for _ in range(25):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    last_status = d
+    ips = [b['ip'] for b in d.get('bans', [])]
+    if d.get('exists') and '198.51.100.99' in ips:
+        recovered = True
+        break
+    time.sleep(0.2)
+assert recovered, f'Daemon did not auto-recover missing nftables table: status={last_status}'
+print('    Verified self-healing nftables recovery after external table teardown')
+" || fail "Self-healing nftables recovery check failed"
+
 # Verify invalid config on SIGHUP is rejected without killing the daemon
+docker exec "${CONTAINER_NAME}" spritz ban 198.51.100.42 -t 60s -r pre-bad-sighup >/dev/null
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'echo "not = [valid toml" > /tmp/spritz-e2e.toml && kill -HUP 1'
 python3 -c "
 import subprocess, time

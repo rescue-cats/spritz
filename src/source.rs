@@ -1,19 +1,25 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::json;
+
+use crate::config::LogFormat;
+use crate::logging::emit_log;
 
 /// Cap incomplete/single log lines to 64 KiB so giant/binary lines cannot exhaust memory.
-const MAX_LINE_BUF_BYTES: usize = 65_536;
-const READ_BUF_BYTES: usize = 65_536;
+pub const MAX_LINE_BUF_BYTES: usize = 65_536;
+pub const READ_BUF_BYTES: usize = 65_536;
 
 /// One or more complete UTF-8 log lines read from a log source, separated by `\n`.
 ///
@@ -34,21 +40,22 @@ impl LogEvent {
 }
 
 /// Incremental UTF-8 line framer with strict per-line byte caps (`MAX_LINE_BUF_BYTES`).
-/// Shared by both file and journald tailers so overflow behavior is identical.
+/// Shared by file tailers, journald tailers, and offline `spritz test` so overflow and
+/// non-UTF-8 behavior is identical everywhere.
 #[derive(Debug, Default)]
-struct LineChunker {
+pub struct LineChunker {
     partial: Vec<u8>,
     dropping_overflow: bool,
 }
 
 impl LineChunker {
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.partial.clear();
         self.dropping_overflow = false;
     }
 
     /// Frame raw bytes read from a file or pipe into a `\n`-delimited batch of complete lines.
-    fn push_bytes(&mut self, bytes: &[u8]) -> Option<String> {
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Option<String> {
         let mut out = String::new();
         let mut slice = bytes;
 
@@ -110,8 +117,8 @@ impl LineChunker {
         }
     }
 
-    /// Flush any remaining unterminated partial line on stream EOF.
-    fn flush_partial(&mut self) -> Option<String> {
+    /// Flush any remaining unterminated partial line on stream EOF or rotation.
+    pub fn flush_partial(&mut self) -> Option<String> {
         if self.partial.is_empty() {
             self.dropping_overflow = false;
             return None;
@@ -177,6 +184,119 @@ impl ChildRegistry {
     }
 }
 
+struct WatchRoute {
+    file_name: Option<OsString>,
+    wake: SyncSender<()>,
+}
+
+/// Shared single-inotify watcher multiplexing filesystem notifications across all file tailers.
+/// Avoids spawning one `notify` background thread + inotify instance per watched log file, and
+/// enables instant wakeups on daemon shutdown / SIGHUP reload.
+pub struct FileWatcherHub {
+    watcher: Mutex<Option<RecommendedWatcher>>,
+    watched_dirs: Mutex<HashSet<PathBuf>>,
+    routes: Arc<Mutex<Vec<WatchRoute>>>,
+}
+
+impl FileWatcherHub {
+    pub fn new() -> Arc<Self> {
+        let routes: Arc<Mutex<Vec<WatchRoute>>> = Arc::new(Mutex::new(Vec::new()));
+        let routes_cb = Arc::clone(&routes);
+        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            let Ok(guard) = routes_cb.lock() else {
+                return;
+            };
+            match res {
+                Ok(ev) => {
+                    for route in guard.iter() {
+                        if event_matches_target(&ev, route.file_name.as_deref()) {
+                            let _ = route.wake.try_send(());
+                        }
+                    }
+                }
+                Err(_) => {
+                    for route in guard.iter() {
+                        let _ = route.wake.try_send(());
+                    }
+                }
+            }
+        })
+        .ok();
+
+        Arc::new(Self {
+            watcher: Mutex::new(watcher),
+            watched_dirs: Mutex::new(HashSet::new()),
+            routes,
+        })
+    }
+
+    fn ensure_dir_watched(&self, parent: &Path) -> Result<(), String> {
+        if let Ok(dirs) = self.watched_dirs.lock() {
+            if dirs.contains(parent) {
+                return Ok(());
+            }
+        }
+        let mut guard = self
+            .watcher
+            .lock()
+            .map_err(|_| "watcher mutex poisoned".to_string())?;
+        let Some(ref mut w) = *guard else {
+            return Err("filesystem watcher unavailable".into());
+        };
+        w.watch(parent, RecursiveMode::NonRecursive)
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut dirs) = self.watched_dirs.lock() {
+            dirs.insert(parent.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn register(&self, path: &Path, log_format: LogFormat) -> (Receiver<()>, bool) {
+        let parent = parent_dir(path);
+        let (wtx, wrx) = mpsc::sync_channel::<()>(1);
+        if let Ok(mut guard) = self.routes.lock() {
+            guard.push(WatchRoute {
+                file_name: path.file_name().map(OsString::from),
+                wake: wtx,
+            });
+        }
+        let installed = match self.ensure_dir_watched(parent) {
+            Ok(()) => true,
+            Err(e) => {
+                emit_log(
+                    log_format,
+                    "warn",
+                    "watch_fallback",
+                    || {
+                        format!(
+                            "[spritz] warn: inotify watch on '{}' failed ({e}); falling back to polling",
+                            parent.display()
+                        )
+                    },
+                    || json!({ "parent": parent.display().to_string(), "error": e }),
+                );
+                false
+            }
+        };
+        (wrx, installed)
+    }
+
+    /// Wake all registered file tailer threads immediately (used during shutdown / SIGHUP reload).
+    pub fn wake_all(&self) {
+        if let Ok(guard) = self.routes.lock() {
+            for route in guard.iter() {
+                let _ = route.wake.try_send(());
+            }
+        }
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Spawn a file tailer thread supporting both inode rotation (`logrotate create`)
 /// and in-place truncation (`logrotate copytruncate`).
 pub fn spawn_file_tailer(
@@ -186,10 +306,40 @@ pub fn spawn_file_tailer(
     tx: SyncSender<LogEvent>,
     shutdown: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
+    let hub = FileWatcherHub::new();
+    spawn_file_tailer_with_hub(
+        source_id,
+        path,
+        start_at_end,
+        tx,
+        shutdown,
+        hub,
+        LogFormat::Text,
+    )
+}
+
+/// Spawn a file tailer thread backed by a shared `FileWatcherHub` and configured `LogFormat`.
+pub fn spawn_file_tailer_with_hub(
+    source_id: usize,
+    path: PathBuf,
+    start_at_end: bool,
+    tx: SyncSender<LogEvent>,
+    shutdown: Arc<AtomicBool>,
+    watcher_hub: Arc<FileWatcherHub>,
+    log_format: LogFormat,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name(format!("tail-file-{source_id}"))
         .spawn(move || {
-            run_file_tailer(source_id, &path, start_at_end, &tx, &shutdown);
+            run_file_tailer(
+                source_id,
+                &path,
+                start_at_end,
+                &tx,
+                &shutdown,
+                &watcher_hub,
+                log_format,
+            );
         })
         .expect("failed to spawn file tailer thread")
 }
@@ -226,6 +376,7 @@ impl OpenFile {
         source_id: usize,
         tx: &SyncSender<LogEvent>,
         shutdown: &AtomicBool,
+        log_format: LogFormat,
     ) {
         loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -243,10 +394,22 @@ impl OpenFile {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    eprintln!("[spritz] error reading log file: {e}");
+                    emit_log(
+                        log_format,
+                        "error",
+                        "file_read_error",
+                        || format!("[spritz] error reading log file: {e}"),
+                        || json!({ "source_id": source_id, "error": e.to_string() }),
+                    );
                     break;
                 }
             }
+        }
+    }
+
+    fn flush_partial(&mut self, source_id: usize, tx: &SyncSender<LogEvent>) {
+        if let Some(data) = self.chunker.flush_partial() {
+            let _ = tx.send(LogEvent { source_id, data });
         }
     }
 }
@@ -267,42 +430,34 @@ fn run_file_tailer(
     start_at_end: bool,
     tx: &SyncSender<LogEvent>,
     shutdown: &Arc<AtomicBool>,
+    watcher_hub: &FileWatcherHub,
+    log_format: LogFormat,
 ) {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let target_file_name = path.file_name();
-
-    let (wtx, wrx) = mpsc::channel::<notify::Result<Event>>();
-    let mut watcher: Option<RecommendedWatcher> = notify::recommended_watcher(move |res| {
-        let _ = wtx.send(res);
-    })
-    .ok();
-    let mut watch_installed = false;
-
-    if let Some(ref mut w) = watcher {
-        match w.watch(parent, RecursiveMode::NonRecursive) {
-            Ok(()) => watch_installed = true,
-            Err(e) => {
-                eprintln!(
-                    "[spritz] warn: inotify watch on '{}' failed ({e}); falling back to polling",
-                    parent.display()
-                );
-            }
-        }
-    }
+    let parent = parent_dir(path);
+    let (wrx, mut watch_installed) = watcher_hub.register(path, log_format);
 
     // Allocate the 64 KiB read buffer once per tailer thread instead of per wakeup.
     let mut read_buf = vec![0u8; READ_BUF_BYTES];
 
     let mut current: Option<OpenFile> = match OpenFile::open(path, start_at_end) {
         Ok(f) => {
-            eprintln!("[spritz] tailing file '{}'", path.display());
+            emit_log(
+                log_format,
+                "info",
+                "tail_file",
+                || format!("[spritz] tailing file '{}'", path.display()),
+                || json!({ "path": path.display().to_string() }),
+            );
             Some(f)
         }
         Err(e) => {
-            eprintln!("[spritz] waiting for log file '{}' ({e})", path.display());
+            emit_log(
+                log_format,
+                "info",
+                "wait_file",
+                || format!("[spritz] waiting for log file '{}' ({e})", path.display()),
+                || json!({ "path": path.display().to_string(), "error": e.to_string() }),
+            );
             None
         }
     };
@@ -310,81 +465,100 @@ fn run_file_tailer(
     // If starting from start of file (used in tests), drain immediately.
     if !start_at_end {
         if let Some(ref mut open) = current {
-            open.drain_lines(&mut read_buf, source_id, tx, shutdown);
+            open.drain_lines(&mut read_buf, source_id, tx, shutdown, log_format);
         }
     }
 
     while !shutdown.load(Ordering::Relaxed) {
-        // Wake immediately on inotify events or every 250ms as fallback/shutdown poll.
-        let should_poll = match wrx.recv_timeout(Duration::from_millis(250)) {
-            Ok(first) => {
-                let mut relevant = match &first {
-                    Ok(ev) => event_matches_target(ev, target_file_name),
-                    Err(_) => true,
-                };
-                // Coalesce burst of inotify events.
-                while let Ok(next) = wrx.try_recv() {
-                    if !relevant {
-                        relevant = match &next {
-                            Ok(ev) => event_matches_target(ev, target_file_name),
-                            Err(_) => true,
-                        };
-                    }
-                }
-                relevant
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => true,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                thread::sleep(Duration::from_millis(250));
-                true
-            }
+        // Wake immediately on inotify events or shutdown wake_all(); fall back to a gentle
+        // 1s check when inotify is active (or 250ms when polling fallback is active).
+        let poll_wait = if watch_installed {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(250)
         };
+        match wrx.recv_timeout(poll_wait) {
+            Ok(()) => {
+                // Drain any coalesced wakeup signal.
+                while wrx.try_recv().is_ok() {}
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
 
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
-        if !should_poll {
-            continue;
-        }
 
         // If the parent directory appeared after startup, attach inotify now.
-        if !watch_installed {
-            if let Some(ref mut w) = watcher {
-                if w.watch(parent, RecursiveMode::NonRecursive).is_ok() {
-                    watch_installed = true;
-                }
-            }
+        if !watch_installed && watcher_hub.ensure_dir_watched(parent).is_ok() {
+            watch_installed = true;
         }
 
         if let Some(ref mut open) = current {
-            open.drain_lines(&mut read_buf, source_id, tx, shutdown);
+            open.drain_lines(&mut read_buf, source_id, tx, shutdown, log_format);
         }
 
         match fs::metadata(path) {
             Ok(meta) => match current {
                 None => {
                     if let Ok(mut f) = OpenFile::open(path, false) {
-                        eprintln!("[spritz] opened log file '{}'", path.display());
-                        f.drain_lines(&mut read_buf, source_id, tx, shutdown);
+                        emit_log(
+                            log_format,
+                            "info",
+                            "open_file",
+                            || format!("[spritz] opened log file '{}'", path.display()),
+                            || json!({ "path": path.display().to_string() }),
+                        );
+                        f.drain_lines(&mut read_buf, source_id, tx, shutdown, log_format);
                         current = Some(f);
                     }
                 }
                 Some(ref mut open) => {
                     if meta.dev() != open.dev || meta.ino() != open.ino {
                         // Inode rotated (e.g. logrotate rename + create)
-                        open.drain_lines(&mut read_buf, source_id, tx, shutdown);
+                        open.drain_lines(&mut read_buf, source_id, tx, shutdown, log_format);
+                        open.flush_partial(source_id, tx);
                         if let Ok(mut new_open) = OpenFile::open(path, false) {
-                            eprintln!("[spritz] detected log rotation on '{}'", path.display());
-                            new_open.drain_lines(&mut read_buf, source_id, tx, shutdown);
+                            emit_log(
+                                log_format,
+                                "info",
+                                "log_rotation",
+                                || {
+                                    format!(
+                                        "[spritz] detected log rotation on '{}'",
+                                        path.display()
+                                    )
+                                },
+                                || json!({ "path": path.display().to_string() }),
+                            );
+                            new_open.drain_lines(
+                                &mut read_buf,
+                                source_id,
+                                tx,
+                                shutdown,
+                                log_format,
+                            );
                             *open = new_open;
                         }
                     } else if meta.len() < open.offset {
                         // Truncated in place (e.g. logrotate copytruncate)
-                        eprintln!("[spritz] detected log truncation on '{}'", path.display());
+                        emit_log(
+                            log_format,
+                            "info",
+                            "log_truncation",
+                            || format!("[spritz] detected log truncation on '{}'", path.display()),
+                            || json!({ "path": path.display().to_string() }),
+                        );
                         if open.file.seek(SeekFrom::Start(0)).is_ok() {
                             open.offset = 0;
                             open.chunker.clear();
-                            open.drain_lines(&mut read_buf, source_id, tx, shutdown);
+                            open.drain_lines(&mut read_buf, source_id, tx, shutdown, log_format);
                         }
                     }
                 }
@@ -406,6 +580,30 @@ pub fn spawn_journald_tailer(
     shutdown: Arc<AtomicBool>,
     children: Arc<ChildRegistry>,
 ) -> JoinHandle<()> {
+    spawn_journald_tailer_with_format(
+        source_id,
+        journalctl_bin,
+        units,
+        syslog_identifier,
+        tx,
+        shutdown,
+        children,
+        LogFormat::Text,
+    )
+}
+
+/// Spawn a supervised `journalctl --follow` reader thread with configured `LogFormat`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_journald_tailer_with_format(
+    source_id: usize,
+    journalctl_bin: PathBuf,
+    units: Vec<String>,
+    syslog_identifier: Option<String>,
+    tx: SyncSender<LogEvent>,
+    shutdown: Arc<AtomicBool>,
+    children: Arc<ChildRegistry>,
+    log_format: LogFormat,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name(format!("tail-journal-{source_id}"))
         .spawn(move || {
@@ -417,6 +615,7 @@ pub fn spawn_journald_tailer(
                 &tx,
                 &shutdown,
                 &children,
+                log_format,
             );
         })
         .expect("failed to spawn journald tailer thread")
@@ -446,6 +645,7 @@ fn format_journal_desc(units: &[String], syslog_identifier: Option<&str>) -> Str
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_journald_tailer(
     source_id: usize,
     journalctl_bin: &Path,
@@ -454,21 +654,38 @@ fn run_journald_tailer(
     tx: &SyncSender<LogEvent>,
     shutdown: &Arc<AtomicBool>,
     children: &Arc<ChildRegistry>,
+    log_format: LogFormat,
 ) {
     let mut backoff = Duration::from_secs(1);
     let args = build_journalctl_args(units, syslog_identifier);
     let desc = format_journal_desc(units, syslog_identifier);
 
     while !shutdown.load(Ordering::Relaxed) {
-        eprintln!(
-            "[spritz] tailing systemd journal ({desc}) via {}",
-            journalctl_bin.display()
+        emit_log(
+            log_format,
+            "info",
+            "tail_journald",
+            || {
+                format!(
+                    "[spritz] tailing systemd journal ({desc}) via {}",
+                    journalctl_bin.display()
+                )
+            },
+            || {
+                json!({
+                    "units": units,
+                    "syslog_identifier": syslog_identifier,
+                    "journalctl_bin": journalctl_bin.display().to_string(),
+                })
+            },
         );
+        // Use Stdio::null() for stderr so journalctl warnings/errors can never fill an unread
+        // 64 KiB OS pipe buffer and deadlock stdout streaming.
         let child_res = Command::new(journalctl_bin)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn();
 
         match child_res {
@@ -478,7 +695,7 @@ fn run_journald_tailer(
                 backoff = Duration::from_secs(1);
 
                 let stream_ok = match stdout {
-                    Some(out) => stream_reader_bounded(out, source_id, tx, shutdown),
+                    Some(out) => stream_reader_bounded(out, source_id, tx, shutdown, log_format),
                     None => true,
                 };
 
@@ -497,16 +714,47 @@ fn run_journald_tailer(
                 if shutdown.load(Ordering::Relaxed) || !stream_ok {
                     break;
                 }
-                eprintln!(
-                    "[spritz] warn: journalctl ({desc}) exited ({status:?}); restarting in {}s",
-                    backoff.as_secs()
+                emit_log(
+                    log_format,
+                    "warn",
+                    "journald_exited",
+                    || {
+                        format!(
+                            "[spritz] warn: journalctl ({desc}) exited ({status:?}); restarting in {}s",
+                            backoff.as_secs()
+                        )
+                    },
+                    || {
+                        json!({
+                            "units": units,
+                            "syslog_identifier": syslog_identifier,
+                            "status": format!("{status:?}"),
+                            "retry_secs": backoff.as_secs(),
+                        })
+                    },
                 );
             }
             Err(e) => {
-                eprintln!(
-                    "[spritz] error spawning '{}' ({desc}): {e}; retrying in {}s",
-                    journalctl_bin.display(),
-                    backoff.as_secs()
+                emit_log(
+                    log_format,
+                    "error",
+                    "journald_spawn_error",
+                    || {
+                        format!(
+                            "[spritz] error spawning '{}' ({desc}): {e}; retrying in {}s",
+                            journalctl_bin.display(),
+                            backoff.as_secs()
+                        )
+                    },
+                    || {
+                        json!({
+                            "units": units,
+                            "syslog_identifier": syslog_identifier,
+                            "journalctl_bin": journalctl_bin.display().to_string(),
+                            "error": e.to_string(),
+                            "retry_secs": backoff.as_secs(),
+                        })
+                    },
                 );
             }
         }
@@ -528,6 +776,7 @@ fn stream_reader_bounded<R: Read>(
     source_id: usize,
     tx: &SyncSender<LogEvent>,
     shutdown: &AtomicBool,
+    log_format: LogFormat,
 ) -> bool {
     let mut chunk = vec![0u8; READ_BUF_BYTES];
     let mut chunker = LineChunker::default();
@@ -555,7 +804,13 @@ fn stream_reader_bounded<R: Read>(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 if !shutdown.load(Ordering::Relaxed) {
-                    eprintln!("[spritz] error reading journalctl stdout: {e}");
+                    emit_log(
+                        log_format,
+                        "error",
+                        "journald_read_error",
+                        || format!("[spritz] error reading journalctl stdout: {e}"),
+                        || json!({ "source_id": source_id, "error": e.to_string() }),
+                    );
                 }
                 return true;
             }
@@ -631,7 +886,7 @@ mod tests {
 
         let (tx, rx) = mpsc::sync_channel(8);
         let shutdown = AtomicBool::new(false);
-        let ok = stream_reader_bounded(&input[..], 7, &tx, &shutdown);
+        let ok = stream_reader_bounded(&input[..], 7, &tx, &shutdown, LogFormat::Text);
         assert!(ok);
 
         let mut lines = Vec::new();

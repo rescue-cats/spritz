@@ -7,11 +7,11 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 /// Normalized ban target stored in nftables O(1) hash sets:
 /// - IPv4: exact `/32` host address
-/// - IPv6: `/64` network prefix (lower 64 host bits zeroed)
+/// - IPv6: `/64` network prefix (upper 64 bits only; keeps `size_of::<IpKey>()` at 9 bytes)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IpKey {
     V4(Ipv4Addr),
-    V6Prefix(Ipv6Addr),
+    V6Prefix([u8; 8]),
 }
 
 impl IpKey {
@@ -25,10 +25,15 @@ impl IpKey {
                 if let Some(v4) = v6.to_ipv4_mapped() {
                     IpKey::V4(v4)
                 } else {
-                    IpKey::V6Prefix(mask_v6_64(v6))
+                    IpKey::V6Prefix(v6_prefix_bytes(v6))
                 }
             }
         }
+    }
+
+    /// Construct an IPv6 `/64` prefix key from an `Ipv6Addr` (masking off the lower 64 host bits).
+    pub fn from_v6_prefix(v6: Ipv6Addr) -> Self {
+        IpKey::V6Prefix(v6_prefix_bytes(v6))
     }
 
     /// Parse an IP address or IPv6 `/64` notation (e.g. `2001:db8:abcd:1234::/64`) into an `IpKey`.
@@ -57,23 +62,23 @@ impl IpKey {
     pub fn is_unbannable_special(&self) -> bool {
         match *self {
             IpKey::V4(v4) => is_unbannable_v4(v4),
-            IpKey::V6Prefix(v6) => is_unbannable_v6_prefix(v6),
+            IpKey::V6Prefix(prefix) => is_unbannable_v6_prefix_bytes(prefix),
         }
     }
 
     /// Exact address representation used as the element value in `nftables`.
     pub fn nft_element(&self) -> String {
-        match self {
+        match *self {
             IpKey::V4(v4) => v4.to_string(),
-            IpKey::V6Prefix(v6) => v6.to_string(),
+            IpKey::V6Prefix(prefix) => v6_prefix_to_addr(prefix).to_string(),
         }
     }
 
     /// Human-readable representation (shows `/64` suffix for IPv6 prefixes).
     pub fn display_cidr(&self) -> String {
-        match self {
+        match *self {
             IpKey::V4(v4) => v4.to_string(),
-            IpKey::V6Prefix(v6) => format!("{v6}/64"),
+            IpKey::V6Prefix(prefix) => format!("{}/64", v6_prefix_to_addr(prefix)),
         }
     }
 
@@ -84,7 +89,7 @@ impl IpKey {
     pub fn as_ip(&self) -> IpAddr {
         match *self {
             IpKey::V4(v4) => IpAddr::V4(v4),
-            IpKey::V6Prefix(v6) => IpAddr::V6(v6),
+            IpKey::V6Prefix(prefix) => IpAddr::V6(v6_prefix_to_addr(prefix)),
         }
     }
 }
@@ -102,7 +107,7 @@ pub fn is_unbannable_special(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 is_unbannable_v4(v4)
             } else {
-                is_unbannable_v6_prefix(mask_v6_64(v6))
+                is_unbannable_v6_prefix_bytes(v6_prefix_bytes(v6))
             }
         }
     }
@@ -115,28 +120,57 @@ fn is_unbannable_v4(v4: Ipv4Addr) -> bool {
     first == 0 || first == 127 || first >= 224
 }
 
-fn is_unbannable_v6_prefix(prefix: Ipv6Addr) -> bool {
-    let segs = prefix.segments();
+#[inline]
+fn v6_prefix_bytes(v6: Ipv6Addr) -> [u8; 8] {
+    let octets = v6.octets();
+    [
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6], octets[7],
+    ]
+}
+
+#[inline]
+fn v6_prefix_to_addr(prefix: [u8; 8]) -> Ipv6Addr {
+    Ipv6Addr::from([
+        prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6], prefix[7], 0,
+        0, 0, 0, 0, 0, 0, 0,
+    ])
+}
+
+#[inline]
+fn is_unbannable_v6_prefix_bytes(prefix: [u8; 8]) -> bool {
     // ::/64 (unspecified, ::1 loopback, IPv4-compatible)
-    let is_zero_64 = segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let is_zero_64 = prefix == [0u8; 8];
     // fe80::/10 (link-local)
-    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_link_local = prefix[0] == 0xfe && (prefix[1] & 0xc0) == 0x80;
     // ff00::/8 (multicast)
-    let is_multicast = (segs[0] & 0xff00) == 0xff00;
+    let is_multicast = prefix[0] == 0xff;
     is_zero_64 || is_link_local || is_multicast
 }
 
 /// Mask an IPv6 address down to its `/64` network prefix (clearing the lower 64 bits).
 pub fn mask_v6_64(v6: Ipv6Addr) -> Ipv6Addr {
-    let bits = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000u128;
-    Ipv6Addr::from(bits)
+    v6_prefix_to_addr(v6_prefix_bytes(v6))
 }
 
-/// Parse an IP or CIDR string into an `IpNet`. Single IPs become `/32` or `/128`.
+/// Parse an IP or CIDR string into an `IpNet`. Single IPs become `/32` or `/128`,
+/// and IPv4-mapped IPv6 addresses/CIDRs (`::ffff:a.b.c.d/96..=/128`) normalize to IPv4.
 pub fn parse_cidr_or_ip(s: &str) -> Result<IpNet, String> {
     let trimmed = s.trim();
     if let Ok(net) = IpNet::from_str(trimmed) {
-        return Ok(net.trunc());
+        return Ok(match net.trunc() {
+            IpNet::V6(v6net) if v6net.prefix_len() >= 96 => {
+                if let Some(v4) = v6net.addr().to_ipv4_mapped() {
+                    IpNet::V4(
+                        Ipv4Net::new(v4, v6net.prefix_len() - 96)
+                            .expect("valid v4 prefix")
+                            .trunc(),
+                    )
+                } else {
+                    IpNet::V6(v6net)
+                }
+            }
+            other => other,
+        });
     }
     if let Ok(ip) = IpAddr::from_str(trimmed) {
         return Ok(match ip {
@@ -243,7 +277,7 @@ impl IgnoreList {
         }
         if ignore_self {
             for ip in discover_local_interface_ips() {
-                list.push_ip(ip);
+                list.push_ip_raw(ip);
             }
         }
         for entry in entries {
@@ -255,6 +289,11 @@ impl IgnoreList {
     }
 
     pub fn push_ip(&mut self, ip: IpAddr) {
+        self.push_ip_raw(ip);
+        self.normalize();
+    }
+
+    fn push_ip_raw(&mut self, ip: IpAddr) {
         match ip {
             IpAddr::V4(v4) => self.v4.push(Ipv4Net::new(v4, 32).expect("valid /32")),
             IpAddr::V6(v6) => {
@@ -265,7 +304,6 @@ impl IgnoreList {
                 }
             }
         }
-        self.normalize();
     }
 
     fn push_net(&mut self, net: IpNet) {
@@ -306,10 +344,11 @@ impl IgnoreList {
         match key {
             IpKey::V4(v4) => self.v4.iter().any(|net| net.contains(&v4)),
             IpKey::V6Prefix(prefix) => {
-                let prefix_net = Ipv6Net::new(prefix, 64).expect("valid /64");
+                let prefix_addr = v6_prefix_to_addr(prefix);
+                let prefix_net = Ipv6Net::new(prefix_addr, 64).expect("valid /64");
                 self.v6
                     .iter()
-                    .any(|net| net.contains(&prefix) || prefix_net.contains(&net.addr()))
+                    .any(|net| net.contains(&prefix_addr) || prefix_net.contains(&net.addr()))
             }
         }
     }
@@ -340,7 +379,11 @@ mod tests {
         assert_eq!(v4.display_cidr(), "203.0.113.42");
 
         let v6 = IpKey::from_ip("2001:db8:abcd:1234:dead:beef:cafe:1".parse().unwrap());
-        assert_eq!(v6, IpKey::V6Prefix("2001:db8:abcd:1234::".parse().unwrap()));
+        assert_eq!(
+            v6,
+            IpKey::from_v6_prefix("2001:db8:abcd:1234::".parse().unwrap())
+        );
+        assert_eq!(std::mem::size_of::<IpKey>(), 9);
         assert_eq!(v6.nft_element(), "2001:db8:abcd:1234::");
         assert_eq!(v6.display_cidr(), "2001:db8:abcd:1234::/64");
 
@@ -366,6 +409,20 @@ mod tests {
         assert!(ignores.contains_key(IpKey::from_ip("2001:db8:1:2::cafe".parse().unwrap())));
         assert!(ignores.contains_key(IpKey::from_ip("2001:db8:1:2::9999".parse().unwrap())));
         assert!(!ignores.contains_key(IpKey::from_ip("2001:db8:1:3::1".parse().unwrap())));
+
+        // IPv4-mapped IPv6 CIDRs normalize to IPv4 so both contains_ip and contains_key match
+        let mapped_ignores = IgnoreList::from_strings(
+            &[
+                "::ffff:192.0.2.0/120".into(),
+                "::ffff:198.51.100.7/128".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(mapped_ignores.contains_key(IpKey::from_ip("192.0.2.42".parse().unwrap())));
+        assert!(mapped_ignores.contains_ip("::ffff:192.0.2.42".parse().unwrap()));
+        assert!(mapped_ignores.contains_key(IpKey::from_ip("::ffff:198.51.100.7".parse().unwrap())));
+        assert!(!mapped_ignores.contains_key(IpKey::from_ip("198.51.100.8".parse().unwrap())));
     }
 
     #[test]
