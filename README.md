@@ -28,7 +28,7 @@ Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` +
 | 50k spoofed-IP flood (wall / peak RSS) | 0.107s / 8.74 MiB | 2.525s / 70.68 MiB | **23.6x faster / 8.1x less RAM** |
 | 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 340.0 ms | **Zero userspace CPU** |
 | Offline regex (100k lines, 10k matches) | 0.043s (2.34M lines/s) | 1.810s (55.2k lines/s) | **42.3x faster** |
-| Live 8-vector exploit suite | **8/8 protected** | **3/8 protected** | 4 vulnerable, 1 partial |
+| Live 10-vector exploit suite | **10/10 protected** | **5/10 protected** | 4 vulnerable, 1 partial |
 
 ## Quick Start (Systemd)
 
@@ -65,8 +65,8 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/test-docker.sh                               # Release unit, exploit & live nftables E2E tests
 ./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
-./scripts/security-check-docker.sh                     # Live 8-vector security gate (8/8 protected)
-./scripts/security-compare-docker.sh                   # Live 8-vector comparison vs fail2ban
+./scripts/security-check-docker.sh                     # Live 10-vector security gate (10/10 protected)
+./scripts/security-compare-docker.sh                   # Live 10-vector comparison vs fail2ban
 ```
 
 ## License

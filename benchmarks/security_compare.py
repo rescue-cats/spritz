@@ -567,9 +567,15 @@ def test_8_redos_and_binary_garbage_dos(target: str) -> dict:
         )
 
         t0 = time.perf_counter()
+        # Same-timestamp sub-threshold burst (tests order-queue dedup against quadratic stalls)
+        same_ts_burst = "".join(
+            f"{ts} host sshd[1008]: Failed password for invalid user root from 198.51.101.{(i % 200) + 1} port {47500 + (i % 2)} ssh2\n"
+            for i in range(400)
+        )
         with open(LOG_PATH, "ab") as f:
             for _ in range(50):
                 f.write(redos_line.encode("utf-8"))
+            f.write(same_ts_burst.encode("utf-8"))
             # 256 KiB binary garbage line (invalid UTF-8 + NUL bytes)
             f.write(b"\xff\xfe\x00\x80" * 65536 + b"\n")
             f.write(sentinel_lines.encode("utf-8"))
@@ -592,9 +598,94 @@ def test_8_redos_and_binary_garbage_dos(target: str) -> dict:
             "sentinel_banned": banned_sentinel,
             "recovery_ms": elapsed_ms,
             "detail": (
-                f"Survived 50 ReDoS payloads + 256 KiB binary garbage and banned sentinel in {elapsed_ms} ms"
+                f"Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in {elapsed_ms} ms"
                 if ok
                 else f"DEGRADED/FAILED: alive={alive}, sentinel_banned={banned_sentinel}, recovery_ms={elapsed_ms}"
+            ),
+        }
+    finally:
+        d.stop()
+
+
+def test_9_ipv4_mapped_v6_evasion(target: str) -> dict:
+    d = SecDaemon(target)
+    d.start()
+    try:
+        ts = syslog_ts()
+        v4_addr = "198.51.100.66"
+        mapped_addr = f"::ffff:{v4_addr}"
+        append_lines(
+            [
+                f"{ts} host sshd[1010]: Failed password for invalid user root from {mapped_addr} port {49000+i} ssh2"
+                for i in range(5)
+            ]
+        )
+        time.sleep(0.9)
+        bans = nft_get_banned_ips(target)
+        in_v4 = v4_addr in bans["v4"]
+        in_v6 = any(v4_addr in x or "ffff" in x.lower() for x in bans["v6"])
+        if in_v4:
+            status = "PROTECTED"
+            detail = f"Matched dual-stack {mapped_addr} and normalized into IPv4 kernel ban set ({v4_addr})"
+        elif in_v6:
+            status = "PARTIAL"
+            detail = f"Banned only in IPv6 set ({bans['v6']}), leaving IPv4 wire packets unblocked"
+        else:
+            status = "VULNERABLE"
+            detail = f"EVADED: failed to match/ban dual-stack {mapped_addr} (bans={bans})"
+        return {
+            "status": status,
+            "banned_v4": bans["v4"],
+            "banned_v6": bans["v6"],
+            "detail": detail,
+        }
+    finally:
+        d.stop()
+
+
+def test_10_external_nft_flush_recovery(target: str) -> dict:
+    d = SecDaemon(target)
+    d.start()
+    try:
+        ts = syslog_ts()
+        # Warm up so nftables table is created and active
+        append_lines(
+            [
+                f"{ts} host sshd[1011]: Failed password for invalid user root from 198.51.100.250 port {49500+i} ssh2"
+                for i in range(4)
+            ]
+        )
+        time.sleep(0.7)
+
+        # Simulate external firewall reload (`systemctl restart nftables` / `ufw` / `firewalld`)
+        flush_nft_all()
+        time.sleep(0.2)
+
+        attacker = "203.0.113.88"
+        append_lines(
+            [
+                f"{ts} host sshd[1012]: Failed password for invalid user root from {attacker} port {49600+i} ssh2"
+                for i in range(5)
+            ]
+        )
+        recovered = False
+        deadline = time.perf_counter() + 4.0
+        while time.perf_counter() < deadline:
+            if nft_table_exists(target) and attacker in nft_get_banned_ips(target)["v4"]:
+                recovered = True
+                break
+            time.sleep(0.05)
+
+        table_ok = nft_table_exists(target)
+        bans = nft_get_banned_ips(target)
+        return {
+            "status": "PROTECTED" if recovered else "VULNERABLE",
+            "table_recovered": table_ok,
+            "banned_v4": bans["v4"],
+            "detail": (
+                f"Auto-recreated nftables table after external `nft flush ruleset` and banned {attacker}"
+                if recovered
+                else f"FAILED TO RECOVER: after `nft flush ruleset`, table_exists={table_ok}, bans={bans['v4']}"
             ),
         }
     finally:
@@ -612,13 +703,15 @@ def main():
 
     results = {"target": target, "self_ip": self_ip, "tests": {}}
     for key, label, fn in [
-        ("self_ip_log_flood", "1/7 host self-IP auto-protection (log flood)", lambda: test_1_self_ip_log_flood(target, self_ip)),
-        ("cli_forced_self_lockout", "2/7 manual/forced CLI self-lockout defense", lambda: test_2_cli_forced_self_lockout(target, self_ip)),
-        ("username_log_spoofing", "3/7 SSH username log-injection IP spoofing", lambda: test_3_username_log_injection_spoofing(target)),
-        ("special_non_routable_ips", "4/7 special/non-routable/broadcast IP protection", lambda: test_4_special_non_routable_ips(target)),
-        ("shell_and_nft_injection", "5/7 shell & nftables syntax injection", lambda: test_5_shell_and_nft_injection(target)),
-        ("ipv6_64_rotation_evasion", "6/7 IPv6 /64 host-bit rotation evasion", lambda: test_6_ipv6_64_rotation_evasion(target)),
-        ("redos_and_binary_dos", "7/7 ReDoS & 256 KiB binary garbage DoS", lambda: test_8_redos_and_binary_garbage_dos(target)),
+        ("self_ip_log_flood", "1/9 host self-IP auto-protection (log flood)", lambda: test_1_self_ip_log_flood(target, self_ip)),
+        ("cli_forced_self_lockout", "2/9 manual/forced CLI self-lockout defense", lambda: test_2_cli_forced_self_lockout(target, self_ip)),
+        ("username_log_spoofing", "3/9 SSH username log-injection IP spoofing", lambda: test_3_username_log_injection_spoofing(target)),
+        ("special_non_routable_ips", "4/9 special/non-routable/broadcast IP protection", lambda: test_4_special_non_routable_ips(target)),
+        ("shell_and_nft_injection", "5/9 shell & nftables syntax injection", lambda: test_5_shell_and_nft_injection(target)),
+        ("ipv6_64_rotation_evasion", "6/9 IPv6 /64 host-bit rotation evasion", lambda: test_6_ipv6_64_rotation_evasion(target)),
+        ("redos_and_binary_dos", "7/9 ReDoS, same-timestamp burst & 256 KiB binary garbage DoS", lambda: test_8_redos_and_binary_garbage_dos(target)),
+        ("ipv4_mapped_v6_evasion", "8/9 dual-stack IPv4-mapped IPv6 (::ffff:) evasion", lambda: test_9_ipv4_mapped_v6_evasion(target)),
+        ("nft_flush_recovery", "9/9 external nftables ruleset flush survival", lambda: test_10_external_nft_flush_recovery(target)),
     ]:
         sys.stderr.write(f"[sec:{target}] running {label}...\n")
         results["tests"][key] = fn()

@@ -8,7 +8,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `include_default_ignores = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/sshd.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`.
 
-## Summary Matrix (`spritz`: 8/8 protected · `fail2ban`: 3/8 protected)
+## Summary Matrix (`spritz`: 10/10 protected · `fail2ban`: 5/10 protected)
 
 | Exploit / Attack Scenario | `spritz` | `fail2ban` (stock Debian) |
 |---|---|---|
@@ -19,7 +19,9 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 | 5. Shell & `nftables` Syntax Injection via Logs | **PROTECTED** | **PARTIAL** |
 | 6. IPv6 `/64` Host-Bit Rotation Evasion | **PROTECTED** | **VULNERABLE** |
 | 7. Cross-Service (TCP/UDP) & Established-Session Kill | **PROTECTED** | **VULNERABLE** |
-| 8. ReDoS & 256 KiB Binary Garbage Log DoS | **PROTECTED** | **PROTECTED** |
+| 8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS | **PROTECTED** | **PROTECTED** |
+| 9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion | **PROTECTED** | **PROTECTED** |
+| 10. External `nftables` Ruleset Flush Survival | **PROTECTED** | **PROTECTED** |
 
 ---
 
@@ -53,7 +55,15 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`spritz`** (**PROTECTED**): Dropped TCP 2222, TCP 8080, UDP 5353, AND severed already-established TCP 8080 session
 - **`fail2ban`** (**VULNERABLE**): BYPASS: failed to drop UDP 5353 (TCP 2222=True, TCP 8080=True, UDP 5353=False, est_8080=True)
 
-### 8. ReDoS & 256 KiB Binary Garbage Log DoS
-- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 256 KiB binary garbage and banned sentinel in 37.7 ms
-- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 256 KiB binary garbage and banned sentinel in 736.88 ms
+### 8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS
+- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 10.44 ms
+- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 730.93 ms
+
+### 9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion
+- **`spritz`** (**PROTECTED**): Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)
+- **`fail2ban`** (**PROTECTED**): Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)
+
+### 10. External `nftables` Ruleset Flush Survival
+- **`spritz`** (**PROTECTED**): Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88
+- **`fail2ban`** (**PROTECTED**): Auto-recreated nftables table after external `nft flush ruleset` and banned 203.0.113.88
 
