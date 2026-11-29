@@ -63,3 +63,13 @@ jobs:
 
       - name: Run live 13-vector spritz security gate
         run: ./scripts/security-check-docker.sh
+
+  test-deb:
+    name: Debian .deb & Signed APT Repo E2E Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build .deb and verify signed APT install inside Debian
+        run: ./scripts/test-deb-docker.sh

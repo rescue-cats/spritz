@@ -94,9 +94,13 @@ jobs:
             -v "${PWD}/spritz.toml.example:/etc/spritz/spritz.toml:ro" \
             alpine:3.24 /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
 
-      - name: Package release archives & checksums
+      - name: Package release archives, .deb packages & checksums
         run: |
           TAG="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
+          PKG_VER="${RELEASE_TAG#v}"
+          if [[ -z "${PKG_VER}" ]]; then
+            PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
           STAGE="dist/release-assets"
           mkdir -p "${STAGE}"
 
@@ -113,9 +117,27 @@ jobs:
             cp "dist/${target}/spritz" "${STAGE}/spritz-${TAG}-${target}"
           done
 
+          # Build Debian/Ubuntu .deb packages for amd64 and arm64 using dpkg-deb
+          ./scripts/package-deb.sh \
+            --version "${PKG_VER}" \
+            --arch amd64 \
+            --binary dist/x86_64-unknown-linux-musl/spritz \
+            --out-dir "${STAGE}"
+          ./scripts/package-deb.sh \
+            --version "${PKG_VER}" \
+            --arch arm64 \
+            --binary dist/aarch64-unknown-linux-musl/spritz \
+            --out-dir "${STAGE}"
+
+          for deb in "${STAGE}"/*.deb; do
+            echo "==> Inspecting ${deb}"
+            dpkg-deb -I "${deb}"
+            dpkg-deb -c "${deb}"
+          done
+
           (
             cd "${STAGE}"
-            sha256sum spritz-"${TAG}"-* > SHA256SUMS.txt
+            sha256sum spritz-"${TAG}"-* spritz_*.deb > SHA256SUMS.txt
           )
           ls -la "${STAGE}"
 
@@ -305,3 +327,74 @@ jobs:
             Cargo.lock
             benchmarks/results.json
             benchmarks/RESULTS.md
+
+  publish-apt:
+    name: Publish Signed APT Repository (GitHub Pages)
+    runs-on: ubuntu-latest
+    needs: [security-check, build-binary, publish]
+    if: env.RELEASE_TAG != ''
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download release binaries and .deb packages
+        uses: actions/download-artifact@v8
+        with:
+          name: release-binary
+          path: _artifacts/binary
+
+      - name: Update & push GPG-signed APT repository on gh-pages
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -z "${APT_GPG_PRIVATE_KEY}" ]]; then
+            echo "::notice::Skipping GitHub Pages APT repo publish: secret APT_GPG_PRIVATE_KEY is not configured. Configure APT_GPG_PRIVATE_KEY (and optional APT_GPG_PASSPHRASE) and enable GitHub Pages on the gh-pages branch to publish signed APT packages."
+            exit 0
+          fi
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils gnupg
+
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "${GNUPGHOME}"
+          trap 'rm -rf "${GNUPGHOME}" _gh_pages _artifacts' EXIT
+
+          printf '%s\n' "${APT_GPG_PRIVATE_KEY}" | gpg --batch --import
+          KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          if [[ -z "${KEY_FPR}" ]]; then
+            echo "ERROR: failed to extract GPG secret key fingerprint from APT_GPG_PRIVATE_KEY" >&2
+            exit 1
+          fi
+
+          REPO_OWNER="${GITHUB_REPOSITORY_OWNER}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${REPO_OWNER}.github.io/${REPO_NAME}"
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          mkdir -p _gh_pages
+          if git ls-remote --exit-code --heads "${REMOTE_URL}" gh-pages >/dev/null 2>&1; then
+            git clone --depth=1 --branch gh-pages "${REMOTE_URL}" _gh_pages
+          else
+            git -C _gh_pages init -b gh-pages
+            git -C _gh_pages remote add origin "${REMOTE_URL}"
+          fi
+
+          ./scripts/build-apt-repo.sh \
+            --repo-dir _gh_pages \
+            --debs-dir _artifacts/binary \
+            --gpg-key-id "${KEY_FPR}" \
+            --repo-url "${PAGES_URL}"
+
+          git -C _gh_pages config user.name "github-actions[bot]"
+          git -C _gh_pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C _gh_pages add -A
+          if git -C _gh_pages diff --cached --quiet; then
+            echo "No APT repository changes to publish."
+          else
+            git -C _gh_pages commit -m "chore(apt): publish spritz ${RELEASE_TAG}"
+            git -C _gh_pages push origin gh-pages
+          fi
