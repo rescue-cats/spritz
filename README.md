@@ -56,15 +56,15 @@ Stored results are published in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)
 
 | Workload | `spritz` | `fail2ban` | Difference |
 |---|---:|---:|---|
-| Binary / package footprint | 2.37 MiB | 22.84 MiB | **9.6x smaller** |
-| Cold startup (median) | 15.37 ms | 179.7 ms | **11.7x faster** |
-| Idle RAM (`VmRSS`) | 2.39 MiB | 17.45 MiB | **7.3x less RAM** |
-| Single-IP ban latency (p50) | 13.32 ms | 153.2 ms | **11.5x faster** |
-| 100k noise log ingestion | 2,975,499 lines/s | 50,700 lines/s | **58.7x faster** |
-| 200-ban attack burst (wall / total CPU) | 0.027s (7,414 bans/s) / 10 ms | 1.001s (200 bans/s) / 1,110 ms | **37.1x faster / 111.0x less CPU** |
-| 50k spoofed-IP flood (wall / peak RSS) | 0.115s / 9.31 MiB | 2.422s / 70.23 MiB | **21.0x faster / 7.5x less RAM** |
-| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 340.0 ms (100× `nft delete`) | **Zero userspace CPU** |
-| Offline regex (100k lines, 10k matches) | 0.033s (3.07M lines/s) | 1.612s (62.0k lines/s) | **49.5x faster** |
+| Binary / package footprint | 2.38 MiB | 22.84 MiB | **9.6x smaller** |
+| Cold startup (median) | 16.35 ms | 186.26 ms | **11.4x faster** |
+| Idle RAM (`VmRSS`) | 2.29 MiB | 17.39 MiB | **7.6x less RAM** |
+| Single-IP ban latency (p50) | 11.34 ms | 153.36 ms | **13.5x faster** |
+| 100k noise log ingestion | 3,272,629 lines/s | 53,518 lines/s | **61.1x faster** |
+| 200-ban attack burst (wall / total CPU) | 0.026s (7,548 bans/s) / 10 ms | 1.050s (190 bans/s) / 1,180 ms | **39.6x faster / 118.0x less CPU** |
+| 50k spoofed-IP flood (wall / peak RSS) | 0.110s / 8.46 MiB | 3.805s / 68.89 MiB | **34.6x faster / 8.1x less RAM** |
+| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 420.0 ms (100× `nft delete`) | **Zero userspace CPU** |
+| Offline regex (100k lines, 10k matches) | 0.040s (2.52M lines/s) | 3.277s (30.5k lines/s) | **82.6x faster** |
 | Live 8-vector exploit suite | **8/8 protected** | **3/8 protected** (4 vulnerable, 1 partial) | See [`SECURITY_COMPARISON.md`](benchmarks/SECURITY_COMPARISON.md) |
 
 ## CLI Usage
