@@ -33,7 +33,8 @@ const VERSION: &str = match option_env!("SPRITZ_VERSION") {
 #[command(
     name = "spritz",
     version = VERSION,
-    about = "Lightweight Fail2Ban replacement offloading ban expiration to Linux nftables timeout sets"
+    about = "Lightweight Fail2Ban replacement offloading ban expiration to Linux nftables timeout sets",
+    after_long_help = "Examples:\n  spritz check -c /etc/spritz/spritz.toml --strict\n  spritz test -c /etc/spritz/spritz.toml /var/log/auth.log\n  spritz run -c /etc/spritz/spritz.toml --dry-run\n  spritz status --json\n  spritz status --prometheus\n  spritz ban 203.0.113.42 -t 1h -r manual\n  spritz unban 203.0.113.42\n\nRun `spritz help <COMMAND>` for detailed options of any subcommand."
 )]
 struct Cli {
     #[command(subcommand)]
