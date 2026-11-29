@@ -1,65 +1,123 @@
 # spritz example configuration
-# All detection rules are explicit linear-time Rust regexes (no hidden presets).
-# Use `<HOST>` where an IPv4 or IPv6 address appears (or a custom `(?P<ip>...)` capture).
+# Copy to /etc/spritz/spritz.toml and validate with:
+#   spritz check -c /etc/spritz/spritz.toml --strict
 #
-# SECURITY NOTE: Always anchor fail_regexes patterns to the end of the log line (`$`)
-# and use greedy wildcards before `<HOST>` so attacker-controlled usernames/URIs
-# cannot spoof an earlier `from <VICTIM_IP>` substring.
+# Full reference (IPv6 /64 normalization, raw prerouting, SIGHUP, Prometheus):
+#   docs/CONFIGURATION.md
+#
+# Rules are explicit linear-time Rust regexes (immune to ReDoS, no hidden presets).
+# Use `<HOST>` where an IPv4 or IPv6 address appears (or a named `(?P<ip>...)` group).
+#
+# SECURITY NOTE: Always anchor `fail_regexes` patterns to the end of the line (`$`)
+# or start (`^<HOST>...`), and use greedy wildcards (`.+` / `.*`) before `<HOST>`
+# so attacker-controlled usernames/URIs cannot spoof an earlier victim IP.
+# Unknown keys are rejected (`deny_unknown_fields`) to catch typos immediately.
 
 [global]
+# Path to the `nft` binary (default: "/usr/sbin/nft").
 nft_bin = "/usr/sbin/nft"
+
+# Path to the `journalctl` binary, used only when at least one jail uses journald
+# (default: "/usr/bin/journalctl").
 journalctl_bin = "/usr/bin/journalctl"
+
+# Dedicated `inet` nftables table name managed by spritz (default: "spritz").
+# Allowed: [A-Za-z][A-Za-z0-9_-]{0,63}, excluding reserved nftables keywords.
+# Note: changing `nft_table` requires a daemon restart (rejected on SIGHUP).
 nft_table = "spritz"
+
+# Default sliding time window for counting failures per IP (default: "10m", min: "1s").
+# Supports human durations like "30s", "10m", "1h", "24h", "7d".
 find_time = "10m"
+
+# Default kernel nftables set timeout for new bans (default: "1h", min: "1s").
+# IPv4 addresses are banned per /32; IPv6 addresses are normalized to /64.
 ban_time = "1h"
-# Optional: zero-DB per-jail progressive ban escalation (disabled when omitted or 1.0).
+
+# Optional zero-DB progressive ban escalation for repeat offenders (per jail, in memory).
+# Omit `ban_time_multiplier` or set to 1.0 to disable escalation.
+#   ban_time_multiplier: factor applied on each repeat ban >= 1.0 (e.g. 1h -> 2h -> 4h)
+#   ban_time_max:        maximum escalated ban duration (default: "24h", must be >= ban_time)
+#   ban_time_decay:      idle window after which strike history decays (default: "24h")
 # ban_time_multiplier = 2.0
 # ban_time_max = "24h"
 # ban_time_decay = "24h"
+
+# Default number of matching failures within `find_time` before banning (default: 5, min: 1).
 max_retries = 5
+
+# Default per-jail memory cap on tracked offending IPs (default: 65536, min: 1).
 max_tracked_ips = 65536
+
+# Maximum log line length matched in full (default: 16384 bytes, min: 64).
+# Longer lines are safely truncated and skip `$`-anchored patterns to block spoofing.
 max_line_bytes = 16384
-# Daemon log format: "text" (default) or "json" (NDJSON on stderr)
+
+# Daemon log format written to stderr: "text" (default) or "json" (NDJSON).
+# Can be overridden on the CLI via `spritz run --log-format json`.
 # log_format = "text"
 
-# Includes 127.0.0.0/8, ::1/128, and fe80::/10 automatically in both userspace
-# and kernel nftables `return` rules before the drop rules.
+# Automatically protect loopback and link-local ranges (127.0.0.0/8, ::1/128, fe80::/10)
+# in both userspace and kernel `return` rules before drop rules (default: true).
 ignore_defaults = true
 
-# Auto-detect and protect all of this host's own local interface IPs (/proc/net/*)
-# in both userspace and kernel ignore sets so the host can never ban itself.
+# Auto-discover and protect all of this host's own local interface IPs (/proc/net/*)
+# in both userspace and kernel ignore sets so the host can never ban itself (default: true).
 ignore_self = true
 
-# Optional: periodically re-scan local interface IPs (e.g. for DHCP / WireGuard / Tailscale).
-# Disabled by default (zero periodic overhead when omitted).
+# Optional periodic re-scan interval for `ignore_self` (useful for DHCP, WireGuard,
+# or Tailscale hosts whose interface IPs change at runtime).
+# Disabled when omitted (zero periodic overhead).
 # ignore_self_refresh = "60s"
 
-# Optional: ignore exact ingress interface names at the top of prerouting
-# (emits zero nftables rules when empty).
+# Optional exact ingress interface names (`iifname`) ignored at the very top of the
+# `prerouting` chain before drop rules (emits zero nftables rules when empty).
 ignore_interfaces = [
     # "lo",
     # "wg0",
     # "tailscale0",
 ]
 
+# Global allowlist of IPv4/IPv6 addresses or CIDRs enforced in both userspace and
+# kernel `ignore_v4` / `ignore_v6` `return` rules (default: []).
 ignore_ips = [
     # "10.0.0.0/8",
     # "192.168.0.0/16",
     # "100.64.0.0/10", # Tailscale / CGNAT
+    # "2001:db8:admin::/48",
 ]
+
+# =============================================================================
+# Jails
+# =============================================================================
+# Each `[jails.<name>]` defines an independent detection rule set.
+# - Jail names allow [A-Za-z0-9_.:/ -]{1,64} and appear in nftables ban comments.
+# - Every jail must specify EITHER `log_path` OR journald selectors
+#   (`systemd_units` and/or `syslog_identifier`), never both.
+# - All timing, threshold, and escalation fields inherit `[global]` if omitted.
+# - Per-jail `ignore_ips` merges with `[global].ignore_ips` (userspace check for that jail).
 
 # --- OpenSSH via systemd-journald ---
 [jails.sshd]
 enabled = true
-# Accepts a single unit string or a list of units.
+# Accepts a single unit string ("ssh.service") or a list of units.
 # Matches both Debian/Ubuntu (ssh.service) and RHEL/Fedora/Arch/openSUSE (sshd.service).
 systemd_units = ["ssh.service", "sshd.service"]
-# Alternatively, filter by syslog_identifier or watch a plain log file instead:
+# Alternatively, filter by syslog identifier (`journalctl --identifier=...`),
+# or tail a plain log file instead of journald:
 # syslog_identifier = "sshd"
 # log_path = "/var/log/auth.log"
+
+# Thresholds & timing (all optional; inherit `[global]` when omitted):
 max_retries = 5
 find_time = "10m"
 ban_time = "1h"
+# max_tracked_ips = 65536
+# ban_time_multiplier = 1.0 # Set to 1.0 to opt this jail out of global escalation
+# ban_time_max = "24h"
+# ban_time_decay = "24h"
+
+# Required: one or more linear-time regexes extracting `<HOST>` or `(?P<ip>...)`.
 fail_regexes = [
     'Failed (?:password|publickey) for (?:invalid user )?.+ from <HOST> port \d+ ssh2$',
     'Invalid user .+ from <HOST> port \d+$',
@@ -67,7 +125,14 @@ fail_regexes = [
     'Disconnected from (?:authenticating|invalid) user .+ <HOST> port \d+(?: \[preauth\])?$',
     'maximum authentication attempts exceeded for (?:invalid user )?.+ from <HOST> port \d+ ssh2 \[preauth\]$',
 ]
-ignore_regexes = []
+
+# Optional: lines matching any `ignore_regexes` pattern are skipped by this jail.
+ignore_regexes = [
+    # 'Failed publickey for deploy-bot from <HOST> port \d+ ssh2$',
+]
+
+# Optional: additional IPs/CIDRs ignored only by this jail (merged with `[global].ignore_ips`).
+# ignore_ips = ["198.51.100.10/32"]
 
 # --- Nginx HTTP Basic Auth failures ---
 [jails.nginx-auth]
@@ -107,6 +172,7 @@ fail_regexes = [
 # --- Postfix SASL auth failures ---
 [jails.postfix-sasl]
 enabled = false
+# Single-string form of `systemd_units`
 systemd_units = "postfix.service"
 max_retries = 5
 find_time = "10m"
