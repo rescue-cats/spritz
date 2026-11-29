@@ -130,7 +130,8 @@ echo "    Container IP: ${CONTAINER_IP}"
 
 # Wait for spritz nftables table and all 3 service listeners (TCP 2222, TCP 8080, UDP 5353)
 for _ in $(seq 1 30); do
-  if docker exec "${CONTAINER_NAME}" spritz status --json | grep -q '"exists": true'; then
+  STATUS_OUT="$(docker exec "${CONTAINER_NAME}" spritz status --json 2>/dev/null || true)"
+  if grep -Fq '"exists": true' <<< "${STATUS_OUT}"; then
     if python3 -c "
 import socket
 s = socket.create_connection(('${CONTAINER_IP}', 2222), timeout=1)
@@ -294,11 +295,16 @@ assert resp == b'AUTH_FAIL'
 " || fail "Spoofed username probe #${i} failed"
 done
 
-sleep 0.6
-docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c "
-import json, sys
-d = json.load(sys.stdin)
-ips = [b['ip'] for b in d.get('bans', [])]
+python3 -c "
+import json, subprocess, time
+ips = []
+for _ in range(25):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    ips = [b['ip'] for b in d.get('bans', [])]
+    if ips:
+        break
+    time.sleep(0.2)
 assert '203.0.113.1' not in ips, f'EXPLOIT SUCCEEDED: spoofed victim IP 203.0.113.1 was banned! bans={ips}'
 assert '${CONTAINER_IP}' not in ips, f'EXPLOIT SUCCEEDED: container self IP was banned! bans={ips}'
 assert len(ips) == 1, f'expected attacker bridge IP to be banned instead of victim, got: {ips}'
@@ -358,14 +364,19 @@ echo "Failed password for root from 2001:db8:cafe:1234::1 port 40001 ssh2" >> /t
 echo "Failed password for root from 2001:db8:cafe:1234:1111:2222:3333:4444 port 40002 ssh2" >> /tmp/test-auth.log
 echo "Failed password for root from 2001:db8:cafe:1234::dead:beef port 40003 ssh2" >> /tmp/test-auth.log
 '
-sleep 0.6
-docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-ips = [b["ip"] for b in d.get("bans", [])]
-assert "2001:db8:cafe:1234::/64" in ips, f"IPv6 /64 rotation evaded ban! bans={ips}"
-print("    Blocked IPv6 host-bit rotation evasion -> banned 2001:db8:cafe:1234::/64")
-' || fail "IPv6 rotation evasion check failed"
+python3 -c "
+import json, subprocess, time
+ips = []
+for _ in range(25):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    ips = [b['ip'] for b in d.get('bans', [])]
+    if '2001:db8:cafe:1234::/64' in ips:
+        break
+    time.sleep(0.2)
+assert '2001:db8:cafe:1234::/64' in ips, f'IPv6 /64 rotation evaded ban! bans={ips}'
+print('    Blocked IPv6 host-bit rotation evasion -> banned 2001:db8:cafe:1234::/64')
+" || fail "IPv6 rotation evasion check failed"
 docker exec "${CONTAINER_NAME}" spritz flush >/dev/null
 
 echo "==> [8/8] Verifying CLI ban/unban/flush/test/teardown..."
@@ -378,10 +389,10 @@ assert len(d["bans"]) == 0, f"expected empty bans after unban, got: {d}"
 ' || fail "Manual unban failed"
 
 TEST_OUT="$(docker exec "${CONTAINER_NAME}" spritz test -c /tmp/spritz-e2e.toml /tmp/test-auth.log)"
-echo "${TEST_OUT}" | grep -q "matches=" || fail "spritz test output unexpected: ${TEST_OUT}"
+grep -Fq "matches=" <<< "${TEST_OUT}" || fail "spritz test output unexpected: ${TEST_OUT}"
 
 CHECK_OUT="$(docker exec "${CONTAINER_NAME}" spritz check -c /tmp/spritz-e2e.toml --strict)"
-echo "${CHECK_OUT}" | grep -q "Config OK:" || fail "spritz check output unexpected: ${CHECK_OUT}"
+grep -Fq "Config OK:" <<< "${CHECK_OUT}" || fail "spritz check output unexpected: ${CHECK_OUT}"
 
 # Verify SIGHUP live reload preserves active kernel bans, updates whitelist & ignore_interfaces, and rejects broken config safely
 docker exec "${CONTAINER_NAME}" spritz ban 198.51.100.42 -t 60s -r pre-reload >/dev/null
@@ -408,17 +419,33 @@ fail_regex = [
 ]
 TOML'
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'kill -HUP 1'
-sleep 0.5
-docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-ips = [b["ip"] for b in d.get("bans", [])]
-wl = d.get("whitelist_v4", [])
-assert "198.51.100.42" in ips, f"SIGHUP lost active kernel ban! bans={ips}"
-assert "198.51.100.200" in wl or "198.51.100.200/32" in wl, f"SIGHUP did not apply updated whitelist_v4: {wl}"
-print("    Verified SIGHUP reload updated whitelist_v4 and preserved active kernel ban")
-' || fail "SIGHUP reload verification failed"
-docker exec "${CONTAINER_NAME}" nft list chain inet spritz prerouting | grep -q 'iifname' || fail "SIGHUP did not install iifname rule"
+python3 -c "
+import json, subprocess, time
+last_status = None
+last_logs = ''
+reloaded = False
+for _ in range(25):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    last_status = d
+    ips = [b['ip'] for b in d.get('bans', [])]
+    wl = d.get('whitelist_v4', [])
+    logs = subprocess.check_output(['docker', 'logs', '${CONTAINER_NAME}'], stderr=subprocess.STDOUT, text=True)
+    last_logs = logs
+    if (
+        '198.51.100.42' in ips
+        and ('198.51.100.200' in wl or '198.51.100.200/32' in wl)
+        and 'reloaded config' in logs
+        and logs.count(\"tailing file '/tmp/test-auth.log'\") >= 2
+    ):
+        reloaded = True
+        break
+    time.sleep(0.2)
+assert reloaded, f'SIGHUP reload did not complete in time: status={last_status} logs={last_logs!r}'
+print('    Verified SIGHUP reload updated whitelist_v4 and preserved active kernel ban')
+" || fail "SIGHUP reload verification failed"
+PREROUTING_CHAIN="$(docker exec "${CONTAINER_NAME}" nft list chain inet spritz prerouting)"
+grep -Fq 'iifname' <<< "${PREROUTING_CHAIN}" || fail "SIGHUP did not install iifname rule: ${PREROUTING_CHAIN}"
 
 # Verify progressive ban escalation (5s -> 10s -> 20s) in live kernel nftables timeouts
 for expected_ttl in 5 10 20; do
@@ -427,22 +454,29 @@ for expected_ttl in 5 10 20; do
       echo "Failed password for invalid user root from 198.51.100.88 port ${p} ssh2" >> /tmp/test-auth.log
     done
   '
-  sleep 0.4
-  docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c "
-import json, sys
-d = json.load(sys.stdin)
-matches = [b for b in d.get('bans', []) if b['ip'] == '198.51.100.88']
-assert len(matches) == 1, f'expected 198.51.100.88 banned, got: {d}'
-assert matches[0]['timeout_secs'] == ${expected_ttl}, f'expected escalated timeout=${expected_ttl}s, got: {matches[0]}'
+  python3 -c "
+import json, subprocess, time
+last_status = None
+matched = False
+for _ in range(25):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    last_status = d
+    matches = [b for b in d.get('bans', []) if b['ip'] == '198.51.100.88']
+    if len(matches) == 1 and matches[0]['timeout_secs'] == ${expected_ttl}:
+        matched = True
+        break
+    time.sleep(0.2)
+assert matched, f'expected 198.51.100.88 banned with timeout=${expected_ttl}s, got: {last_status}'
 " || fail "Progressive ban escalation failed for expected timeout=${expected_ttl}s"
 done
 echo "    Verified progressive ban escalation in kernel nftables: 5s -> 10s -> 20s (capped)"
 
 # Verify Prometheus exposition output from CLI status
 PROM_OUT="$(docker exec "${CONTAINER_NAME}" spritz status --prometheus)"
-echo "${PROM_OUT}" | grep -q 'spritz_table_exists{table="spritz"} 1' || fail "Prometheus output missing table_exists: ${PROM_OUT}"
-echo "${PROM_OUT}" | grep -q 'spritz_active_bans{table="spritz",family="ipv4"}' || fail "Prometheus output missing active_bans: ${PROM_OUT}"
-echo "${PROM_OUT}" | grep -q 'spritz_dropped_packets_total{table="spritz",jail="test-sshd"}' || fail "Prometheus output missing dropped_packets_total: ${PROM_OUT}"
+grep -Fq 'spritz_table_exists{table="spritz"} 1' <<< "${PROM_OUT}" || fail "Prometheus output missing table_exists: ${PROM_OUT}"
+grep -Fq 'spritz_active_bans{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_bans: ${PROM_OUT}"
+grep -Fq 'spritz_dropped_packets_total{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing dropped_packets_total: ${PROM_OUT}"
 echo "    Verified spritz status --prometheus metrics output"
 
 # Verify --log-format json emits valid NDJSON on stderr in dry-run
@@ -459,7 +493,17 @@ print("    Verified --log-format json NDJSON daemon logging")
 
 # Verify invalid config on SIGHUP is rejected without killing the daemon
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'echo "not = [valid toml" > /tmp/spritz-e2e.toml && kill -HUP 1'
-sleep 0.4
+python3 -c "
+import subprocess, time
+rejected = False
+for _ in range(25):
+    logs = subprocess.check_output(['docker', 'logs', '${CONTAINER_NAME}'], stderr=subprocess.STDOUT, text=True)
+    if 'SIGHUP reload rejected' in logs:
+        rejected = True
+        break
+    time.sleep(0.2)
+assert rejected, 'daemon did not log SIGHUP reload rejection for invalid config'
+" || fail "Daemon did not process invalid SIGHUP config"
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'kill -0 1' || fail "Daemon exited after invalid SIGHUP config!"
 docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
