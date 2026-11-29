@@ -479,35 +479,37 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
     let tbl = escape_prom_label(&status.table);
     let mut out = String::with_capacity(512);
 
-    out.push_str("# HELP rustban_table_exists Whether the rustban nftables table exists (1 = yes, 0 = no).\n");
-    out.push_str("# TYPE rustban_table_exists gauge\n");
+    out.push_str(
+        "# HELP spritz_table_exists Whether the spritz nftables table exists (1 = yes, 0 = no).\n",
+    );
+    out.push_str("# TYPE spritz_table_exists gauge\n");
     out.push_str(&format!(
-        "rustban_table_exists{{table=\"{tbl}\"}} {}\n",
+        "spritz_table_exists{{table=\"{tbl}\"}} {}\n",
         if status.exists { 1 } else { 0 }
     ));
 
     let v4_bans = status.bans.iter().filter(|b| b.family == "ipv4").count();
     let v6_bans = status.bans.iter().filter(|b| b.family == "ipv6").count();
 
-    out.push_str("# HELP rustban_active_bans Currently active bans in nftables sets.\n");
-    out.push_str("# TYPE rustban_active_bans gauge\n");
+    out.push_str("# HELP spritz_active_bans Currently active bans in nftables sets.\n");
+    out.push_str("# TYPE spritz_active_bans gauge\n");
     out.push_str(&format!(
-        "rustban_active_bans{{table=\"{tbl}\",family=\"ipv4\"}} {v4_bans}\n"
+        "spritz_active_bans{{table=\"{tbl}\",family=\"ipv4\"}} {v4_bans}\n"
     ));
     out.push_str(&format!(
-        "rustban_active_bans{{table=\"{tbl}\",family=\"ipv6\"}} {v6_bans}\n"
+        "spritz_active_bans{{table=\"{tbl}\",family=\"ipv6\"}} {v6_bans}\n"
     ));
 
     out.push_str(
-        "# HELP rustban_whitelist_entries Number of whitelisted CIDR entries in nftables sets.\n",
+        "# HELP spritz_whitelist_entries Number of whitelisted CIDR entries in nftables sets.\n",
     );
-    out.push_str("# TYPE rustban_whitelist_entries gauge\n");
+    out.push_str("# TYPE spritz_whitelist_entries gauge\n");
     out.push_str(&format!(
-        "rustban_whitelist_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+        "spritz_whitelist_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
         status.whitelist_v4.len()
     ));
     out.push_str(&format!(
-        "rustban_whitelist_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+        "spritz_whitelist_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
         status.whitelist_v6.len()
     ));
 
@@ -520,24 +522,24 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
     }
 
     out.push_str(
-        "# HELP rustban_dropped_packets_total Packets dropped by active nftables ban entries.\n",
+        "# HELP spritz_dropped_packets_total Packets dropped by active nftables ban entries.\n",
     );
-    out.push_str("# TYPE rustban_dropped_packets_total counter\n");
+    out.push_str("# TYPE spritz_dropped_packets_total counter\n");
     for (jail, (packets, _)) in &per_jail {
         let j = escape_prom_label(jail);
         out.push_str(&format!(
-            "rustban_dropped_packets_total{{table=\"{tbl}\",jail=\"{j}\"}} {packets}\n"
+            "spritz_dropped_packets_total{{table=\"{tbl}\",jail=\"{j}\"}} {packets}\n"
         ));
     }
 
     out.push_str(
-        "# HELP rustban_dropped_bytes_total Bytes dropped by active nftables ban entries.\n",
+        "# HELP spritz_dropped_bytes_total Bytes dropped by active nftables ban entries.\n",
     );
-    out.push_str("# TYPE rustban_dropped_bytes_total counter\n");
+    out.push_str("# TYPE spritz_dropped_bytes_total counter\n");
     for (jail, (_, bytes)) in &per_jail {
         let j = escape_prom_label(jail);
         out.push_str(&format!(
-            "rustban_dropped_bytes_total{{table=\"{tbl}\",jail=\"{j}\"}} {bytes}\n"
+            "spritz_dropped_bytes_total{{table=\"{tbl}\",jail=\"{j}\"}} {bytes}\n"
         ));
     }
 
@@ -655,14 +657,14 @@ mod tests {
         let json = r#"{
           "nftables": [
             {"metainfo": {"version": "1.0.6", "json_schema_version": 1}},
-            {"table": {"family": "inet", "name": "rustban", "handle": 1}},
+            {"table": {"family": "inet", "name": "spritz", "handle": 1}},
             {"set": {
-              "family": "inet", "name": "whitelist_v4", "table": "rustban",
+              "family": "inet", "name": "whitelist_v4", "table": "spritz",
               "type": "ipv4_addr", "flags": ["interval"],
               "elem": [{"prefix": {"addr": "127.0.0.0", "len": 8}}]
             }},
             {"set": {
-              "family": "inet", "name": "banned_v4", "table": "rustban",
+              "family": "inet", "name": "banned_v4", "table": "spritz",
               "type": "ipv4_addr", "flags": ["timeout"],
               "elem": [{
                 "elem": {
@@ -675,7 +677,7 @@ mod tests {
               }]
             }},
             {"set": {
-              "family": "inet", "name": "banned_v6", "table": "rustban",
+              "family": "inet", "name": "banned_v6", "table": "spritz",
               "type": "ipv6_addr", "flags": ["timeout"],
               "elem": [{
                 "elem": {
@@ -690,7 +692,7 @@ mod tests {
           ]
         }"#;
 
-        let status = parse_table_status("rustban", json).unwrap();
+        let status = parse_table_status("spritz", json).unwrap();
         assert!(status.exists);
         assert_eq!(status.whitelist_v4, vec!["127.0.0.0/8"]);
         assert_eq!(status.bans.len(), 2);
@@ -704,13 +706,13 @@ mod tests {
 
     #[test]
     fn builds_init_and_ban_scripts_cleanly() {
-        let client = NftClient::new("/usr/sbin/nft", "rustban", true).unwrap();
+        let client = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
         let ignores = IgnoreList::from_strings(&["10.0.0.0/8".into()], true).unwrap();
         let init = client.build_init_script(&ignores);
-        assert!(init.contains("add table inet rustban"));
+        assert!(init.contains("add table inet spritz"));
         assert!(init.contains("ip saddr @whitelist_v4 return"));
         assert!(init.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 drop"));
-        assert!(!init.contains("flush set inet rustban banned_v4"));
+        assert!(!init.contains("flush set inet spritz banned_v4"));
 
         let ban = client
             .build_ban_script(
@@ -749,12 +751,12 @@ mod tests {
         assert_eq!(batch.matches("203.0.113.9").count(), 3);
         assert!(batch.contains("203.0.113.9 timeout 300s comment \"nginx\""));
         assert!(batch.contains("203.0.113.10 timeout 300s comment \"sshd\""));
-        assert!(batch.contains("add element inet rustban banned_v6 { 2001:db8:abcd:1234:: timeout 600s comment \"sshd\" }"));
+        assert!(batch.contains("add element inet spritz banned_v6 { 2001:db8:abcd:1234:: timeout 600s comment \"sshd\" }"));
     }
 
     #[test]
     fn emits_iifname_rule_only_when_ignore_interfaces_non_empty() {
-        let client = NftClient::new("/usr/sbin/nft", "rustban", true).unwrap();
+        let client = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
         let ignores = IgnoreList::from_strings(&[], true).unwrap();
 
         let without_if = client
@@ -766,7 +768,7 @@ mod tests {
             .build_init_script_with_interfaces(&ignores, &["lo".into(), "wg0".into()])
             .unwrap();
         let if_pos = with_if
-            .find(r#"add rule inet rustban prerouting iifname { "lo", "wg0" } return"#)
+            .find(r#"add rule inet spritz prerouting iifname { "lo", "wg0" } return"#)
             .expect("missing iifname return rule");
         let drop_pos = with_if
             .find("ip saddr @banned_v4 drop")
@@ -774,7 +776,7 @@ mod tests {
         assert!(if_pos < drop_pos);
 
         let refresh = client.build_refresh_whitelists_script(&ignores);
-        assert!(refresh.contains("flush set inet rustban whitelist_v4"));
+        assert!(refresh.contains("flush set inet spritz whitelist_v4"));
         assert!(!refresh.contains("banned_v4"));
         assert!(!refresh.contains("flush chain"));
     }
@@ -782,7 +784,7 @@ mod tests {
     #[test]
     fn formats_prometheus_metrics_with_escaped_labels() {
         let status = TableStatus {
-            table: "rustban".into(),
+            table: "spritz".into(),
             exists: true,
             whitelist_v4: vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()],
             whitelist_v6: vec!["::1".into()],
@@ -818,29 +820,25 @@ mod tests {
         };
 
         let prom = format_prometheus_metrics(&status);
-        assert!(prom.contains("rustban_table_exists{table=\"rustban\"} 1\n"));
-        assert!(prom.contains("rustban_active_bans{table=\"rustban\",family=\"ipv4\"} 2\n"));
-        assert!(prom.contains("rustban_active_bans{table=\"rustban\",family=\"ipv6\"} 1\n"));
-        assert!(prom.contains("rustban_whitelist_entries{table=\"rustban\",family=\"ipv4\"} 2\n"));
-        assert!(prom.contains("rustban_whitelist_entries{table=\"rustban\",family=\"ipv6\"} 1\n"));
-        assert!(
-            prom.contains("rustban_dropped_packets_total{table=\"rustban\",jail=\"sshd\"} 15\n")
-        );
-        assert!(
-            prom.contains("rustban_dropped_bytes_total{table=\"rustban\",jail=\"sshd\"} 1000\n")
-        );
+        assert!(prom.contains("spritz_table_exists{table=\"spritz\"} 1\n"));
+        assert!(prom.contains("spritz_active_bans{table=\"spritz\",family=\"ipv4\"} 2\n"));
+        assert!(prom.contains("spritz_active_bans{table=\"spritz\",family=\"ipv6\"} 1\n"));
+        assert!(prom.contains("spritz_whitelist_entries{table=\"spritz\",family=\"ipv4\"} 2\n"));
+        assert!(prom.contains("spritz_whitelist_entries{table=\"spritz\",family=\"ipv6\"} 1\n"));
+        assert!(prom.contains("spritz_dropped_packets_total{table=\"spritz\",jail=\"sshd\"} 15\n"));
+        assert!(prom.contains("spritz_dropped_bytes_total{table=\"spritz\",jail=\"sshd\"} 1000\n"));
         assert!(prom.contains(
-            "rustban_dropped_packets_total{table=\"rustban\",jail=\"quote\\\"slash\\\\jail\"} 2\n"
+            "spritz_dropped_packets_total{table=\"spritz\",jail=\"quote\\\"slash\\\\jail\"} 2\n"
         ));
 
         let missing = TableStatus {
-            table: "rustban".into(),
+            table: "spritz".into(),
             exists: false,
             whitelist_v4: vec![],
             whitelist_v6: vec![],
             bans: vec![],
         };
         assert!(format_prometheus_metrics(&missing)
-            .contains("rustban_table_exists{table=\"rustban\"} 0\n"));
+            .contains("spritz_table_exists{table=\"spritz\"} 0\n"));
     }
 }

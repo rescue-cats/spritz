@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONTAINER_NAME="rustban-e2e-$$"
-E2E_IMAGE="rustban-e2e:test"
-TESTER_IMAGE="rustban-tester:test"
-RUNTIME_IMAGE="${RUSTBAN_IMAGE:-rustban:latest}"
+CONTAINER_NAME="spritz-e2e-$$"
+E2E_IMAGE="spritz-e2e:test"
+TESTER_IMAGE="spritz-tester:test"
+RUNTIME_IMAGE="${SPRITZ_IMAGE:-spritz:latest}"
 
 cleanup() {
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
@@ -27,21 +27,21 @@ docker build --target e2e -t "${E2E_IMAGE}" "${ROOT_DIR}"
 echo "    Smoke-testing Alpine runtime image (${RUNTIME_IMAGE})..."
 docker run --rm --entrypoint /bin/sh "${RUNTIME_IMAGE}" -c '
   set -e
-  /usr/local/bin/rustban --version
+  /usr/local/bin/spritz --version
   /usr/sbin/nft --version
-  /usr/local/bin/rustban check -c /etc/rustban/rustban.toml.example
+  /usr/local/bin/spritz check -c /etc/spritz/spritz.toml.example
 ' >/dev/null || fail "Alpine runtime image smoke test failed"
 
-echo "==> [2/8] Starting isolated rustban container (CAP_NET_ADMIN) with live TCP responder..."
+echo "==> [2/8] Starting isolated spritz container (CAP_NET_ADMIN) with live TCP responder..."
 docker run -d \
   --name "${CONTAINER_NAME}" \
   --cap-add=NET_ADMIN \
   --entrypoint /bin/sh \
   "${E2E_IMAGE}" \
   -c '
-cat > /tmp/rustban-e2e.toml << "TOML"
+cat > /tmp/spritz-e2e.toml << "TOML"
 [global]
-table_name = "rustban"
+table_name = "spritz"
 find_time = "30s"
 ban_time = "5s"
 max_retries = 3
@@ -119,7 +119,7 @@ for fn in (serve_ssh, serve_http, serve_udp):
 threading.Event().wait()
 " &
 
-exec /usr/local/bin/rustban run -c /tmp/rustban-e2e.toml
+exec /usr/local/bin/spritz run -c /tmp/spritz-e2e.toml
 ' >/dev/null
 
 CONTAINER_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${CONTAINER_NAME}")"
@@ -128,9 +128,9 @@ if [[ -z "${CONTAINER_IP}" ]]; then
 fi
 echo "    Container IP: ${CONTAINER_IP}"
 
-# Wait for rustban nftables table and all 3 service listeners (TCP 2222, TCP 8080, UDP 5353)
+# Wait for spritz nftables table and all 3 service listeners (TCP 2222, TCP 8080, UDP 5353)
 for _ in $(seq 1 30); do
-  if docker exec "${CONTAINER_NAME}" rustban status --json | grep -q '"exists": true'; then
+  if docker exec "${CONTAINER_NAME}" spritz status --json | grep -q '"exists": true'; then
     if python3 -c "
 import socket
 s = socket.create_connection(('${CONTAINER_IP}', 2222), timeout=1)
@@ -178,10 +178,10 @@ for i in range(3):
     assert s.recv(64).strip() == b'AUTH_FAIL', f'attempt {i+1} did not reach sshd mock'
     s.close()
 
-# 3. Wait for rustban to install the kernel nftables ban
+# 3. Wait for spritz to install the kernel nftables ban
 status = None
 for _ in range(25):
-    raw = subprocess.check_output(['docker', 'exec', container_name, 'rustban', 'status', '--json'])
+    raw = subprocess.check_output(['docker', 'exec', container_name, 'spritz', 'status', '--json'])
     d = json.loads(raw)
     if len(d.get('bans', [])) >= 1:
         status = d
@@ -232,7 +232,7 @@ assert est_severed, 'Already-established TCP 8080 session stayed alive while IP 
 print('    Verified kernel dropped TCP 2222, TCP 8080, UDP 5353, AND severed established TCP 8080 session')
 " || fail "Multi-service/port or established-session drop check failed"
 
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 bans = d.get("bans", [])
@@ -246,7 +246,7 @@ print(f"    Kernel drop counter verified: packets={pkts} bytes={nbytes}")
 echo "==> [6/8] Waiting for kernel nftables timeout (5s) to expire automatically..."
 EXPIRED=0
 for _ in $(seq 1 40); do
-  if docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+  if docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 sys.exit(0 if len(d.get("bans", [])) == 0 else 1)
@@ -274,7 +274,7 @@ echo "    Auto-unban verified: TCP 2222, TCP 8080, and UDP 5353 all recovered af
 echo "==> [7/8] Running LIVE exploit attempts against the container (host-IP self-ban, log spoofing, injection, IPv6 rotation)..."
 
 # 7a. Verify container's own IP is automatically in kernel whitelist_v4 (ignore_self = true)
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c "
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
 wl = d.get('whitelist_v4', [])
@@ -295,7 +295,7 @@ assert resp == b'AUTH_FAIL'
 done
 
 sleep 0.6
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c "
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
 ips = [b['ip'] for b in d.get('bans', [])]
@@ -306,7 +306,7 @@ print(f'    Blocked log-injection IP spoofing: victim 203.0.113.1 safe, real att
 " || fail "Username log-injection exploit check failed"
 
 # Clear attacker ban so subsequent host checks run cleanly
-docker exec "${CONTAINER_NAME}" rustban flush >/dev/null
+docker exec "${CONTAINER_NAME}" spritz flush >/dev/null
 
 # 7c. Exploit attempt: direct log flood attempting to ban the container's own IP, 0.0.0.0, ::1, ::2, 255.255.255.255, and nft syntax injection
 docker exec "${CONTAINER_NAME}" /bin/sh -c "
@@ -317,23 +317,23 @@ for ip in '${CONTAINER_IP}' '0.0.0.0' '127.0.0.1' '224.0.0.1' '255.255.255.255' 
 done
 "
 sleep 0.6
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 bans = d.get("bans", [])
-assert d["exists"] is True, "table inet rustban disappeared after nft injection attempt!"
+assert d["exists"] is True, "table inet spritz disappeared after nft injection attempt!"
 assert len(bans) == 0, f"EXPLOIT SUCCEEDED: forbidden/self IP was banned! bans={bans}"
 print("    Blocked self-IP, special-range, ::/64 bypass, and nft-syntax log injection attempts")
 ' || fail "Direct self-IP / special-range / injection exploit check failed"
 
 # 7d. Exploit attempt: CLI ban of container self-IP, ::1, ::2, and --reason/--table injection
 for bad_cmd in \
-  "rustban ban ${CONTAINER_IP} -t 30s" \
-  "rustban ban ::1 -t 30s --force" \
-  "rustban ban ::2 -t 30s --force" \
-  "rustban ban 0.0.0.0 -t 30s --force" \
-  "rustban ban 203.0.113.9 -t 30s -r 'x\"}; flush ruleset; #'" \
-  "rustban status --table 'rustban; flush ruleset'"
+  "spritz ban ${CONTAINER_IP} -t 30s" \
+  "spritz ban ::1 -t 30s --force" \
+  "spritz ban ::2 -t 30s --force" \
+  "spritz ban 0.0.0.0 -t 30s --force" \
+  "spritz ban 203.0.113.9 -t 30s -r 'x\"}; flush ruleset; #'" \
+  "spritz status --table 'spritz; flush ruleset'"
 do
   if docker exec "${CONTAINER_NAME}" /bin/sh -c "${bad_cmd}" >/dev/null 2>&1; then
     fail "EXPLOIT SUCCEEDED: dangerous CLI command was accepted: ${bad_cmd}"
@@ -341,7 +341,7 @@ do
 done
 
 # 7e. Defense-in-depth proof: even if admin runs `--force` on container's own IP, kernel whitelist_v4 `return` STILL prevents self-lockout!
-docker exec "${CONTAINER_NAME}" rustban ban "${CONTAINER_IP}" -t 30s --force >/dev/null
+docker exec "${CONTAINER_NAME}" spritz ban "${CONTAINER_IP}" -t 30s --force >/dev/null
 docker exec "${CONTAINER_NAME}" python3 -c "
 import socket
 s = socket.create_connection(('${CONTAINER_IP}', 2222), timeout=2)
@@ -349,7 +349,7 @@ s.sendall(b'PING\n')
 assert s.recv(64).strip() == b'HELLO_OK'
 s.close()
 " || fail "Kernel whitelist_v4 failed to prevent self-lockout under --force!"
-docker exec "${CONTAINER_NAME}" rustban flush >/dev/null
+docker exec "${CONTAINER_NAME}" spritz flush >/dev/null
 echo "    Verified kernel whitelist_v4 prevents self-lockout even under --force"
 
 # 7f. Exploit attempt: IPv6 host-bit rotation evasion across 3 distinct hosts in same /64
@@ -359,35 +359,35 @@ echo "Failed password for root from 2001:db8:cafe:1234:1111:2222:3333:4444 port 
 echo "Failed password for root from 2001:db8:cafe:1234::dead:beef port 40003 ssh2" >> /tmp/test-auth.log
 '
 sleep 0.6
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 ips = [b["ip"] for b in d.get("bans", [])]
 assert "2001:db8:cafe:1234::/64" in ips, f"IPv6 /64 rotation evaded ban! bans={ips}"
 print("    Blocked IPv6 host-bit rotation evasion -> banned 2001:db8:cafe:1234::/64")
 ' || fail "IPv6 rotation evasion check failed"
-docker exec "${CONTAINER_NAME}" rustban flush >/dev/null
+docker exec "${CONTAINER_NAME}" spritz flush >/dev/null
 
 echo "==> [8/8] Verifying CLI ban/unban/flush/test/teardown..."
-docker exec "${CONTAINER_NAME}" rustban ban 2001:db8:abcd:1234:dead:beef::9 -t 30s -r manual >/dev/null
-docker exec "${CONTAINER_NAME}" rustban unban 2001:db8:abcd:1234::/64 >/dev/null
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+docker exec "${CONTAINER_NAME}" spritz ban 2001:db8:abcd:1234:dead:beef::9 -t 30s -r manual >/dev/null
+docker exec "${CONTAINER_NAME}" spritz unban 2001:db8:abcd:1234::/64 >/dev/null
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert len(d["bans"]) == 0, f"expected empty bans after unban, got: {d}"
 ' || fail "Manual unban failed"
 
-TEST_OUT="$(docker exec "${CONTAINER_NAME}" rustban test -c /tmp/rustban-e2e.toml /tmp/test-auth.log)"
-echo "${TEST_OUT}" | grep -q "matches=" || fail "rustban test output unexpected: ${TEST_OUT}"
+TEST_OUT="$(docker exec "${CONTAINER_NAME}" spritz test -c /tmp/spritz-e2e.toml /tmp/test-auth.log)"
+echo "${TEST_OUT}" | grep -q "matches=" || fail "spritz test output unexpected: ${TEST_OUT}"
 
-CHECK_OUT="$(docker exec "${CONTAINER_NAME}" rustban check -c /tmp/rustban-e2e.toml --strict)"
-echo "${CHECK_OUT}" | grep -q "Config OK:" || fail "rustban check output unexpected: ${CHECK_OUT}"
+CHECK_OUT="$(docker exec "${CONTAINER_NAME}" spritz check -c /tmp/spritz-e2e.toml --strict)"
+echo "${CHECK_OUT}" | grep -q "Config OK:" || fail "spritz check output unexpected: ${CHECK_OUT}"
 
 # Verify SIGHUP live reload preserves active kernel bans, updates whitelist & ignore_interfaces, and rejects broken config safely
-docker exec "${CONTAINER_NAME}" rustban ban 198.51.100.42 -t 60s -r pre-reload >/dev/null
-docker exec "${CONTAINER_NAME}" /bin/sh -c 'cat > /tmp/rustban-e2e.toml << "TOML"
+docker exec "${CONTAINER_NAME}" spritz ban 198.51.100.42 -t 60s -r pre-reload >/dev/null
+docker exec "${CONTAINER_NAME}" /bin/sh -c 'cat > /tmp/spritz-e2e.toml << "TOML"
 [global]
-table_name = "rustban"
+table_name = "spritz"
 find_time = "30s"
 ban_time = "5s"
 ban_time_multiplier = 2.0
@@ -409,7 +409,7 @@ fail_regex = [
 TOML'
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'kill -HUP 1'
 sleep 0.5
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 ips = [b["ip"] for b in d.get("bans", [])]
@@ -418,7 +418,7 @@ assert "198.51.100.42" in ips, f"SIGHUP lost active kernel ban! bans={ips}"
 assert "198.51.100.200" in wl or "198.51.100.200/32" in wl, f"SIGHUP did not apply updated whitelist_v4: {wl}"
 print("    Verified SIGHUP reload updated whitelist_v4 and preserved active kernel ban")
 ' || fail "SIGHUP reload verification failed"
-docker exec "${CONTAINER_NAME}" nft list chain inet rustban prerouting | grep -q 'iifname' || fail "SIGHUP did not install iifname rule"
+docker exec "${CONTAINER_NAME}" nft list chain inet spritz prerouting | grep -q 'iifname' || fail "SIGHUP did not install iifname rule"
 
 # Verify progressive ban escalation (5s -> 10s -> 20s) in live kernel nftables timeouts
 for expected_ttl in 5 10 20; do
@@ -428,7 +428,7 @@ for expected_ttl in 5 10 20; do
     done
   '
   sleep 0.4
-  docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c "
+  docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
 matches = [b for b in d.get('bans', []) if b['ip'] == '198.51.100.88']
@@ -439,41 +439,41 @@ done
 echo "    Verified progressive ban escalation in kernel nftables: 5s -> 10s -> 20s (capped)"
 
 # Verify Prometheus exposition output from CLI status
-PROM_OUT="$(docker exec "${CONTAINER_NAME}" rustban status --prometheus)"
-echo "${PROM_OUT}" | grep -q 'rustban_table_exists{table="rustban"} 1' || fail "Prometheus output missing table_exists: ${PROM_OUT}"
-echo "${PROM_OUT}" | grep -q 'rustban_active_bans{table="rustban",family="ipv4"}' || fail "Prometheus output missing active_bans: ${PROM_OUT}"
-echo "${PROM_OUT}" | grep -q 'rustban_dropped_packets_total{table="rustban",jail="test-sshd"}' || fail "Prometheus output missing dropped_packets_total: ${PROM_OUT}"
-echo "    Verified rustban status --prometheus metrics output"
+PROM_OUT="$(docker exec "${CONTAINER_NAME}" spritz status --prometheus)"
+echo "${PROM_OUT}" | grep -q 'spritz_table_exists{table="spritz"} 1' || fail "Prometheus output missing table_exists: ${PROM_OUT}"
+echo "${PROM_OUT}" | grep -q 'spritz_active_bans{table="spritz",family="ipv4"}' || fail "Prometheus output missing active_bans: ${PROM_OUT}"
+echo "${PROM_OUT}" | grep -q 'spritz_dropped_packets_total{table="spritz",jail="test-sshd"}' || fail "Prometheus output missing dropped_packets_total: ${PROM_OUT}"
+echo "    Verified spritz status --prometheus metrics output"
 
 # Verify --log-format json emits valid NDJSON on stderr in dry-run
-docker exec "${CONTAINER_NAME}" /bin/sh -c 'timeout 1s rustban run -c /tmp/rustban-e2e.toml --dry-run --log-format json 2>&1 || true' | python3 -c '
+docker exec "${CONTAINER_NAME}" /bin/sh -c 'timeout 1s spritz run -c /tmp/spritz-e2e.toml --dry-run --log-format json 2>&1 || true' | python3 -c '
 import json, sys
 events = []
 for line in sys.stdin:
     line = line.strip()
     if line.startswith("{"):
         events.append(json.loads(line))
-assert any(e.get("event") == "init" and e.get("table") == "rustban" for e in events), f"missing JSON init event: {events}"
+assert any(e.get("event") == "init" and e.get("table") == "spritz" for e in events), f"missing JSON init event: {events}"
 print("    Verified --log-format json NDJSON daemon logging")
 ' || fail "JSON log format verification failed"
 
 # Verify invalid config on SIGHUP is rejected without killing the daemon
-docker exec "${CONTAINER_NAME}" /bin/sh -c 'echo "not = [valid toml" > /tmp/rustban-e2e.toml && kill -HUP 1'
+docker exec "${CONTAINER_NAME}" /bin/sh -c 'echo "not = [valid toml" > /tmp/spritz-e2e.toml && kill -HUP 1'
 sleep 0.4
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'kill -0 1' || fail "Daemon exited after invalid SIGHUP config!"
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert any(b["ip"] == "198.51.100.42" for b in d.get("bans", [])), f"Daemon lost state after bad SIGHUP: {d}"
 print("    Verified invalid SIGHUP config rejected while keeping daemon & bans alive")
 ' || fail "Invalid SIGHUP config check failed"
 
-docker exec "${CONTAINER_NAME}" rustban teardown >/dev/null
-docker exec "${CONTAINER_NAME}" rustban status --json | python3 -c '
+docker exec "${CONTAINER_NAME}" spritz teardown >/dev/null
+docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["exists"] is False, f"expected table removed after teardown, got: {d}"
 ' || fail "Teardown failed"
 
 echo ""
-echo "ALL TESTS & EXPLOIT CHECKS PASSED! rustban built in Docker (--release), passed all Cargo + exploit tests, and resisted all live container exploit attempts."
+echo "ALL TESTS & EXPLOIT CHECKS PASSED! spritz built in Docker (--release), passed all Cargo + exploit tests, and resisted all live container exploit attempts."

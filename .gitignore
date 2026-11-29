@@ -6,8 +6,8 @@
 # Extracted release binaries and local reports
 /dist/
 
-# Local runtime configuration (keep rustban.toml.example tracked)
-/rustban.toml
+# Local runtime configuration (keep spritz.toml.example tracked)
+/spritz.toml
 
 # Python cache & bytecode (benchmark/security harnesses)
 __pycache__/

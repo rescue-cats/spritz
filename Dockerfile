@@ -20,19 +20,19 @@ RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs \
     && rm -rf src
 
 # Copy full source and build fully static musl release binary (optional version override from release tag)
-ARG RUSTBAN_VERSION=""
-ENV RUSTBAN_VERSION=${RUSTBAN_VERSION}
+ARG SPRITZ_VERSION=""
+ENV SPRITZ_VERSION=${SPRITZ_VERSION}
 COPY src ./src
 RUN MUSL_TARGET="$(cat /tmp/musl-target)" \
     && touch src/main.rs src/lib.rs \
     && cargo build --release --locked --target "${MUSL_TARGET}" \
-    && cp "/src/target/${MUSL_TARGET}/release/rustban" /usr/local/bin/rustban \
-    && chmod 0755 /usr/local/bin/rustban
+    && cp "/src/target/${MUSL_TARGET}/release/spritz" /usr/local/bin/spritz \
+    && chmod 0755 /usr/local/bin/spritz
 
 # Test stage: runs full unit/integration/exploit test suite in release mode on the static musl target
 FROM builder AS tester
 COPY tests ./tests
-COPY rustban.toml.example ./rustban.toml.example
+COPY spritz.toml.example ./spritz.toml.example
 RUN cargo test --release --locked --target "$(cat /tmp/musl-target)"
 
 # Cross-compilation stage: builds fully static Linux musl release binaries (x86_64 & aarch64)
@@ -52,8 +52,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-ARG RUSTBAN_VERSION=""
-ENV RUSTBAN_VERSION=${RUSTBAN_VERSION}
+ARG SPRITZ_VERSION=""
+ENV SPRITZ_VERSION=${SPRITZ_VERSION}
 ARG TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
 
 RUN mkdir -p /out && \
@@ -61,8 +61,8 @@ RUN mkdir -p /out && \
       echo "==> Building static musl release binary for ${target}..."; \
       cargo build --release --locked --target "${target}"; \
       mkdir -p "/out/${target}"; \
-      cp "/src/target/${target}/release/rustban" "/out/${target}/rustban"; \
-      chmod 0755 "/out/${target}/rustban"; \
+      cp "/src/target/${target}/release/spritz" "/out/${target}/spritz"; \
+      chmod 0755 "/out/${target}/spritz"; \
     done
 
 # Minimal Alpine runtime image with nftables (runs the fully static musl binary)
@@ -70,11 +70,11 @@ FROM alpine:3.20 AS runtime
 
 RUN apk add --no-cache nftables ca-certificates
 
-COPY --from=builder /usr/local/bin/rustban /usr/local/bin/rustban
-COPY rustban.toml.example /etc/rustban/rustban.toml.example
+COPY --from=builder /usr/local/bin/spritz /usr/local/bin/spritz
+COPY spritz.toml.example /etc/spritz/spritz.toml.example
 
-ENTRYPOINT ["/usr/local/bin/rustban"]
-CMD ["run", "-c", "/etc/rustban/rustban.toml"]
+ENTRYPOINT ["/usr/local/bin/spritz"]
+CMD ["run", "-c", "/etc/spritz/spritz.toml"]
 
 # E2E & benchmark harness image: stays on debian:bookworm-slim for apples-to-apples nftables comparisons against fail2ban
 FROM debian:bookworm-slim AS e2e
@@ -83,8 +83,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends nftables ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /usr/local/bin/rustban /usr/local/bin/rustban
-COPY rustban.toml.example /etc/rustban/rustban.toml.example
+COPY --from=builder /usr/local/bin/spritz /usr/local/bin/spritz
+COPY spritz.toml.example /etc/spritz/spritz.toml.example
 
-ENTRYPOINT ["/usr/local/bin/rustban"]
-CMD ["run", "-c", "/etc/rustban/rustban.toml"]
+ENTRYPOINT ["/usr/local/bin/spritz"]
+CMD ["run", "-c", "/etc/spritz/spritz.toml"]

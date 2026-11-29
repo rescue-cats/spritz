@@ -243,7 +243,7 @@ impl OpenFile {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    eprintln!("[rustban] error reading log file: {e}");
+                    eprintln!("[spritz] error reading log file: {e}");
                     break;
                 }
             }
@@ -286,7 +286,7 @@ fn run_file_tailer(
             Ok(()) => watch_installed = true,
             Err(e) => {
                 eprintln!(
-                    "[rustban] warn: inotify watch on '{}' failed ({e}); falling back to polling",
+                    "[spritz] warn: inotify watch on '{}' failed ({e}); falling back to polling",
                     parent.display()
                 );
             }
@@ -298,11 +298,11 @@ fn run_file_tailer(
 
     let mut current: Option<OpenFile> = match OpenFile::open(path, start_at_end) {
         Ok(f) => {
-            eprintln!("[rustban] tailing file '{}'", path.display());
+            eprintln!("[spritz] tailing file '{}'", path.display());
             Some(f)
         }
         Err(e) => {
-            eprintln!("[rustban] waiting for log file '{}' ({e})", path.display());
+            eprintln!("[spritz] waiting for log file '{}' ({e})", path.display());
             None
         }
     };
@@ -364,7 +364,7 @@ fn run_file_tailer(
             Ok(meta) => match current {
                 None => {
                     if let Ok(mut f) = OpenFile::open(path, false) {
-                        eprintln!("[rustban] opened log file '{}'", path.display());
+                        eprintln!("[spritz] opened log file '{}'", path.display());
                         f.drain_lines(&mut read_buf, source_id, tx, shutdown);
                         current = Some(f);
                     }
@@ -374,13 +374,13 @@ fn run_file_tailer(
                         // Inode rotated (e.g. logrotate rename + create)
                         open.drain_lines(&mut read_buf, source_id, tx, shutdown);
                         if let Ok(mut new_open) = OpenFile::open(path, false) {
-                            eprintln!("[rustban] detected log rotation on '{}'", path.display());
+                            eprintln!("[spritz] detected log rotation on '{}'", path.display());
                             new_open.drain_lines(&mut read_buf, source_id, tx, shutdown);
                             *open = new_open;
                         }
                     } else if meta.len() < open.offset {
                         // Truncated in place (e.g. logrotate copytruncate)
-                        eprintln!("[rustban] detected log truncation on '{}'", path.display());
+                        eprintln!("[spritz] detected log truncation on '{}'", path.display());
                         if open.file.seek(SeekFrom::Start(0)).is_ok() {
                             open.offset = 0;
                             open.chunker.clear();
@@ -461,7 +461,7 @@ fn run_journald_tailer(
 
     while !shutdown.load(Ordering::Relaxed) {
         eprintln!(
-            "[rustban] tailing systemd journal ({desc}) via {}",
+            "[spritz] tailing systemd journal ({desc}) via {}",
             journalctl_bin.display()
         );
         let child_res = Command::new(journalctl_bin)
@@ -498,13 +498,13 @@ fn run_journald_tailer(
                     break;
                 }
                 eprintln!(
-                    "[rustban] warn: journalctl ({desc}) exited ({status:?}); restarting in {}s",
+                    "[spritz] warn: journalctl ({desc}) exited ({status:?}); restarting in {}s",
                     backoff.as_secs()
                 );
             }
             Err(e) => {
                 eprintln!(
-                    "[rustban] error spawning '{}' ({desc}): {e}; retrying in {}s",
+                    "[spritz] error spawning '{}' ({desc}): {e}; retrying in {}s",
                     journalctl_bin.display(),
                     backoff.as_secs()
                 );
@@ -555,7 +555,7 @@ fn stream_reader_bounded<R: Read>(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 if !shutdown.load(Ordering::Relaxed) {
-                    eprintln!("[rustban] error reading journalctl stdout: {e}");
+                    eprintln!("[spritz] error reading journalctl stdout: {e}");
                 }
                 return true;
             }

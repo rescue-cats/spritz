@@ -44,7 +44,7 @@ impl IpKey {
                     Ok(Self::from_ip(IpAddr::V6(v6.addr())))
                 }
                 _ => Err(format!(
-                    "unsupported CIDR '{s}': rustban uses O(1) host/64 sets (IPv4 /32 or IPv6 /64..=/128)"
+                    "unsupported CIDR '{s}': spritz uses O(1) host/64 sets (IPv4 /32 or IPv6 /64..=/128)"
                 )),
             };
         }

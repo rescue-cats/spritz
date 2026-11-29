@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Multi-File Distributed Scan Stress Test for rustban.
+Multi-File Distributed Scan Stress Test for spritz.
 
 Simulates a coordinated botnet scanning 8 independent services simultaneously
 (8 separate log files -> 8 concurrent file-tailer threads + 1 main event loop):
@@ -85,7 +85,7 @@ SERVICES = [
     ),
 ]
 
-CFG_PATH = "/tmp/rustban-stress.toml"
+CFG_PATH = "/tmp/spritz-stress.toml"
 
 
 def log_path(idx: int) -> str:
@@ -143,7 +143,7 @@ def cpu_delta(before: dict, after: dict) -> dict:
 
 def nft_banned_v4() -> set[str]:
     p = subprocess.run(
-        ["/usr/sbin/nft", "-j", "list", "set", "inet", "rustban", "banned_v4"],
+        ["/usr/sbin/nft", "-j", "list", "set", "inet", "spritz", "banned_v4"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -179,7 +179,7 @@ def proc_open_fds(pid: int) -> set[str]:
 def write_config():
     lines = [
         "[global]",
-        'table_name = "rustban"',
+        'table_name = "spritz"',
         'ignore_ips = ["127.0.0.0/8", "::1", "198.51.100.0/24"]',
         "ignore_self = true",
         'ban_time = "300s"',
@@ -244,7 +244,7 @@ def main():
     total_lines = sum(p.count(b"\n") for p, _ in payloads)
 
     proc = subprocess.Popen(
-        ["/usr/local/bin/rustban", "run", "-c", CFG_PATH],
+        ["/usr/local/bin/spritz", "run", "-c", CFG_PATH],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -257,7 +257,7 @@ def main():
                 break
             time.sleep(0.02)
         else:
-            raise RuntimeError("rustban did not open all 8 log files in time")
+            raise RuntimeError("spritz did not open all 8 log files in time")
         time.sleep(0.15)
 
         idle_mem = read_proc_mem(proc.pid)

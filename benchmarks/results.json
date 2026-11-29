@@ -8,10 +8,10 @@
     "docker_version": "29.6.1",
     "container_base": "debian:bookworm-slim"
   },
-  "rustban": {
-    "target": "rustban",
+  "spritz": {
+    "target": "spritz",
     "meta": {
-      "tool_version": "rustban 0.3.0",
+      "tool_version": "spritz 0.3.0",
       "nft_version": "nftables v1.0.6 (Lester Gooch #5)",
       "binary_bytes": 2482152,
       "runtime_image_bytes": 12937435

@@ -18,7 +18,7 @@ pub enum LogFormat {
 
 pub const DEFAULT_NFT_BIN: &str = "/usr/sbin/nft";
 pub const DEFAULT_JOURNALCTL_BIN: &str = "/usr/bin/journalctl";
-pub const DEFAULT_TABLE_NAME: &str = "rustban";
+pub const DEFAULT_TABLE_NAME: &str = "spritz";
 pub const DEFAULT_FIND_TIME_SECS: u64 = 600;
 pub const DEFAULT_BAN_TIME_SECS: u64 = 3600;
 pub const DEFAULT_BAN_TIME_MAX_SECS: u64 = 86_400;
@@ -555,7 +555,7 @@ log_path = "/var/log/nope.log"
 fail_regex = ['bad <HOST>']
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.table_name, "rustban");
+        assert_eq!(cfg.table_name, "spritz");
         assert_eq!(cfg.jails.len(), 1);
         assert_eq!(cfg.jails[0].name, "sshd");
         assert_eq!(cfg.jails[0].ban_time, Duration::from_secs(1800));

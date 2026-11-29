@@ -15,7 +15,7 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: Minimal config (`rustban.toml`), sample log lines, or commands to reproduce the issue.
+      description: Minimal config (`spritz.toml`), sample log lines, or commands to reproduce the issue.
       render: shell
     validations:
       required: true
@@ -32,9 +32,9 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Output of `rustban --version`, `nft --version`, `uname -a`, and distro/container details.
+      description: Output of `spritz --version`, `nft --version`, `uname -a`, and distro/container details.
       placeholder: |
-        - rustban: 0.1.0
+        - spritz: 0.1.0
         - nftables: v1.0.6
         - Kernel: Linux 6.x
         - Distro: Debian 12

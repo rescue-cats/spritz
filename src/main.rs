@@ -6,18 +6,18 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use rustban::config::{
+use spritz::config::{
     parse_duration_nonzero, validate_comment_safe, Config, LogFormat, LogSourceKind,
     DEFAULT_NFT_BIN, DEFAULT_TABLE_NAME,
 };
-use rustban::daemon::run_daemon_with_options;
-use rustban::ip::{is_unbannable_special, IgnoreList, IpKey};
-use rustban::matcher::{lint_fail_regexes, JailMatcher};
-use rustban::nft::{format_prometheus_metrics, NftClient};
+use spritz::daemon::run_daemon_with_options;
+use spritz::ip::{is_unbannable_special, IgnoreList, IpKey};
+use spritz::matcher::{lint_fail_regexes, JailMatcher};
+use spritz::nft::{format_prometheus_metrics, NftClient};
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/rustban/rustban.toml";
+const DEFAULT_CONFIG_PATH: &str = "/etc/spritz/spritz.toml";
 
-const VERSION: &str = match option_env!("RUSTBAN_VERSION") {
+const VERSION: &str = match option_env!("SPRITZ_VERSION") {
     Some(v) => {
         if v.is_empty() {
             env!("CARGO_PKG_VERSION")
@@ -30,7 +30,7 @@ const VERSION: &str = match option_env!("RUSTBAN_VERSION") {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "rustban",
+    name = "spritz",
     version = VERSION,
     about = "Lightweight Fail2Ban replacement offloading ban expiration to Linux nftables timeout sets"
 )]
@@ -41,7 +41,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the rustban daemon watching configured log files and systemd units
+    /// Run the spritz daemon watching configured log files and systemd units
     Run {
         /// Path to TOML configuration file
         #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
@@ -120,7 +120,7 @@ enum Commands {
         #[arg(long)]
         nft_bin: Option<PathBuf>,
     },
-    /// Remove the entire rustban nftables table from the kernel
+    /// Remove the entire spritz nftables table from the kernel
     Teardown {
         /// Optional config file to inherit table_name and nft_bin from
         #[arg(short, long)]

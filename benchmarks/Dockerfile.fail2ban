@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Minimal Debian Bookworm image with official fail2ban + nftables + pyinotify
-# Matches rustban's debian:bookworm-slim + nftables runtime base for apples-to-apples benchmarking.
+# Matches spritz's debian:bookworm-slim + nftables runtime base for apples-to-apples benchmarking.
 FROM debian:bookworm-slim
 
 RUN apt-get update \
