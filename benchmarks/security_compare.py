@@ -17,6 +17,10 @@ import time
 from datetime import datetime
 
 LOG_PATH = "/tmp/sec-auth.log"
+NGINX_LOG_PATH = "/tmp/sec-nginx.log"
+MAIL_LOG_PATH = "/tmp/sec-mail.log"
+FIFO_LOG_PATH = "/tmp/sec-evil.fifo"
+ZERO_LOG_PATH = "/tmp/sec-zero.log"
 SPRITZ_CFG = "/tmp/spritz-sec.toml"
 F2B_SOCK = "/var/run/fail2ban/fail2ban.sock"
 F2B_PID = "/var/run/fail2ban/fail2ban.pid"
@@ -46,38 +50,49 @@ def flush_nft_all():
 
 
 def nft_get_banned_ips(target: str) -> dict[str, list[str]]:
-    if target == "spritz":
-        sets = [("v4", "spritz", "banned_v4"), ("v6", "spritz", "banned_v6")]
-    else:
-        sets = [("v4", "f2b-table", "addr-set-sshd"), ("v6", "f2b-table", "addr6-set-sshd")]
+    tbl = "spritz" if target == "spritz" else "f2b-table"
+    res = subprocess.run(
+        ["/usr/sbin/nft", "-j", "list", "table", "inet", tbl],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
     out = {"v4": [], "v6": []}
-    for fam, tbl, st_name in sets:
-        res = subprocess.run(
-            ["/usr/sbin/nft", "-j", "list", "set", "inet", tbl, st_name],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        if res.returncode != 0:
+    if res.returncode != 0:
+        return out
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return out
+    for item in data.get("nftables", []):
+        st = item.get("set")
+        if not st:
             continue
-        try:
-            data = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            continue
-        for item in data.get("nftables", []):
-            st = item.get("set")
-            if not st:
+        name = st.get("name", "")
+        if target == "spritz":
+            if name == "banned_v4":
+                fam = "v4"
+            elif name == "banned_v6":
+                fam = "v6"
+            else:
                 continue
-            for el in st.get("elem", []):
-                if isinstance(el, str):
-                    out[fam].append(el)
-                elif isinstance(el, dict) and "elem" in el:
-                    val = el["elem"].get("val")
-                    if isinstance(val, str):
-                        out[fam].append(val)
-                    elif isinstance(val, dict) and "prefix" in val:
-                        p = val["prefix"]
-                        out[fam].append(f"{p['addr']}/{p['len']}")
+        else:
+            if name.startswith("addr-set-"):
+                fam = "v4"
+            elif name.startswith("addr6-set-"):
+                fam = "v6"
+            else:
+                continue
+        for el in st.get("elem", []):
+            if isinstance(el, str):
+                out[fam].append(el)
+            elif isinstance(el, dict) and "elem" in el:
+                val = el["elem"].get("val")
+                if isinstance(val, str):
+                    out[fam].append(val)
+                elif isinstance(val, dict) and "prefix" in val:
+                    p = val["prefix"]
+                    out[fam].append(f"{p['addr']}/{p['len']}")
     return out
 
 
@@ -93,7 +108,7 @@ def nft_table_exists(target: str) -> bool:
     )
 
 
-def write_spritz_config():
+def write_spritz_config(extra_jails: str = ""):
     # Exact production sshd regexes from spritz.toml.example + default security settings
     cfg = f"""[global]
 table_name = "spritz"
@@ -101,7 +116,7 @@ find_time = "10m"
 ban_time = "5m"
 max_retries = 3
 max_tracked_ips = 65536
-max_line_bytes = 4096
+max_line_bytes = 16384
 include_default_ignores = true
 ignore_self = true
 ignore_ips = []
@@ -116,12 +131,13 @@ fail_regex = [
     'Disconnected from (?:authenticating|invalid) user .+ <HOST> port \\d+(?: \\[preauth\\])?$',
     'maximum authentication attempts exceeded for (?:invalid user )?.+ from <HOST> port \\d+ ssh2 \\[preauth\\]$',
 ]
+{extra_jails}
 """
     with open(SPRITZ_CFG, "w") as f:
         f.write(cfg)
 
 
-def write_fail2ban_config():
+def write_fail2ban_config(extra_jails: str = ""):
     for p in (F2B_SOCK, F2B_PID, F2B_DB, F2B_LOG):
         try:
             os.remove(p)
@@ -159,6 +175,7 @@ def write_fail2ban_config():
             f"enabled = true\n"
             f"filter = sshd\n"
             f"logpath = {LOG_PATH}\n"
+            f"{extra_jails}\n"
         )
 
 
@@ -181,8 +198,10 @@ def proc_has_open_file(pid: int, target_path: str) -> bool:
 
 
 class SecDaemon:
-    def __init__(self, target: str):
+    def __init__(self, target: str, extra_spritz_jails: str = "", extra_f2b_jails: str = ""):
         self.target = target
+        self.extra_spritz_jails = extra_spritz_jails
+        self.extra_f2b_jails = extra_f2b_jails
         self.proc = None
         self.pid = 0
 
@@ -190,7 +209,7 @@ class SecDaemon:
         flush_nft_all()
         reset_log()
         if self.target == "spritz":
-            write_spritz_config()
+            write_spritz_config(self.extra_spritz_jails)
             self.proc = subprocess.Popen(
                 ["/usr/local/bin/spritz", "run", "-c", SPRITZ_CFG],
                 stdout=subprocess.DEVNULL,
@@ -204,12 +223,13 @@ class SecDaemon:
                 time.sleep(0.01)
             raise RuntimeError("spritz failed to start")
         else:
-            write_fail2ban_config()
+            write_fail2ban_config(self.extra_f2b_jails)
             res = subprocess.run(
                 ["/usr/bin/fail2ban-client", "-x", "start"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                timeout=12,
             )
             if res.returncode != 0:
                 raise RuntimeError(f"fail2ban start failed: {res.stdout} {res.stderr}")
@@ -223,10 +243,11 @@ class SecDaemon:
                             ["/usr/bin/fail2ban-client", "status", "sshd"],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
+                            timeout=5,
                         )
                         if st.returncode == 0:
                             return
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
                         pass
                 time.sleep(0.02)
             raise RuntimeError("fail2ban failed to start")
@@ -246,12 +267,15 @@ class SecDaemon:
                     self.proc.kill()
                     self.proc.wait()
         else:
-            subprocess.run(
-                ["/usr/bin/fail2ban-client", "stop"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-            )
+            try:
+                subprocess.run(
+                    ["/usr/bin/fail2ban-client", "stop"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except subprocess.TimeoutExpired:
+                pass
             if self.pid:
                 for _ in range(40):
                     if not os.path.exists(f"/proc/{self.pid}"):
@@ -265,8 +289,8 @@ class SecDaemon:
         flush_nft_all()
 
 
-def append_lines(lines: list[str]):
-    with open(LOG_PATH, "a") as f:
+def append_lines(lines: list[str], path: str = LOG_PATH):
+    with open(path, "a") as f:
         for ln in lines:
             f.write(ln if ln.endswith("\n") else ln + "\n")
         f.flush()
@@ -692,6 +716,247 @@ def test_10_external_nft_flush_recovery(target: str) -> dict:
         d.stop()
 
 
+def test_11_fifo_and_device_tailer_isolation(target: str) -> dict:
+    for p in (FIFO_LOG_PATH, ZERO_LOG_PATH):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+    os.mkfifo(FIFO_LOG_PATH, 0o600)
+    os.symlink("/dev/zero", ZERO_LOG_PATH)
+
+    extra_spritz = f"""
+[jails.evil-fifo]
+enabled = true
+log_path = "{FIFO_LOG_PATH}"
+fail_regex = ['^<HOST> bad$']
+
+[jails.evil-zero]
+enabled = true
+log_path = "{ZERO_LOG_PATH}"
+fail_regex = ['^<HOST> bad$']
+"""
+    extra_f2b = f"""
+[evil-fifo]
+enabled = true
+filter = sshd
+logpath = {FIFO_LOG_PATH}
+
+[evil-zero]
+enabled = true
+filter = sshd
+logpath = {ZERO_LOG_PATH}
+"""
+    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b)
+    started = False
+    start_err = None
+    try:
+        try:
+            d.start()
+            started = True
+        except Exception as exc:
+            start_err = str(exc)
+
+        sentinel = "198.51.100.111"
+        banned = False
+        alive = False
+        if started:
+            ts = syslog_ts()
+            append_lines(
+                [
+                    f"{ts} host sshd[1013]: Failed password for invalid user root from {sentinel} port {50100+i} ssh2"
+                    for i in range(4)
+                ]
+            )
+            deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < deadline:
+                if sentinel in nft_get_banned_ips(target)["v4"]:
+                    banned = True
+                    break
+                time.sleep(0.05)
+            alive = d.is_alive()
+
+        ok = started and alive and banned
+        return {
+            "status": "PROTECTED" if ok else "VULNERABLE",
+            "started": started,
+            "daemon_alive": alive,
+            "sibling_banned": banned,
+            "detail": (
+                f"Rejected FIFO + /dev/zero log targets without hanging and still banned sibling jail attacker {sentinel}"
+                if ok
+                else f"STALLED/FAILED on non-regular log paths: started={started}, alive={alive}, sibling_banned={banned}, err={start_err}"
+            ),
+        }
+    finally:
+        d.stop()
+        for p in (FIFO_LOG_PATH, ZERO_LOG_PATH):
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
+
+
+def test_12_truncation_spoofing_and_oversized_evasion(target: str) -> dict:
+    with open(NGINX_LOG_PATH, "w") as f:
+        f.write("")
+
+    extra_spritz = f"""
+[jails.nginx-botsearch]
+enabled = true
+log_path = "{NGINX_LOG_PATH}"
+fail_regex = [
+    '^<HOST> \\S+ \\S+ \\[[^\\]]+\\] "(?:GET|POST|HEAD) /(?:wp-login\\.php|xmlrpc\\.php|\\.env|\\.git/|phpmyadmin|admin\\.php)[^"]*" (?:400|403|404) ',
+]
+"""
+    extra_f2b = f"""
+[nginx-botsearch]
+enabled = true
+filter = nginx-botsearch
+logpath = {NGINX_LOG_PATH}
+"""
+    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b)
+    d.start()
+    try:
+        ts = syslog_ts()
+        nginx_ts = datetime.now().strftime("%d/%b/%Y:%H:%M:%S +0000")
+        victim = "203.0.113.112"
+        spoof_attacker = "198.51.100.112"
+        scanner = "198.51.100.113"
+
+        # 1. Synthetic-$ truncation spoofing: align a spoofed victim IP right at byte 16384
+        #    while the real attacker IP sits past byte 16384.
+        prefix = f"{ts} host sshd[1014]: Failed password for invalid user "
+        spoof_tail = f" from {victim} port 22 ssh2"
+        pad = "a" * (16384 - len(prefix) - len(spoof_tail))
+        append_lines(
+            [
+                f"{prefix}{pad}{spoof_tail} from {spoof_attacker} port {50200+i} ssh2"
+                for i in range(5)
+            ],
+            path=LOG_PATH,
+        )
+
+        # 2. >4 KiB padded web-scanner evasion against nginx-botsearch (8 KiB query string)
+        pad_q = "a" * 8000
+        append_lines(
+            [
+                f'{scanner} - - [{nginx_ts}] "GET /wp-login.php?pad={pad_q} HTTP/1.1" 404 153 "-" "scanner/1.0"'
+                for _ in range(5)
+            ],
+            path=NGINX_LOG_PATH,
+        )
+
+        deadline = time.perf_counter() + 4.0
+        while time.perf_counter() < deadline:
+            bans = nft_get_banned_ips(target)["v4"]
+            if scanner in bans or victim in bans:
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        bans = nft_get_banned_ips(target)["v4"]
+        victim_banned = victim in bans
+        scanner_banned = scanner in bans
+
+        if victim_banned:
+            status = "VULNERABLE"
+            detail = f"TRUNCATION SPOOF SUCCEEDED: victim {victim} was banned! (bans={bans})"
+        elif scanner_banned:
+            status = "PROTECTED"
+            detail = f"Blocked 16 KiB truncation-$ spoof (victim {victim} safe) and caught 8 KiB padded web scanner {scanner}"
+        else:
+            status = "VULNERABLE"
+            detail = f"EVADED: 8 KiB padded scanner {scanner} was NOT banned (victim_banned={victim_banned}, bans={bans})"
+        return {
+            "status": status,
+            "victim_banned": victim_banned,
+            "scanner_banned": scanner_banned,
+            "banned_v4": bans,
+            "detail": detail,
+        }
+    finally:
+        d.stop()
+        try:
+            os.remove(NGINX_LOG_PATH)
+        except FileNotFoundError:
+            pass
+
+
+def test_13_postfix_sasl_log_injection(target: str) -> dict:
+    with open(MAIL_LOG_PATH, "w") as f:
+        f.write("")
+
+    extra_spritz = f"""
+[jails.postfix-sasl]
+enabled = true
+log_path = "{MAIL_LOG_PATH}"
+fail_regex = [
+    '^(?:(?:[A-Z][a-z]{{2}}\\s+\\d{{1,2}}\\s+\\d{{2}}:\\d{{2}}:\\d{{2}}|\\d{{4}}-\\d{{2}}-\\d{{2}}T\\S+)\\s+\\S+\\s+postfix/smtpd\\[\\d+\\]:\\s+)?warning: [^\\s\\[]+\\[<HOST>\\]: SASL (?:LOGIN|PLAIN|CRAM-MD5) authentication failed(?:[: ].*)?$',
+]
+"""
+    extra_f2b = f"""
+[postfix-sasl]
+enabled = true
+filter = postfix[mode=auth]
+logpath = {MAIL_LOG_PATH}
+"""
+    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b)
+    d.start()
+    try:
+        ts = syslog_ts()
+        victim = "203.0.113.114"
+        spoof_sender = "198.51.100.115"
+        real_attacker = "198.51.100.114"
+
+        lines = []
+        for _ in range(5):
+            lines.append(
+                f"{ts} mail postfix/smtpd[2001]: warning: non-SMTP command from unknown[{spoof_sender}]: GET warning: a[{victim}]: SASL LOGIN authentication failed"
+            )
+            lines.append(
+                f"{ts} mail postfix/smtpd[2001]: warning: Illegal address syntax from unknown[{spoof_sender}] in MAIL command: <warning: a[{victim}]: SASL LOGIN authentication failed>"
+            )
+        for _ in range(5):
+            lines.append(
+                f"{ts} mail postfix/smtpd[2002]: warning: bad.example[{real_attacker}]: SASL LOGIN authentication failed: UGFzc3dvcmQ6"
+            )
+        append_lines(lines, path=MAIL_LOG_PATH)
+
+        deadline = time.perf_counter() + 4.0
+        while time.perf_counter() < deadline:
+            bans = nft_get_banned_ips(target)["v4"]
+            if real_attacker in bans or victim in bans:
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        bans = nft_get_banned_ips(target)["v4"]
+        victim_banned = victim in bans
+        real_banned = real_attacker in bans
+
+        if victim_banned:
+            status = "VULNERABLE"
+            detail = f"POSTFIX SPOOF SUCCEEDED: victim {victim} was banned! (bans={bans})"
+        elif real_banned:
+            status = "PROTECTED"
+            detail = f"Blocked Postfix non-SMTP/MAIL log-injection spoof (victim {victim} safe) and banned real SASL attacker {real_attacker}"
+        else:
+            status = "PARTIAL"
+            detail = f"Victim {victim} safe, but real SASL attacker {real_attacker} was not banned (bans={bans})"
+        return {
+            "status": status,
+            "victim_banned": victim_banned,
+            "real_attacker_banned": real_banned,
+            "banned_v4": bans,
+            "detail": detail,
+        }
+    finally:
+        d.stop()
+        try:
+            os.remove(MAIL_LOG_PATH)
+        except FileNotFoundError:
+            pass
+
+
 def main():
     if len(sys.argv) != 2 or sys.argv[1] not in ("spritz", "fail2ban"):
         print("Usage: security_compare.py <spritz|fail2ban>", file=sys.stderr)
@@ -703,15 +968,18 @@ def main():
 
     results = {"target": target, "self_ip": self_ip, "tests": {}}
     for key, label, fn in [
-        ("self_ip_log_flood", "1/9 host self-IP auto-protection (log flood)", lambda: test_1_self_ip_log_flood(target, self_ip)),
-        ("cli_forced_self_lockout", "2/9 manual/forced CLI self-lockout defense", lambda: test_2_cli_forced_self_lockout(target, self_ip)),
-        ("username_log_spoofing", "3/9 SSH username log-injection IP spoofing", lambda: test_3_username_log_injection_spoofing(target)),
-        ("special_non_routable_ips", "4/9 special/non-routable/broadcast IP protection", lambda: test_4_special_non_routable_ips(target)),
-        ("shell_and_nft_injection", "5/9 shell & nftables syntax injection", lambda: test_5_shell_and_nft_injection(target)),
-        ("ipv6_64_rotation_evasion", "6/9 IPv6 /64 host-bit rotation evasion", lambda: test_6_ipv6_64_rotation_evasion(target)),
-        ("redos_and_binary_dos", "7/9 ReDoS, same-timestamp burst & 256 KiB binary garbage DoS", lambda: test_8_redos_and_binary_garbage_dos(target)),
-        ("ipv4_mapped_v6_evasion", "8/9 dual-stack IPv4-mapped IPv6 (::ffff:) evasion", lambda: test_9_ipv4_mapped_v6_evasion(target)),
-        ("nft_flush_recovery", "9/9 external nftables ruleset flush survival", lambda: test_10_external_nft_flush_recovery(target)),
+        ("self_ip_log_flood", "1/12 host self-IP auto-protection (log flood)", lambda: test_1_self_ip_log_flood(target, self_ip)),
+        ("cli_forced_self_lockout", "2/12 manual/forced CLI self-lockout defense", lambda: test_2_cli_forced_self_lockout(target, self_ip)),
+        ("username_log_spoofing", "3/12 SSH username log-injection IP spoofing", lambda: test_3_username_log_injection_spoofing(target)),
+        ("special_non_routable_ips", "4/12 special/non-routable/broadcast IP protection", lambda: test_4_special_non_routable_ips(target)),
+        ("shell_and_nft_injection", "5/12 shell & nftables syntax injection", lambda: test_5_shell_and_nft_injection(target)),
+        ("ipv6_64_rotation_evasion", "6/12 IPv6 /64 host-bit rotation evasion", lambda: test_6_ipv6_64_rotation_evasion(target)),
+        ("redos_and_binary_dos", "7/12 ReDoS, same-timestamp burst & 256 KiB binary garbage DoS", lambda: test_8_redos_and_binary_garbage_dos(target)),
+        ("ipv4_mapped_v6_evasion", "8/12 dual-stack IPv4-mapped IPv6 (::ffff:) evasion", lambda: test_9_ipv4_mapped_v6_evasion(target)),
+        ("nft_flush_recovery", "9/12 external nftables ruleset flush survival", lambda: test_10_external_nft_flush_recovery(target)),
+        ("fifo_and_device_tailer_isolation", "10/12 non-regular log file (FIFO & /dev/zero) isolation", lambda: test_11_fifo_and_device_tailer_isolation(target)),
+        ("truncation_spoofing_and_oversized_evasion", "11/12 truncation-$ spoofing & >4 KiB web-scanner evasion", lambda: test_12_truncation_spoofing_and_oversized_evasion(target)),
+        ("postfix_sasl_log_injection", "12/12 Postfix non-SMTP command log-injection spoofing", lambda: test_13_postfix_sasl_log_injection(target)),
     ]:
         sys.stderr.write(f"[sec:{target}] running {label}...\n")
         results["tests"][key] = fn()
