@@ -6,7 +6,7 @@ BENCH_DIR="${ROOT_DIR}/benchmarks"
 OUT_JSON="${BENCH_DIR}/security_results.json"
 OUT_MD="${BENCH_DIR}/SECURITY_COMPARISON.md"
 
-RUSTBAN_BENCH_IMAGE="rustban-e2e:test"
+SPRITZ_BENCH_IMAGE="spritz-e2e:test"
 FAIL2BAN_BENCH_IMAGE="fail2ban-runtime:bench"
 
 TMP_RB_IN="$(mktemp)"
@@ -15,19 +15,19 @@ TMP_RB_NET="$(mktemp)"
 TMP_F2B_NET="$(mktemp)"
 
 cleanup() {
-  docker rm -f "sec-net-rustban-$$" "sec-net-fail2ban-$$" >/dev/null 2>&1 || true
+  docker rm -f "sec-net-spritz-$$" "sec-net-fail2ban-$$" >/dev/null 2>&1 || true
   rm -f "${TMP_RB_IN}" "${TMP_F2B_IN}" "${TMP_RB_NET}" "${TMP_F2B_NET}"
 }
 trap cleanup EXIT
 
-echo "==> [1/4] Ensuring Docker images are up to date (release rustban + Debian stock fail2ban)..."
-docker build --target e2e -t "${RUSTBAN_BENCH_IMAGE}" "${ROOT_DIR}" >/dev/null
+echo "==> [1/4] Ensuring Docker images are up to date (release spritz + Debian stock fail2ban)..."
+docker build --target e2e -t "${SPRITZ_BENCH_IMAGE}" "${ROOT_DIR}" >/dev/null
 docker build -f "${BENCH_DIR}/Dockerfile.fail2ban" -t "${FAIL2BAN_BENCH_IMAGE}" "${BENCH_DIR}" >/dev/null
 
-echo "==> [2/4] Running in-container live exploit suite against rustban & fail2ban..."
+echo "==> [2/4] Running in-container live exploit suite against spritz & fail2ban..."
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
-  "${RUSTBAN_BENCH_IMAGE}" /security_compare.py rustban > "${TMP_RB_IN}"
+  "${SPRITZ_BENCH_IMAGE}" /security_compare.py spritz > "${TMP_RB_IN}"
 
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
@@ -41,11 +41,11 @@ run_cross_service_test() {
   local out_file="$3"
 
   echo "    Testing live cross-service & established-session drop against ${target}..."
-  if [[ "${target}" == "rustban" ]]; then
+  if [[ "${target}" == "spritz" ]]; then
     docker run -d --name "${cname}" --cap-add=NET_ADMIN --entrypoint /bin/sh "${image}" -c '
 cat > /tmp/rb.toml << "TOML"
 [global]
-table_name = "rustban"
+table_name = "spritz"
 find_time = "60s"
 ban_time = "30s"
 max_retries = 3
@@ -90,7 +90,7 @@ def serve_udp():
 for fn in (serve_ssh, serve_http, serve_udp): threading.Thread(target=fn, daemon=True).start()
 threading.Event().wait()
 " &
-exec /usr/local/bin/rustban run -c /tmp/rb.toml
+exec /usr/local/bin/spritz run -c /tmp/rb.toml
 ' >/dev/null
   else
     docker run -d --name "${cname}" --cap-add=NET_ADMIN --entrypoint /bin/sh "${image}" -c '
@@ -165,8 +165,8 @@ for _ in range(40):
         h.sendall(b"GET\n"); assert h.recv(64).strip() == b"HTTP_OK"; h.close()
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(0.5)
         u.sendto(b"PING", (cip, 5353)); assert u.recvfrom(64)[0].strip() == b"UDP_OK"; u.close()
-        if target == "rustban":
-            r = subprocess.run(["docker", "exec", cname, "nft", "list", "table", "inet", "rustban"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if target == "spritz":
+            r = subprocess.run(["docker", "exec", cname, "nft", "list", "table", "inet", "spritz"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if r.returncode == 0: break
         else:
             r = subprocess.run(["docker", "exec", cname, "fail2ban-client", "status", "sshd"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -189,7 +189,7 @@ for _ in range(3):
     s.close()
 
 # Wait until IP appears in nftables
-tbl, st_name = ("rustban", "banned_v4") if target == "rustban" else ("f2b-table", "addr-set-sshd")
+tbl, st_name = ("spritz", "banned_v4") if target == "spritz" else ("f2b-table", "addr-set-sshd")
 banned = False
 for _ in range(30):
     r = subprocess.run(["docker", "exec", cname, "nft", "list", "set", "inet", tbl, st_name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -261,7 +261,7 @@ PY
 }
 
 echo "==> [3/4] Running live host-to-container cross-service & established-session tests..."
-run_cross_service_test rustban "${RUSTBAN_BENCH_IMAGE}" "${TMP_RB_NET}"
+run_cross_service_test spritz "${SPRITZ_BENCH_IMAGE}" "${TMP_RB_NET}"
 run_cross_service_test fail2ban "${FAIL2BAN_BENCH_IMAGE}" "${TMP_F2B_NET}"
 
 echo "==> [4/4] Writing benchmarks/security_results.json and benchmarks/SECURITY_COMPARISON.md..."
@@ -284,7 +284,7 @@ combined = {
         "docker_version": subprocess.check_output(["docker", "version", "--format", "{{.Server.Version}}"], text=True).strip(),
         "container_base": "debian:bookworm-slim",
     },
-    "rustban": rb,
+    "spritz": rb,
     "fail2ban": f2b,
 }
 
@@ -319,23 +319,23 @@ for key, title in order:
     rows.append(f"| {title} | {badge(r['status'])} | {badge(f_res['status'])} |")
     details.append(
         f"### {title}\n"
-        f"- **`rustban`** ({badge(r['status'])}): {r['detail']}\n"
+        f"- **`spritz`** ({badge(r['status'])}): {r['detail']}\n"
         f"- **`fail2ban`** ({badge(f_res['status'])}): {f_res['detail']}\n"
     )
 
-md = f"""# Live Security & Exploit Comparison: `rustban` vs `fail2ban`
+md = f"""# Live Security & Exploit Comparison: `spritz` vs `fail2ban`
 
 Reproducible head-to-head live exploit test suite executed inside isolated `debian:bookworm-slim` containers (`--cap-add=NET_ADMIN`, `nftables 1.0.6`, Linux `{combined['environment']['kernel']}`).
 
 > Re-run anytime with `./scripts/security-compare-docker.sh`. Raw JSON output is stored in [`security_results.json`](./security_results.json).
 
 **Configuration under test (out-of-the-box defaults):**
-- **`rustban`**: shipped `sshd` regexes from `rustban.toml.example`, default `include_default_ignores = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
+- **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `include_default_ignores = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/sshd.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`.
 
-## Summary Matrix (`rustban`: {rb_pass}/{len(order)} protected · `fail2ban`: {f2b_pass}/{len(order)} protected)
+## Summary Matrix (`spritz`: {rb_pass}/{len(order)} protected · `fail2ban`: {f2b_pass}/{len(order)} protected)
 
-| Exploit / Attack Scenario | `rustban` | `fail2ban` (stock Debian) |
+| Exploit / Attack Scenario | `spritz` | `fail2ban` (stock Debian) |
 |---|---|---|
 {chr(10).join(rows)}
 

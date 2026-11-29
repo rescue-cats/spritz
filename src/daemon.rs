@@ -244,7 +244,7 @@ fn run_daemon_inner(
     nft.init_with_interfaces(&active_cfg.global_ignores, &active_cfg.ignore_interfaces)?;
     match log_format {
         LogFormat::Text => eprintln!(
-            "[rustban] initialized nftables table 'inet {}' (dry_run={dry_run}, jails={}, ignore_interfaces={})",
+            "[spritz] initialized nftables table 'inet {}' (dry_run={dry_run}, jails={}, ignore_interfaces={})",
             active_cfg.table_name,
             active_cfg.jails.len(),
             active_cfg.ignore_interfaces.len()
@@ -318,7 +318,7 @@ fn run_daemon_inner(
                         last_self_refresh = Instant::now();
                         match log_format {
                             LogFormat::Text => eprintln!(
-                                "[rustban] reloaded config from '{}' (jails={}, whitelisted_v4={}, whitelisted_v6={}, ignore_interfaces={})",
+                                "[spritz] reloaded config from '{}' (jails={}, whitelisted_v4={}, whitelisted_v6={}, ignore_interfaces={})",
                                 path.display(),
                                 active_cfg.jails.len(),
                                 active_cfg.global_ignores.v4_cidrs().len(),
@@ -340,7 +340,7 @@ fn run_daemon_inner(
                     }
                     Err(e) => match log_format {
                         LogFormat::Text => eprintln!(
-                            "[rustban] ERROR SIGHUP reload rejected (keeping previous config active): {e}"
+                            "[spritz] ERROR SIGHUP reload rejected (keeping previous config active): {e}"
                         ),
                         LogFormat::Json => {
                             emit_json_log("error", "reload_error", json!({ "error": e }))
@@ -350,7 +350,7 @@ fn run_daemon_inner(
             } else {
                 match log_format {
                     LogFormat::Text => eprintln!(
-                        "[rustban] warn: SIGHUP received but daemon has no config file path"
+                        "[spritz] warn: SIGHUP received but daemon has no config file path"
                     ),
                     LogFormat::Json => emit_json_log(
                         "warn",
@@ -398,7 +398,7 @@ fn run_daemon_inner(
                     if let Err(e) = nft.ban_batch(&pending_bans) {
                         match log_format {
                             LogFormat::Text => eprintln!(
-                                "[rustban] ERROR failed to apply ban batch ({} entries): {e}",
+                                "[spritz] ERROR failed to apply ban batch ({} entries): {e}",
                                 pending_bans.len()
                             ),
                             LogFormat::Json => emit_json_log(
@@ -412,7 +412,7 @@ fn run_daemon_inner(
                                 if let Err(ie) = nft.ban(*key, *ban_time, jail_name) {
                                     match log_format {
                                         LogFormat::Text => eprintln!(
-                                            "[rustban] ERROR failed to ban ip={key} jail={jail_name}: {ie}"
+                                            "[spritz] ERROR failed to ban ip={key} jail={jail_name}: {ie}"
                                         ),
                                         LogFormat::Json => emit_json_log(
                                             "error",
@@ -445,7 +445,7 @@ fn run_daemon_inner(
                                 last_local_ips = current_local_ips;
                                 match log_format {
                                     LogFormat::Text => eprintln!(
-                                        "[rustban] refreshed ignore_self whitelist (whitelisted_v4={}, whitelisted_v6={})",
+                                        "[spritz] refreshed ignore_self whitelist (whitelisted_v4={}, whitelisted_v6={})",
                                         active_cfg.global_ignores.v4_cidrs().len(),
                                         active_cfg.global_ignores.v6_cidrs().len()
                                     ),
@@ -461,7 +461,7 @@ fn run_daemon_inner(
                             }
                             Err(e) => match log_format {
                                 LogFormat::Text => eprintln!(
-                                    "[rustban] ERROR failed to refresh ignore_self whitelist: {e}"
+                                    "[spritz] ERROR failed to refresh ignore_self whitelist: {e}"
                                 ),
                                 LogFormat::Json => emit_json_log(
                                     "error",
@@ -489,7 +489,7 @@ fn run_daemon_inner(
 
     match log_format {
         LogFormat::Text => eprintln!(
-            "[rustban] shutting down (preserving active bans in kernel table 'inet {}')",
+            "[spritz] shutting down (preserving active bans in kernel table 'inet {}')",
             active_cfg.table_name
         ),
         LogFormat::Json => emit_json_log(
@@ -516,7 +516,7 @@ fn reload_configuration(
     let new_cfg = Config::from_file(config_path)?;
     if new_cfg.table_name != current_cfg.table_name {
         return Err(format!(
-            "cannot change global.table_name on SIGHUP ('{}' -> '{}'); restart rustban instead",
+            "cannot change global.table_name on SIGHUP ('{}' -> '{}'); restart spritz instead",
             current_cfg.table_name, new_cfg.table_name
         ));
     }
@@ -591,7 +591,7 @@ fn process_log_event(
                         LogFormat::Text => {
                             if strike > 1 {
                                 eprintln!(
-                                    "[rustban] BAN jail={} ip={} timeout={}s strike={}",
+                                    "[spritz] BAN jail={} ip={} timeout={}s strike={}",
                                     jail.config.name,
                                     key,
                                     ban_time.as_secs(),
@@ -599,7 +599,7 @@ fn process_log_event(
                                 );
                             } else {
                                 eprintln!(
-                                    "[rustban] BAN jail={} ip={} timeout={}s",
+                                    "[spritz] BAN jail={} ip={} timeout={}s",
                                     jail.config.name,
                                     key,
                                     ban_time.as_secs()

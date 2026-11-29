@@ -15,12 +15,12 @@ Security fixes are applied to the latest release on the `main` branch.
 
 Instead, report them privately using GitHub Security Advisories:
 
-- https://github.com/marcelo-lipienski/rustban/security/advisories/new
+- https://github.com/rescue-cats/spritz/security/advisories/new
 
 Please include:
 - A clear description of the vulnerability and potential impact (e.g., self-lockout, IP spoofing, firewall syntax injection, ReDoS, memory exhaustion, or privilege escalation).
-- Minimal reproduction steps, sample log lines, or configuration (`rustban.toml`).
-- Your `rustban --version`, Linux kernel version, and `nft --version`.
+- Minimal reproduction steps, sample log lines, or configuration (`spritz.toml`).
+- Your `spritz --version`, Linux kernel version, and `nft --version`.
 
 You can expect an initial acknowledgement within 72 hours and coordinated disclosure once a fix and regression test are prepared.
 

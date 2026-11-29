@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Reproducible apples-to-apples benchmark harness for rustban vs fail2ban.
+Reproducible apples-to-apples benchmark harness for spritz vs fail2ban.
 Runs inside an isolated Debian Bookworm container with CAP_NET_ADMIN and nftables.
 Outputs a single JSON document to stdout with all raw measurements.
 """
@@ -18,12 +18,12 @@ from datetime import datetime
 
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
-# Same exact single-line SSH failure regex for both rustban and fail2ban.
-RUSTBAN_REGEX = r"Failed password for (?:invalid user )?.+ from <HOST> port \d+ ssh2$"
+# Same exact single-line SSH failure regex for both spritz and fail2ban.
+SPRITZ_REGEX = r"Failed password for (?:invalid user )?.+ from <HOST> port \d+ ssh2$"
 FAIL2BAN_REGEX = r"^.*sshd\[\d+\]: Failed password for (?:invalid user )?.+ from <HOST> port \d+ ssh2$"
 
 LOG_PATH = "/tmp/bench-auth.log"
-RUSTBAN_CFG = "/tmp/rustban-bench.toml"
+SPRITZ_CFG = "/tmp/spritz-bench.toml"
 F2B_SOCK = "/var/run/fail2ban/fail2ban.sock"
 F2B_PID = "/var/run/fail2ban/fail2ban.pid"
 F2B_DB = "/var/lib/fail2ban/fail2ban.sqlite3"
@@ -126,8 +126,8 @@ def cpu_delta(before: dict, after: dict) -> dict:
 
 
 def nft_get_v4_elements(target: str) -> set[str]:
-    if target == "rustban":
-        cmd = ["/usr/sbin/nft", "-j", "list", "set", "inet", "rustban", "banned_v4"]
+    if target == "spritz":
+        cmd = ["/usr/sbin/nft", "-j", "list", "set", "inet", "spritz", "banned_v4"]
     else:
         cmd = ["/usr/sbin/nft", "-j", "list", "set", "inet", "f2b-table", "addr-set-sshd"]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -181,9 +181,9 @@ def wait_for_zero_in_nft(target: str, timeout: float = 60.0, poll_s: float = 0.0
     raise RuntimeError(f"Timed out waiting for bans to expire ({target}); still {actual} active")
 
 
-def write_rustban_config(ban_time: str = "300s", find_time: str = "600s", max_retries: int = 3):
+def write_spritz_config(ban_time: str = "300s", find_time: str = "600s", max_retries: int = 3):
     cfg = f"""[global]
-table_name = "rustban"
+table_name = "spritz"
 find_time = "{find_time}"
 ban_time = "{ban_time}"
 max_retries = {max_retries}
@@ -196,10 +196,10 @@ ignore_ips = []
 enabled = true
 log_path = "{LOG_PATH}"
 fail_regex = [
-  '{RUSTBAN_REGEX}'
+  '{SPRITZ_REGEX}'
 ]
 """
-    with open(RUSTBAN_CFG, "w") as f:
+    with open(SPRITZ_CFG, "w") as f:
         f.write(cfg)
 
 
@@ -218,7 +218,7 @@ def write_fail2ban_config(ban_time: int = 300, find_time: int = 600, max_retries
                 except OSError:
                     pass
 
-    # Write custom single-regex filter matching rustban's exact regex
+    # Write custom single-regex filter matching spritz's exact regex
     with open("/etc/fail2ban/filter.d/bench-sshd.conf", "w") as f:
         f.write(f"[Definition]\nfailregex = {FAIL2BAN_REGEX}\nignoreregex =\n")
 
@@ -282,11 +282,11 @@ class DaemonRunner:
     def start(self):
         flush_nft_all()
         reset_log_file()
-        if self.target == "rustban":
-            write_rustban_config(ban_time=f"{self.ban_time_secs}s")
+        if self.target == "spritz":
+            write_spritz_config(ban_time=f"{self.ban_time_secs}s")
             t0 = time.perf_counter()
             self.proc = subprocess.Popen(
-                ["/usr/local/bin/rustban", "run", "-c", RUSTBAN_CFG],
+                ["/usr/local/bin/spritz", "run", "-c", SPRITZ_CFG],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -295,9 +295,9 @@ class DaemonRunner:
             deadline = t0 + 15.0
             while time.perf_counter() < deadline:
                 if self.proc.poll() is not None:
-                    raise RuntimeError(f"rustban exited prematurely with {self.proc.returncode}")
+                    raise RuntimeError(f"spritz exited prematurely with {self.proc.returncode}")
                 nft_ok = subprocess.run(
-                    ["/usr/sbin/nft", "list", "table", "inet", "rustban"],
+                    ["/usr/sbin/nft", "list", "table", "inet", "spritz"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 ).returncode == 0
@@ -305,7 +305,7 @@ class DaemonRunner:
                     self.startup_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                     return
                 time.sleep(0.002)
-            raise RuntimeError("Timed out waiting for rustban startup")
+            raise RuntimeError("Timed out waiting for spritz startup")
         else:
             write_fail2ban_config(ban_time=self.ban_time_secs)
             t0 = time.perf_counter()
@@ -348,7 +348,7 @@ class DaemonRunner:
         wait_for_ip_in_nft(self.target, ip, timeout=15.0, poll_s=0.005)
 
     def stop(self):
-        if self.target == "rustban":
+        if self.target == "spritz":
             if self.proc and self.proc.poll() is None:
                 self.proc.send_signal(signal.SIGTERM)
                 try:
@@ -505,8 +505,8 @@ def bench_attack_burst_and_cli_status(target: str, num_bans: int = 200, num_scan
 
         # Sub-benchmark: CLI status query latency while 201 bans are active
         status_cmd = (
-            ["/usr/local/bin/rustban", "status"]
-            if target == "rustban"
+            ["/usr/local/bin/spritz", "status"]
+            if target == "spritz"
             else ["/usr/bin/fail2ban-client", "status", "sshd"]
         )
         cli_times = []
@@ -611,8 +611,8 @@ def bench_ban_expiration(target: str, num_bans: int = 100, ban_time_secs: int = 
 
 def bench_offline_regex(target: str, total_lines: int = 100_000, match_lines: int = 10_000) -> dict:
     # Ensure config/filter files exist
-    if target == "rustban":
-        write_rustban_config()
+    if target == "spritz":
+        write_spritz_config()
     else:
         write_fail2ban_config()
 
@@ -634,8 +634,8 @@ def bench_offline_regex(target: str, total_lines: int = 100_000, match_lines: in
                 f.write(noise_cycle[n_idx % len(noise_cycle)])
                 n_idx += 1
 
-    if target == "rustban":
-        cmd = ["/usr/local/bin/rustban", "test", "-c", RUSTBAN_CFG, offline_log]
+    if target == "spritz":
+        cmd = ["/usr/local/bin/spritz", "test", "-c", SPRITZ_CFG, offline_log]
     else:
         cmd = ["/usr/bin/fail2ban-regex", offline_log, "/etc/fail2ban/filter.d/bench-sshd.conf"]
 
@@ -647,7 +647,7 @@ def bench_offline_regex(target: str, total_lines: int = 100_000, match_lines: in
         elapsed = time.perf_counter() - t0
         runs.append(round(elapsed, 4))
         out = res.stdout + "\n" + res.stderr
-        if target == "rustban":
+        if target == "spritz":
             m = re.search(r"matches=(\d+)", out)
             matched_verified = int(m.group(1)) if m else -1
         else:
@@ -669,9 +669,9 @@ def bench_offline_regex(target: str, total_lines: int = 100_000, match_lines: in
 
 def collect_versions(target: str) -> dict:
     nft_ver = run_cmd(["/usr/sbin/nft", "--version"]).stdout.strip()
-    if target == "rustban":
-        ver = run_cmd(["/usr/local/bin/rustban", "--version"]).stdout.strip()
-        bin_bytes = os.path.getsize("/usr/local/bin/rustban")
+    if target == "spritz":
+        ver = run_cmd(["/usr/local/bin/spritz", "--version"]).stdout.strip()
+        bin_bytes = os.path.getsize("/usr/local/bin/spritz")
         return {
             "tool_version": ver,
             "nft_version": nft_ver,
@@ -695,8 +695,8 @@ def collect_versions(target: str) -> dict:
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("rustban", "fail2ban"):
-        print("Usage: bench_harness.py <rustban|fail2ban>", file=sys.stderr)
+    if len(sys.argv) != 2 or sys.argv[1] not in ("spritz", "fail2ban"):
+        print("Usage: bench_harness.py <spritz|fail2ban>", file=sys.stderr)
         sys.exit(2)
 
     target = sys.argv[1]

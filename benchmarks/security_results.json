@@ -6,8 +6,8 @@
     "docker_version": "29.6.1",
     "container_base": "debian:bookworm-slim"
   },
-  "rustban": {
-    "target": "rustban",
+  "spritz": {
+    "target": "spritz",
     "self_ip": "172.17.0.2",
     "tests": {
       "self_ip_log_flood": {

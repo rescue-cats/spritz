@@ -1,4 +1,4 @@
-# rustban example configuration
+# spritz example configuration
 # All detection rules are explicit linear-time Rust regexes (no hidden presets).
 # Use `<HOST>` where an IPv4 or IPv6 address appears (or a custom `(?P<ip>...)` capture).
 #
@@ -9,7 +9,7 @@
 [global]
 nft_bin = "/usr/sbin/nft"
 journalctl_bin = "/usr/bin/journalctl"
-table_name = "rustban"
+table_name = "spritz"
 find_time = "10m"
 ban_time = "1h"
 # Optional: zero-DB per-jail progressive ban escalation (disabled when omitted or 1.0).

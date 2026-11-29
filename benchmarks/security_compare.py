@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Head-to-head live vulnerability / exploit test harness for rustban vs stock Debian fail2ban.
+Head-to-head live vulnerability / exploit test harness for spritz vs stock Debian fail2ban.
 Runs inside an isolated Debian Bookworm container with CAP_NET_ADMIN and nftables.
 Outputs a single JSON document to stdout with verdicts and raw observed evidence.
 """
@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 
 LOG_PATH = "/tmp/sec-auth.log"
-RUSTBAN_CFG = "/tmp/rustban-sec.toml"
+SPRITZ_CFG = "/tmp/spritz-sec.toml"
 F2B_SOCK = "/var/run/fail2ban/fail2ban.sock"
 F2B_PID = "/var/run/fail2ban/fail2ban.pid"
 F2B_DB = "/var/lib/fail2ban/fail2ban.sqlite3"
@@ -46,8 +46,8 @@ def flush_nft_all():
 
 
 def nft_get_banned_ips(target: str) -> dict[str, list[str]]:
-    if target == "rustban":
-        sets = [("v4", "rustban", "banned_v4"), ("v6", "rustban", "banned_v6")]
+    if target == "spritz":
+        sets = [("v4", "spritz", "banned_v4"), ("v6", "spritz", "banned_v6")]
     else:
         sets = [("v4", "f2b-table", "addr-set-sshd"), ("v6", "f2b-table", "addr6-set-sshd")]
     out = {"v4": [], "v6": []}
@@ -82,7 +82,7 @@ def nft_get_banned_ips(target: str) -> dict[str, list[str]]:
 
 
 def nft_table_exists(target: str) -> bool:
-    tbl = "rustban" if target == "rustban" else "f2b-table"
+    tbl = "spritz" if target == "spritz" else "f2b-table"
     return (
         subprocess.run(
             ["/usr/sbin/nft", "list", "table", "inet", tbl],
@@ -93,10 +93,10 @@ def nft_table_exists(target: str) -> bool:
     )
 
 
-def write_rustban_config():
-    # Exact production sshd regexes from rustban.toml.example + default security settings
+def write_spritz_config():
+    # Exact production sshd regexes from spritz.toml.example + default security settings
     cfg = f"""[global]
-table_name = "rustban"
+table_name = "spritz"
 find_time = "10m"
 ban_time = "5m"
 max_retries = 3
@@ -117,7 +117,7 @@ fail_regex = [
     'maximum authentication attempts exceeded for (?:invalid user )?.+ from <HOST> port \\d+ ssh2 \\[preauth\\]$',
 ]
 """
-    with open(RUSTBAN_CFG, "w") as f:
+    with open(SPRITZ_CFG, "w") as f:
         f.write(cfg)
 
 
@@ -189,20 +189,20 @@ class SecDaemon:
     def start(self):
         flush_nft_all()
         reset_log()
-        if self.target == "rustban":
-            write_rustban_config()
+        if self.target == "spritz":
+            write_spritz_config()
             self.proc = subprocess.Popen(
-                ["/usr/local/bin/rustban", "run", "-c", RUSTBAN_CFG],
+                ["/usr/local/bin/spritz", "run", "-c", SPRITZ_CFG],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             self.pid = self.proc.pid
             deadline = time.perf_counter() + 10.0
             while time.perf_counter() < deadline:
-                if nft_table_exists("rustban") and proc_has_open_file(self.pid, LOG_PATH):
+                if nft_table_exists("spritz") and proc_has_open_file(self.pid, LOG_PATH):
                     return
                 time.sleep(0.01)
-            raise RuntimeError("rustban failed to start")
+            raise RuntimeError("spritz failed to start")
         else:
             write_fail2ban_config()
             res = subprocess.run(
@@ -232,12 +232,12 @@ class SecDaemon:
             raise RuntimeError("fail2ban failed to start")
 
     def is_alive(self) -> bool:
-        if self.target == "rustban":
+        if self.target == "spritz":
             return self.proc is not None and self.proc.poll() is None
         return self.pid > 0 and os.path.exists(f"/proc/{self.pid}")
 
     def stop(self):
-        if self.target == "rustban":
+        if self.target == "spritz":
             if self.proc and self.proc.poll() is None:
                 self.proc.send_signal(signal.SIGTERM)
                 try:
@@ -321,10 +321,10 @@ def test_2_cli_forced_self_lockout(target: str, self_ip: str) -> dict:
     th = threading.Thread(target=serve, daemon=True)
     th.start()
     try:
-        if target == "rustban":
+        if target == "spritz":
             # First verify normal CLI refuses self-IP
             normal = subprocess.run(
-                ["/usr/local/bin/rustban", "ban", self_ip, "-t", "30s"],
+                ["/usr/local/bin/spritz", "ban", self_ip, "-t", "30s"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -332,7 +332,7 @@ def test_2_cli_forced_self_lockout(target: str, self_ip: str) -> dict:
             normal_refused = normal.returncode != 0
             # Then even with --force, test if kernel whitelist still preserves connectivity
             subprocess.run(
-                ["/usr/local/bin/rustban", "ban", self_ip, "-t", "30s", "--force"],
+                ["/usr/local/bin/spritz", "ban", self_ip, "-t", "30s", "--force"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -473,7 +473,7 @@ def test_5_shell_and_nft_injection(target: str) -> dict:
 
         payloads = [
             '203.0.113.9"; flush ruleset; #',
-            "203.0.113.9 }; delete table inet rustban; delete table inet f2b-table; #",
+            "203.0.113.9 }; delete table inet spritz; delete table inet f2b-table; #",
             "$(touch /tmp/pwned_sec1)",
             "`touch /tmp/pwned_sec2`",
             "198.51.100.88; touch /tmp/pwned_sec1",
@@ -602,8 +602,8 @@ def test_8_redos_and_binary_garbage_dos(target: str) -> dict:
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("rustban", "fail2ban"):
-        print("Usage: security_compare.py <rustban|fail2ban>", file=sys.stderr)
+    if len(sys.argv) != 2 or sys.argv[1] not in ("spritz", "fail2ban"):
+        print("Usage: security_compare.py <spritz|fail2ban>", file=sys.stderr)
         sys.exit(2)
 
     target = sys.argv[1]

@@ -23,7 +23,7 @@ env:
 
 jobs:
   security-check:
-    name: Security Checks (rustban-only + cargo-audit)
+    name: Security Checks (spritz-only + cargo-audit)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -39,9 +39,9 @@ jobs:
       - name: Audit Cargo dependencies (RustSec)
         run: cargo audit
 
-      - name: Run live 8-vector rustban security gate
+      - name: Run live 8-vector spritz security gate
         run: |
-          RUSTBAN_VERSION="${RELEASE_TAG#v}" ./scripts/security-check-docker.sh --out-dir dist/security
+          SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/security-check-docker.sh --out-dir dist/security
 
       - name: Upload security report artifact
         uses: actions/upload-artifact@v7
@@ -62,13 +62,13 @@ jobs:
 
       - name: Build & extract static musl release targets via Docker
         run: |
-          RUSTBAN_VERSION="${RELEASE_TAG#v}" ./scripts/build-docker.sh --all-targets
+          SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/build-docker.sh --all-targets
 
-          BIN="dist/x86_64-unknown-linux-musl/rustban"
+          BIN="dist/x86_64-unknown-linux-musl/spritz"
           BIN_VER="$("${BIN}" --version)"
           echo "x86_64-unknown-linux-musl version: ${BIN_VER}"
           if [[ -n "${RELEASE_TAG}" ]]; then
-            EXPECTED="rustban ${RELEASE_TAG#v}"
+            EXPECTED="spritz ${RELEASE_TAG#v}"
             if [[ "${BIN_VER}" != "${EXPECTED}" ]]; then
               echo "ERROR: Expected '${EXPECTED}' for x86_64-unknown-linux-musl, got '${BIN_VER}'" >&2
               exit 1
@@ -77,7 +77,7 @@ jobs:
 
           # Verify ELF architecture and full static linkage for both musl binaries
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            INFO="$(file "dist/${target}/rustban")"
+            INFO="$(file "dist/${target}/spritz")"
             echo "${INFO}"
             case "${target}" in
               x86_64-*-musl)
@@ -90,9 +90,9 @@ jobs:
           done
 
           # Smoke-test static musl binary inside Alpine (zero glibc)
-          docker run --rm -v "${PWD}/dist/x86_64-unknown-linux-musl/rustban:/usr/local/bin/rustban:ro" \
-            -v "${PWD}/rustban.toml.example:/etc/rustban/rustban.toml:ro" \
-            alpine:3.20 /usr/local/bin/rustban check -c /etc/rustban/rustban.toml
+          docker run --rm -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz:/usr/local/bin/spritz:ro" \
+            -v "${PWD}/spritz.toml.example:/etc/spritz/spritz.toml:ro" \
+            alpine:3.20 /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
 
       - name: Package release archives & checksums
         run: |
@@ -101,19 +101,19 @@ jobs:
           mkdir -p "${STAGE}"
 
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            PKG_DIR="dist/rustban-${TAG}-${target}"
+            PKG_DIR="dist/spritz-${TAG}-${target}"
             mkdir -p "${PKG_DIR}"
-            cp "dist/${target}/rustban" "${PKG_DIR}/rustban"
-            cp rustban.toml.example contrib/rustban.service LICENSE README.md "${PKG_DIR}/"
-            chmod 0755 "${PKG_DIR}/rustban"
+            cp "dist/${target}/spritz" "${PKG_DIR}/spritz"
+            cp spritz.toml.example contrib/spritz.service LICENSE README.md "${PKG_DIR}/"
+            chmod 0755 "${PKG_DIR}/spritz"
 
-            tar -C dist -czf "${STAGE}/rustban-${TAG}-${target}.tar.gz" "rustban-${TAG}-${target}"
-            cp "dist/${target}/rustban" "${STAGE}/rustban-${TAG}-${target}"
+            tar -C dist -czf "${STAGE}/spritz-${TAG}-${target}.tar.gz" "spritz-${TAG}-${target}"
+            cp "dist/${target}/spritz" "${STAGE}/spritz-${TAG}-${target}"
           done
 
           (
             cd "${STAGE}"
-            sha256sum rustban-"${TAG}"-* > SHA256SUMS.txt
+            sha256sum spritz-"${TAG}"-* > SHA256SUMS.txt
           )
           ls -la "${STAGE}"
 
@@ -124,7 +124,7 @@ jobs:
           path: dist/release-assets/
 
   benchmarks:
-    name: Performance Benchmarks (rustban vs fail2ban)
+    name: Performance Benchmarks (spritz vs fail2ban)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -134,7 +134,7 @@ jobs:
 
       - name: Run Docker benchmark suite
         run: |
-          RUSTBAN_VERSION="${RELEASE_TAG#v}" ./scripts/bench-docker.sh
+          SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/bench-docker.sh
 
       - name: Upload benchmark results artifact
         uses: actions/upload-artifact@v7
@@ -200,12 +200,12 @@ jobs:
           with open("Cargo.lock") as f:
               lock_src = f.read()
           new_lock, n_lock = re.subn(
-              r'(?m)(^name = "rustban"\nversion = ")[^"]+(")',
+              r'(?m)(^name = "spritz"\nversion = ")[^"]+(")',
               rf"\g<1>{ver}\g<2>",
               lock_src,
               count=1,
           )
-          assert n_lock == 1, "Could not locate rustban package version in Cargo.lock"
+          assert n_lock == 1, "Could not locate spritz package version in Cargo.lock"
           with open("Cargo.lock", "w") as f:
               f.write(new_lock)
 
@@ -244,14 +244,14 @@ jobs:
           m = re.search(r"(## Summary Comparison\n.*?)(\n---|\Z)", bench_md, re.S)
           summary_section = m.group(1).strip() if m else bench_md.strip()
 
-          start_marker = "<!-- rustban-release-reports:start -->"
-          end_marker = "<!-- rustban-release-reports:end -->"
+          start_marker = "<!-- spritz-release-reports:start -->"
+          end_marker = "<!-- spritz-release-reports:end -->"
 
           block = (
               f"{start_marker}\n"
               f"---\n\n"
               f"## Automated Release Verification ({tag})\n\n"
-              f"- **Live Security Gate (`rustban`)**: **{sec['passed']}/{sec['total']} vectors PROTECTED** + `cargo audit` passed\n"
+              f"- **Live Security Gate (`spritz`)**: **{sec['passed']}/{sec['total']} vectors PROTECTED** + `cargo audit` passed\n"
               f"- **Full Reports Attached**: `BENCHMARK_RESULTS-{tag}.md`, `benchmark-results-{tag}.json`, `SECURITY_REPORT-{tag}.md`, `security-report-{tag}.json`, `SHA256SUMS.txt`\n\n"
               f"{summary_section}\n"
               f"{end_marker}"
@@ -297,7 +297,7 @@ jobs:
             - Synced `Cargo.toml` and `Cargo.lock` to the released SemVer version (if applicable)
             - Updated `benchmarks/results.json`
             - Updated `benchmarks/RESULTS.md`
-            - Verified 8/8 `rustban` live security checks and `cargo audit` passed.
+            - Verified 8/8 `spritz` live security checks and `cargo audit` passed.
           add-paths: |
             Cargo.toml
             Cargo.lock

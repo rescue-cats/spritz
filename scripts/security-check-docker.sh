@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--out-dir <dir>]"
-      echo "  Runs the live 8-vector security & exploit check suite against rustban only."
+      echo "  Runs the live 8-vector security & exploit check suite against spritz only."
       echo "  Exits non-zero if any security vector is not PROTECTED."
       exit 0
       ;;
@@ -28,8 +28,8 @@ mkdir -p "${OUT_DIR}"
 OUT_JSON="${OUT_DIR}/security-report.json"
 OUT_MD="${OUT_DIR}/security-report.md"
 
-RUSTBAN_E2E_IMAGE="rustban-e2e:test"
-NET_CONTAINER="sec-check-rustban-$$"
+SPRITZ_E2E_IMAGE="spritz-e2e:test"
+NET_CONTAINER="sec-check-spritz-$$"
 
 TMP_RB_IN="$(mktemp)"
 TMP_RB_NET="$(mktemp)"
@@ -40,19 +40,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [1/4] Building release rustban E2E Docker image..."
-docker build --target e2e --build-arg "RUSTBAN_VERSION=${RUSTBAN_VERSION:-}" -t "${RUSTBAN_E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
+echo "==> [1/4] Building release spritz E2E Docker image..."
+docker build --target e2e --build-arg "SPRITZ_VERSION=${SPRITZ_VERSION:-}" -t "${SPRITZ_E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
 
-echo "==> [2/4] Running in-container live exploit suite (7 vectors) against rustban..."
+echo "==> [2/4] Running in-container live exploit suite (7 vectors) against spritz..."
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
-  "${RUSTBAN_E2E_IMAGE}" /security_compare.py rustban > "${TMP_RB_IN}"
+  "${SPRITZ_E2E_IMAGE}" /security_compare.py spritz > "${TMP_RB_IN}"
 
-echo "==> [3/4] Running host-to-container cross-service & established-session kill check against rustban..."
-docker run -d --name "${NET_CONTAINER}" --cap-add=NET_ADMIN --entrypoint /bin/sh "${RUSTBAN_E2E_IMAGE}" -c '
+echo "==> [3/4] Running host-to-container cross-service & established-session kill check against spritz..."
+docker run -d --name "${NET_CONTAINER}" --cap-add=NET_ADMIN --entrypoint /bin/sh "${SPRITZ_E2E_IMAGE}" -c '
 cat > /tmp/rb.toml << "TOML"
 [global]
-table_name = "rustban"
+table_name = "spritz"
 find_time = "60s"
 ban_time = "30s"
 max_retries = 3
@@ -97,7 +97,7 @@ def serve_udp():
 for fn in (serve_ssh, serve_http, serve_udp): threading.Thread(target=fn, daemon=True).start()
 threading.Event().wait()
 " &
-exec /usr/local/bin/rustban run -c /tmp/rb.toml
+exec /usr/local/bin/spritz run -c /tmp/rb.toml
 ' >/dev/null
 
 CONTAINER_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${NET_CONTAINER}")"
@@ -115,7 +115,7 @@ for _ in range(40):
         h.sendall(b"GET\n"); assert h.recv(64).strip() == b"HTTP_OK"; h.close()
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(0.5)
         u.sendto(b"PING", (cip, 5353)); assert u.recvfrom(64)[0].strip() == b"UDP_OK"; u.close()
-        r = subprocess.run(["docker", "exec", cname, "nft", "list", "table", "inet", "rustban"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        r = subprocess.run(["docker", "exec", cname, "nft", "list", "table", "inet", "spritz"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if r.returncode == 0:
             break
     except Exception:
@@ -135,7 +135,7 @@ for _ in range(3):
 
 banned = False
 for _ in range(30):
-    r = subprocess.run(["docker", "exec", cname, "nft", "list", "set", "inet", "rustban", "banned_v4"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    r = subprocess.run(["docker", "exec", cname, "nft", "list", "set", "inet", "spritz", "banned_v4"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if r.returncode == 0 and "elements = {" in r.stdout:
         banned = True
         break
@@ -239,7 +239,7 @@ report = {
         "docker_version": subprocess.check_output(["docker", "version", "--format", "{{.Server.Version}}"], text=True).strip(),
         "container_base": "debian:bookworm-slim",
     },
-    "rustban": rb,
+    "spritz": rb,
 }
 
 with open(out_json, "w") as f:
@@ -251,7 +251,7 @@ for key, title in order:
     r = rb["tests"][key]
     rows.append(f"| {title} | **{r['status']}** | {r['detail']} |")
 
-md = f"""# Live Security Check Report (`rustban`)
+md = f"""# Live Security Check Report (`spritz`)
 
 Executed inside an isolated `debian:bookworm-slim` container (`--cap-add=NET_ADMIN`, Linux `{report['environment']['kernel']}`, `{report['generated_at_utc']}`).
 
