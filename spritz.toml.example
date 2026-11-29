@@ -26,6 +26,12 @@ journalctl_bin = "/usr/bin/journalctl"
 # Note: changing `nft_table` requires a daemon restart (rejected on SIGHUP).
 nft_table = "spritz"
 
+# Optional directory of drop-in `*.toml` jail files (e.g. "/etc/spritz/jails.d" or
+# relative "jails.d" resolved against this file's directory). Disabled when omitted.
+# Drop-in files use the exact same `[jails.<name>]` syntax, cannot define `[global]`,
+# and must not duplicate jail names across files (reloaded automatically on SIGHUP).
+# jails_dir = "/etc/spritz/jails.d"
+
 # Default sliding time window for counting failures per IP (default: "10m", min: "1s").
 # Supports human durations like "30s", "10m", "1h", "24h", "7d".
 find_time = "10m"

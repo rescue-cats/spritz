@@ -10,6 +10,7 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 ## [Unreleased]
 
 ### Added
+- Optional `[global].jails_dir` drop-in directory support for loading per-service `*.toml` jail files (`[jails.<name>]` only, rejecting `[global]` tampering, duplicate jail names, and non-regular files like FIFOs/devices; live-reloaded on `SIGHUP`).
 - Configuration and operations guide in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md), including full `spritz.toml` reference, IPv6 `/64` semantics, `raw` prerouting behavior, `SIGHUP` reload semantics, Prometheus textfile collector setup, and SemVer stability contract.
 - Declared MSRV (`rust-version = "1.91"`) and package links in `Cargo.toml`.
 - Explicit crate stability policy and `#[doc(hidden)]` internal module markers in `src/lib.rs`.

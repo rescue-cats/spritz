@@ -19,6 +19,7 @@ All durations use human-readable syntax (`30s`, `10m`, `1h`, `24h`, `7d`) and mu
 | `nft_bin` | path | `"/usr/sbin/nft"` | Path to the `nft` binary. |
 | `journalctl_bin` | path | `"/usr/bin/journalctl"` | Path to the `journalctl` binary (only needed when at least one jail uses journald). |
 | `nft_table` | string | `"spritz"` | `inet` nftables table name (`[A-Za-z][A-Za-z0-9_-]{0,63}`, excluding reserved nftables keywords). |
+| `jails_dir` | path | omitted (disabled) | Optional directory of drop-in `*.toml` jail files (relative paths resolve against `spritz.toml`'s parent directory). |
 | `find_time` | duration | `"10m"` | Default sliding window for counting failed attempts per IP. |
 | `ban_time` | duration | `"1h"` | Default kernel nftables set element timeout for new bans. |
 | `ban_time_multiplier` | float | omitted (disabled) | Optional progressive ban multiplier (`>= 1.0`; `1.0` or omitted disables escalation). |
@@ -54,6 +55,30 @@ Jail names must match `[A-Za-z0-9_.:/ -]{1,64}` and are stored in the nftables e
 | `max_retries` | integer | inherits `[global]` | Jail-specific failure threshold. |
 | `max_tracked_ips` | integer | inherits `[global]` | Jail-specific tracked-IP memory cap. |
 | `ignore_ips` | list of CIDR/IP strings | `[]` | Additional userspace ignore entries merged with `[global].ignore_ips`. |
+
+### Drop-In Jail Files (`jails_dir`)
+
+For multi-service servers or configuration management (Ansible, Nix, Puppet), you can split jails into separate files alongside or instead of inline `[jails.*]` blocks in `spritz.toml`:
+
+```toml
+# /etc/spritz/spritz.toml
+[global]
+jails_dir = "/etc/spritz/jails.d"
+```
+
+```toml
+# /etc/spritz/jails.d/10-nginx.toml
+[jails.nginx-botsearch]
+log_path = "/var/log/nginx/access.log"
+max_retries = 3
+fail_regexes = ['^<HOST> \S+ \S+ \[[^\]]+\] "(?:GET|POST|HEAD) /(?:wp-login\.php|\.env)[^"]*" (?:403|404) ']
+```
+
+Rules for `jails_dir`:
+- **Explicit opt-in:** Disabled when omitted; returns an error if the configured directory does not exist.
+- **Deterministic & safe:** Loads non-hidden `*.toml` regular files (including symlinks to regular files) in lexicographical filename order, rejecting non-regular files (FIFOs, sockets, device nodes) and files exceeding 4 MiB.
+- **No `[global]` tampering or silent overrides:** Drop-in files may only declare `[jails.<name>]` sections (any `[global]` or unknown key is rejected), and duplicate jail names across `spritz.toml` and `jails_dir` files return a hard error.
+- **Live reload:** Adding, editing, or removing drop-in files takes effect cleanly on `SIGHUP` (`systemctl reload spritz`) and is validated by `spritz check --strict` and `spritz test`.
 
 ---
 

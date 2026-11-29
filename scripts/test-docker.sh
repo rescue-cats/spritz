@@ -629,13 +629,24 @@ exec sleep 30
 SH
 chmod 0755 /tmp/fake-journalctl.sh
 
-touch /tmp/cfg-a.log /tmp/cfg-b.log /tmp/cfg-disabled.log
+touch /tmp/cfg-a.log /tmp/cfg-b.log /tmp/cfg-disabled.log /tmp/cfg-dropin.log /tmp/cfg-added.log
+rm -rf /tmp/cfg-jails.d
+mkdir -p /tmp/cfg-jails.d
+cat > /tmp/cfg-jails.d/10-dropin.toml << "TOML"
+[jails.jail-dropin]
+enabled = true
+log_path = "/tmp/cfg-dropin.log"
+ban_time = "10s"
+max_retries = 1
+fail_regexes = ["^<HOST> DROPIN$"]
+TOML
 
 cat > /tmp/cfg-matrix.toml << "TOML"
 [global]
 nft_bin = "/tmp/nft-wrapper.sh"
 journalctl_bin = "/tmp/fake-journalctl.sh"
 nft_table = "spritz_cfgtest"
+jails_dir = "/tmp/cfg-jails.d"
 find_time = "30s"
 ban_time = "4s"
 ban_time_multiplier = 2.0
@@ -758,6 +769,7 @@ cat >> /tmp/cfg-a.log << "EOF"
 EOF
 echo "198.51.100.61 FAIL" >> /tmp/cfg-b.log
 echo "198.51.100.63 FAIL" >> /tmp/cfg-disabled.log
+echo "198.51.100.66 DROPIN" >> /tmp/cfg-dropin.log
 
 python3 - << "PY"
 import json, subprocess, time
@@ -768,7 +780,7 @@ while time.monotonic() < deadline:
     raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
     d = json.loads(raw)
     by_ip = {b["ip"]: b for b in d.get("bans", [])}
-    if "198.51.100.62" in by_ip and "198.51.100.61" in by_ip:
+    if {"198.51.100.62", "198.51.100.61", "198.51.100.66"}.issubset(by_ip):
         break
     time.sleep(0.1)
 
@@ -778,6 +790,7 @@ assert by_ip["198.51.100.61"]["comment"] == "jail-b", f"per-jail ignore_ips fail
 assert by_ip["198.51.100.61"]["timeout_secs"] == 7, f"per-jail ban_time=7s not applied: {by_ip}"
 assert by_ip["198.51.100.62"]["comment"] == "jail-a", f"expected jail-a ban for 198.51.100.62: {by_ip}"
 assert by_ip["198.51.100.62"]["timeout_secs"] == 4, f"expected strike-1 4s ban: {by_ip}"
+assert by_ip["198.51.100.66"]["comment"] == "jail-dropin", f"jails_dir drop-in did not ban 198.51.100.66: {by_ip}"
 PY
 
 # Wait past ban_time_decay=3s (also > 2s dedup cooldown):
@@ -825,10 +838,17 @@ assert found, "SIGHUP did not log reload_error for nft_table change"
 PY
 kill -0 "${CFG_PID}"
 
-# Restore nft_table, enable ignore_self + ignore_self_refresh="1s", reload, then add a new local IP
-# and prove ignore_self_refresh discovers it automatically without another SIGHUP!
+# Restore nft_table, enable ignore_self + ignore_self_refresh="1s", add a new jails_dir drop-in, reload,
+# then verify the new drop-in bans live AND ignore_self_refresh auto-discovers a new local IP!
 sed -i "s/nft_table = \"spritz_other\"/nft_table = \"spritz_cfgtest\"/" /tmp/cfg-matrix.toml
 sed -i "s/ignore_self = false/ignore_self = true\nignore_self_refresh = \"1s\"/" /tmp/cfg-matrix.toml
+cat > /tmp/cfg-jails.d/20-added.toml << "TOML"
+[jails.jail-added]
+log_path = "/tmp/cfg-added.log"
+ban_time = "10s"
+max_retries = 1
+fail_regexes = ["^<HOST> ADDED$"]
+TOML
 kill -HUP "${CFG_PID}"
 python3 - << "PY"
 import json, subprocess, time
@@ -836,11 +856,30 @@ deadline = time.monotonic() + 5.0
 while time.monotonic() < deadline:
     raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
     d = json.loads(raw)
-    if "198.51.100.250" in d.get("ignore_v4", []) or "198.51.100.250/32" in d.get("ignore_v4", []):
+    with open("/tmp/cfg-daemon.log") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    if (
+        ("198.51.100.250" in d.get("ignore_v4", []) or "198.51.100.250/32" in d.get("ignore_v4", []))
+        and any(e.get("event") == "tail_file" and e.get("path") == "/tmp/cfg-added.log" for e in events)
+    ):
         break
     time.sleep(0.1)
 else:
-    raise AssertionError("SIGHUP did not enable ignore_self")
+    raise AssertionError("SIGHUP did not enable ignore_self and load new jails_dir drop-in")
+PY
+
+echo "198.51.100.67 ADDED" >> /tmp/cfg-added.log
+python3 - << "PY"
+import json, subprocess, time
+deadline = time.monotonic() + 5.0
+by_ip = {}
+while time.monotonic() < deadline:
+    raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
+    by_ip = {b["ip"]: b for b in json.loads(raw).get("bans", [])}
+    if "198.51.100.67" in by_ip:
+        break
+    time.sleep(0.1)
+assert by_ip.get("198.51.100.67", {}).get("comment") == "jail-added", f"SIGHUP drop-in did not ban 198.51.100.67: {by_ip}"
 PY
 
 ip addr add 198.51.100.251/32 dev lo
@@ -860,7 +899,7 @@ else:
     raise AssertionError(f"ignore_self_refresh=1s did not auto-discover 198.51.100.251: {last}")
 PY
 
-echo "    Verified full config-option E2E matrix (custom nft_table/nft_bin, journald selectors, ignore_regexes, ignore_defaults/self=false, live ignore_interfaces, per-jail overrides, ban_time_decay, SIGHUP nft_table guard, ignore_self_refresh, TOML log_format=json)"
+echo "    Verified full config-option E2E matrix (custom nft_table/nft_bin, jails_dir drop-ins + SIGHUP, journald selectors, ignore_regexes, ignore_defaults/self=false, live ignore_interfaces, per-jail overrides, ban_time_decay, SIGHUP nft_table guard, ignore_self_refresh, TOML log_format=json)"
 ' || fail "Full config-option E2E matrix failed"
 
 echo ""
