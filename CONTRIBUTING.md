@@ -8,7 +8,7 @@ Thank you for your interest in contributing to `spritz`!
 
 - **Kernel-owned active bans**: no SQLite/state files, no userspace unban timers, no IPC daemon sockets.
 - **No async runtime or C FFI**: synchronous standard library Rust + `nft -f -` atomic transactions.
-- **Lockout-proof by default**: host self-IPs and default/configured `ignore_ips` are protected in both userspace and kernel `nftables` whitelist `return` rules.
+- **Lockout-proof by default**: host self-IPs and default/configured `ignore_ips` are protected in both userspace and kernel `nftables` ignore `return` rules.
 - **Linear-time regexes only**: all patterns must be safe against ReDoS and anchored cleanly against log-injection spoofing.
 
 ## Development Workflow

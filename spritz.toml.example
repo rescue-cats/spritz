@@ -2,20 +2,20 @@
 # All detection rules are explicit linear-time Rust regexes (no hidden presets).
 # Use `<HOST>` where an IPv4 or IPv6 address appears (or a custom `(?P<ip>...)` capture).
 #
-# SECURITY NOTE: Always anchor fail_regex patterns to the end of the log line (`$`)
+# SECURITY NOTE: Always anchor fail_regexes patterns to the end of the log line (`$`)
 # and use greedy wildcards before `<HOST>` so attacker-controlled usernames/URIs
 # cannot spoof an earlier `from <VICTIM_IP>` substring.
 
 [global]
 nft_bin = "/usr/sbin/nft"
 journalctl_bin = "/usr/bin/journalctl"
-table_name = "spritz"
+nft_table = "spritz"
 find_time = "10m"
 ban_time = "1h"
 # Optional: zero-DB per-jail progressive ban escalation (disabled when omitted or 1.0).
 # ban_time_multiplier = 2.0
 # ban_time_max = "24h"
-# ban_time_window = "24h"
+# ban_time_decay = "24h"
 max_retries = 5
 max_tracked_ips = 65536
 max_line_bytes = 16384
@@ -24,17 +24,17 @@ max_line_bytes = 16384
 
 # Includes 127.0.0.0/8, ::1/128, and fe80::/10 automatically in both userspace
 # and kernel nftables `return` rules before the drop rules.
-include_default_ignores = true
+ignore_defaults = true
 
 # Auto-detect and protect all of this host's own local interface IPs (/proc/net/*)
-# in both userspace and kernel whitelist sets so the host can never ban itself.
+# in both userspace and kernel ignore sets so the host can never ban itself.
 ignore_self = true
 
 # Optional: periodically re-scan local interface IPs (e.g. for DHCP / WireGuard / Tailscale).
 # Disabled by default (zero periodic overhead when omitted).
 # ignore_self_refresh = "60s"
 
-# Optional: whitelist exact ingress interface names at the top of prerouting
+# Optional: ignore exact ingress interface names at the top of prerouting
 # (emits zero nftables rules when empty).
 ignore_interfaces = [
     # "lo",
@@ -51,7 +51,8 @@ ignore_ips = [
 # --- OpenSSH via systemd-journald ---
 [jails.sshd]
 enabled = true
-# Matches both Debian/Ubuntu (ssh.service) and RHEL/Fedora/Arch/openSUSE (sshd.service)
+# Accepts a single unit string or a list of units.
+# Matches both Debian/Ubuntu (ssh.service) and RHEL/Fedora/Arch/openSUSE (sshd.service).
 systemd_units = ["ssh.service", "sshd.service"]
 # Alternatively, filter by syslog_identifier or watch a plain log file instead:
 # syslog_identifier = "sshd"
@@ -59,14 +60,14 @@ systemd_units = ["ssh.service", "sshd.service"]
 max_retries = 5
 find_time = "10m"
 ban_time = "1h"
-fail_regex = [
+fail_regexes = [
     'Failed (?:password|publickey) for (?:invalid user )?.+ from <HOST> port \d+ ssh2$',
     'Invalid user .+ from <HOST> port \d+$',
     'Connection closed by (?:authenticating|invalid) user .+ <HOST> port \d+(?: \[preauth\])?$',
     'Disconnected from (?:authenticating|invalid) user .+ <HOST> port \d+(?: \[preauth\])?$',
     'maximum authentication attempts exceeded for (?:invalid user )?.+ from <HOST> port \d+ ssh2 \[preauth\]$',
 ]
-ignore_regex = []
+ignore_regexes = []
 
 # --- Nginx HTTP Basic Auth failures ---
 [jails.nginx-auth]
@@ -75,7 +76,7 @@ log_path = "/var/log/nginx/error.log"
 max_retries = 5
 find_time = "10m"
 ban_time = "1h"
-fail_regex = [
+fail_regexes = [
     '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ no user/password was provided for basic authentication, client: <HOST>, server: [^,]+, request: .*$',
     '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user ".*": password mismatch, client: <HOST>, server: [^,]+, request: .*$',
     '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user ".*" was not found in "[^"]*", client: <HOST>, server: [^,]+, request: .*$',
@@ -88,7 +89,7 @@ log_path = "/var/log/nginx/access.log"
 max_retries = 3
 find_time = "5m"
 ban_time = "2h"
-fail_regex = [
+fail_regexes = [
     '^<HOST> \S+ \S+ \[[^\]]+\] "(?:GET|POST|HEAD) /(?:wp-login\.php|xmlrpc\.php|\.env|\.git/|phpmyadmin|admin\.php)[^"]*" (?:400|403|404) ',
 ]
 
@@ -99,17 +100,17 @@ log_path = "/var/log/caddy/access.log"
 max_retries = 5
 find_time = "5m"
 ban_time = "1h"
-fail_regex = [
+fail_regexes = [
     '^\{[^{}]*"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*".*"status":(?:403|404)(?:,|\}).*$',
 ]
 
 # --- Postfix SASL auth failures ---
 [jails.postfix-sasl]
 enabled = false
-systemd_unit = "postfix.service"
+systemd_units = "postfix.service"
 max_retries = 5
 find_time = "10m"
 ban_time = "1h"
-fail_regex = [
+fail_regexes = [
     '^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+postfix/smtpd\[\d+\]:\s+)?warning: [^\s\[]+\[<HOST>\]: SASL (?:LOGIN|PLAIN|CRAM-MD5) authentication failed(?:[: ].*)?$',
 ]

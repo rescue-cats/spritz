@@ -45,16 +45,16 @@ run_cross_service_test() {
     docker run -d --name "${cname}" --cap-add=NET_ADMIN --entrypoint /bin/sh "${image}" -c '
 cat > /tmp/rb.toml << "TOML"
 [global]
-table_name = "spritz"
+nft_table = "spritz"
 find_time = "60s"
 ban_time = "30s"
 max_retries = 3
-include_default_ignores = true
+ignore_defaults = true
 ignore_self = true
 [jails.sshd]
 enabled = true
 log_path = "/tmp/net-auth.log"
-fail_regex = ["Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"]
+fail_regexes = ["Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"]
 TOML
 touch /tmp/net-auth.log
 python3 -u -c "
@@ -335,7 +335,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 > Re-run anytime with `./scripts/security-compare-docker.sh`. Raw JSON output is stored in [`security_results.json`](./security_results.json).
 
 **Configuration under test (out-of-the-box defaults):**
-- **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `include_default_ignores = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
+- **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `ignore_defaults = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/sshd.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`.
 
 ## Summary Matrix (`spritz`: {rb_pass}/{len(order)} protected · `fail2ban`: {f2b_pass}/{len(order)} protected)

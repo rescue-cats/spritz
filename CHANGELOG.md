@@ -16,6 +16,10 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 - `cargo audit` and the 13-vector live security gate in `.github/workflows/ci.yml`.
 
 ### Changed
+- **Breaking (pre-`1.0.0` config & output schema unification):**
+  - Renamed `[global].include_default_ignores` → `ignore_defaults`, `[global].table_name` → `nft_table`, `ban_time_window` → `ban_time_decay`, `fail_regex` → `fail_regexes`, and `ignore_regex` → `ignore_regexes`.
+  - Unified `systemd_unit` and `systemd_units` into a single `systemd_units` key accepting either a single string (`"postfix.service"`) or an array (`["ssh.service", "sshd.service"]`).
+  - Unified Fail2Ban `ignore_*` vocabulary across nftables sets (`whitelist_v4`/`whitelist_v6` → `ignore_v4`/`ignore_v6`), `spritz status --json` (`ignore_v4`/`ignore_v6`), `spritz status --prometheus` (`spritz_whitelist_entries` → `spritz_ignore_entries`), and daemon JSON logs (`whitelisted_v4`/`whitelisted_v6` → `ignored_v4`/`ignored_v6`). *(Run `spritz teardown` once when upgrading from `0.4.x` to drop legacy `whitelist_v4`/`whitelist_v6` sets.)*
 - Updated `spritz.toml.example` `[jails.sshd]` to watch both `ssh.service` and `sshd.service` via `systemd_units` for cross-distro compatibility.
 - Updated `contrib/spritz.service` to use optional `ReadOnlyPaths=-/etc/spritz -/var/log` and document custom log-reading group membership.
 - Aligned `CONTRIBUTING.md` pull request instructions with Gitflow (`develop`).

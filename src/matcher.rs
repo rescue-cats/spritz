@@ -93,15 +93,15 @@ impl JailMatcher {
         let mut expanded_fails = Vec::with_capacity(fail_patterns.len());
         for raw in fail_patterns {
             let expanded = expand_host_token(raw);
-            let re =
-                Regex::new(&expanded).map_err(|e| format!("invalid fail_regex '{raw}': {e}"))?;
+            let re = Regex::new(&expanded)
+                .map_err(|e| format!("invalid fail_regexes pattern '{raw}': {e}"))?;
             let ip_group = re
                 .capture_names()
                 .enumerate()
                 .find_map(|(idx, name)| (name == Some("ip")).then_some(idx))
                 .ok_or_else(|| {
                     format!(
-                        "fail_regex '{raw}' must include '<HOST>' or a named '(?P<ip>...)' capture group"
+                        "fail_regexes pattern '{raw}' must include '<HOST>' or a named '(?P<ip>...)' capture group"
                     )
                 })?;
             fail_regexes.push(CompiledFailRegex {
@@ -123,7 +123,7 @@ impl JailMatcher {
         let fail_set = if expanded_fails.len() > 1 && combined_fail.is_none() {
             Some(
                 RegexSet::new(&expanded_fails)
-                    .map_err(|e| format!("failed to compile fail_regex set: {e}"))?,
+                    .map_err(|e| format!("failed to compile fail_regexes set: {e}"))?,
             )
         } else {
             None
@@ -141,9 +141,9 @@ impl JailMatcher {
                 Err(_) => {
                     for (raw, expanded) in ignore_patterns.iter().zip(&expanded_ignores) {
                         Regex::new(expanded)
-                            .map_err(|e| format!("invalid ignore_regex '{raw}': {e}"))?;
+                            .map_err(|e| format!("invalid ignore_regexes pattern '{raw}': {e}"))?;
                     }
-                    return Err("failed to compile ignore_regex set".into());
+                    return Err("failed to compile ignore_regexes set".into());
                 }
             }
         };
@@ -440,7 +440,7 @@ fn ends_with_unescaped_dollar(pattern: &str) -> bool {
     backslashes % 2 == 0
 }
 
-/// Inspect a `fail_regex` pattern for common log-injection / spoofing footguns:
+/// Inspect a `fail_regexes` pattern for common log-injection / spoofing footguns:
 /// - Unanchored end (`$`) when `<HOST>` is not anchored at start-of-line (`^<HOST>`).
 /// - Non-greedy wildcard (`.*?` or `.+?`) preceding `<HOST>` / `(?P<ip>...)`, which can let
 ///   attacker-controlled usernames or URIs inject a spoofed victim IP earlier on the line.
@@ -462,7 +462,7 @@ pub fn lint_fail_regex(pattern: &str) -> Vec<RegexWarning> {
     if !anchored_at_start_host && !ends_with_unescaped_dollar(trimmed) {
         warnings.push(RegexWarning {
             pattern: pattern.to_string(),
-            message: "fail_regex does not end with '$' — consider anchoring to end-of-line to prevent trailing log-injection spoofing".to_string(),
+            message: "fail_regexes pattern does not end with '$' — consider anchoring to end-of-line to prevent trailing log-injection spoofing".to_string(),
         });
     }
 
@@ -478,7 +478,7 @@ pub fn lint_fail_regex(pattern: &str) -> Vec<RegexWarning> {
         if !trimmed.starts_with('^') && (suffix.contains(".*") || suffix.contains(".+")) {
             warnings.push(RegexWarning {
                 pattern: pattern.to_string(),
-                message: "fail_regex is not anchored at start-of-line ('^') and has a trailing wildcard (.* or .+) after <HOST> — attacker-controlled text can inject a spoofed IP while matching '$' (anchor with '^')".to_string(),
+                message: "fail_regexes pattern is not anchored at start-of-line ('^') and has a trailing wildcard (.* or .+) after <HOST> — attacker-controlled text can inject a spoofed IP while matching '$' (anchor with '^')".to_string(),
             });
         }
     }

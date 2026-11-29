@@ -41,18 +41,18 @@ docker run -d \
   -c '
 cat > /tmp/spritz-e2e.toml << "TOML"
 [global]
-table_name = "spritz"
+nft_table = "spritz"
 find_time = "30s"
 ban_time = "5s"
 max_retries = 3
-include_default_ignores = true
+ignore_defaults = true
 ignore_self = true
 ignore_ips = []
 
 [jails.test-sshd]
 enabled = true
 log_path = "/tmp/test-auth.log"
-fail_regex = [
+fail_regexes = [
   "Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"
 ]
 TOML
@@ -274,14 +274,14 @@ echo "    Auto-unban verified: TCP 2222, TCP 8080, and UDP 5353 all recovered af
 
 echo "==> [7/8] Running LIVE exploit attempts against the container (host-IP self-ban, log spoofing, injection, IPv6 rotation)..."
 
-# 7a. Verify container's own IP is automatically in kernel whitelist_v4 (ignore_self = true)
+# 7a. Verify container's own IP is automatically in kernel ignore_v4 (ignore_self = true)
 docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
-wl = d.get('whitelist_v4', [])
-assert '${CONTAINER_IP}' in wl or '${CONTAINER_IP}/32' in wl, f'host self IP ${CONTAINER_IP} missing from whitelist_v4: {wl}'
-print('    Verified ignore_self populated kernel whitelist_v4 with container IP (${CONTAINER_IP})')
-" || fail "ignore_self did not protect container IP in whitelist_v4"
+ig = d.get('ignore_v4', [])
+assert '${CONTAINER_IP}' in ig or '${CONTAINER_IP}/32' in ig, f'host self IP ${CONTAINER_IP} missing from ignore_v4: {ig}'
+print('    Verified ignore_self populated kernel ignore_v4 with container IP (${CONTAINER_IP})')
+" || fail "ignore_self did not protect container IP in ignore_v4"
 
 # 7b. Exploit attempt: username log-injection trying to frame container's own IP AND a victim IP (203.0.113.1)
 for i in 1 2 3; do
@@ -346,7 +346,7 @@ do
   fi
 done
 
-# 7e. Defense-in-depth proof: even if admin runs `--force` on container's own IP, kernel whitelist_v4 `return` STILL prevents self-lockout!
+# 7e. Defense-in-depth proof: even if admin runs `--force` on container's own IP, kernel ignore_v4 `return` STILL prevents self-lockout!
 docker exec "${CONTAINER_NAME}" spritz ban "${CONTAINER_IP}" -t 30s --force >/dev/null
 docker exec "${CONTAINER_NAME}" python3 -c "
 import socket
@@ -354,9 +354,9 @@ s = socket.create_connection(('${CONTAINER_IP}', 2222), timeout=2)
 s.sendall(b'PING\n')
 assert s.recv(64).strip() == b'HELLO_OK'
 s.close()
-" || fail "Kernel whitelist_v4 failed to prevent self-lockout under --force!"
+" || fail "Kernel ignore_v4 failed to prevent self-lockout under --force!"
 docker exec "${CONTAINER_NAME}" spritz flush >/dev/null
-echo "    Verified kernel whitelist_v4 prevents self-lockout even under --force"
+echo "    Verified kernel ignore_v4 prevents self-lockout even under --force"
 
 # 7f. Exploit attempt: IPv6 host-bit rotation evasion across 3 distinct hosts in same /64
 docker exec "${CONTAINER_NAME}" /bin/sh -c '
@@ -394,18 +394,18 @@ grep -Fq "matches=" <<< "${TEST_OUT}" || fail "spritz test output unexpected: ${
 CHECK_OUT="$(docker exec "${CONTAINER_NAME}" spritz check -c /tmp/spritz-e2e.toml --strict)"
 grep -Fq "Config OK:" <<< "${CHECK_OUT}" || fail "spritz check output unexpected: ${CHECK_OUT}"
 
-# Verify SIGHUP live reload preserves active kernel bans, updates whitelist & ignore_interfaces, and rejects broken config safely
+# Verify SIGHUP live reload preserves active kernel bans, updates ignore sets & ignore_interfaces, and rejects broken config safely
 docker exec "${CONTAINER_NAME}" spritz ban 198.51.100.42 -t 60s -r pre-reload >/dev/null
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'cat > /tmp/spritz-e2e.toml << "TOML"
 [global]
-table_name = "spritz"
+nft_table = "spritz"
 find_time = "30s"
 ban_time = "5s"
 ban_time_multiplier = 2.0
 ban_time_max = "20s"
-ban_time_window = "60s"
+ban_time_decay = "60s"
 max_retries = 3
-include_default_ignores = true
+ignore_defaults = true
 ignore_self = true
 ignore_self_refresh = "30s"
 ignore_ips = ["198.51.100.200/32"]
@@ -414,7 +414,7 @@ ignore_interfaces = ["lo"]
 [jails.test-sshd]
 enabled = true
 log_path = "/tmp/test-auth.log"
-fail_regex = [
+fail_regexes = [
   "Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"
 ]
 TOML'
@@ -429,12 +429,12 @@ for _ in range(25):
     d = json.loads(raw)
     last_status = d
     ips = [b['ip'] for b in d.get('bans', [])]
-    wl = d.get('whitelist_v4', [])
+    ig = d.get('ignore_v4', [])
     logs = subprocess.check_output(['docker', 'logs', '${CONTAINER_NAME}'], stderr=subprocess.STDOUT, text=True)
     last_logs = logs
     if (
         '198.51.100.42' in ips
-        and ('198.51.100.200' in wl or '198.51.100.200/32' in wl)
+        and ('198.51.100.200' in ig or '198.51.100.200/32' in ig)
         and 'reloaded config' in logs
         and logs.count(\"tailing file '/tmp/test-auth.log'\") >= 2
     ):
@@ -442,7 +442,7 @@ for _ in range(25):
         break
     time.sleep(0.2)
 assert reloaded, f'SIGHUP reload did not complete in time: status={last_status} logs={last_logs!r}'
-print('    Verified SIGHUP reload updated whitelist_v4 and preserved active kernel ban')
+print('    Verified SIGHUP reload updated ignore_v4 and preserved active kernel ban')
 " || fail "SIGHUP reload verification failed"
 PREROUTING_CHAIN="$(docker exec "${CONTAINER_NAME}" nft list chain inet spritz prerouting)"
 grep -Fq 'iifname' <<< "${PREROUTING_CHAIN}" || fail "SIGHUP did not install iifname rule: ${PREROUTING_CHAIN}"
@@ -491,14 +491,14 @@ ok = False
 for _ in range(25):
     raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
     d = json.loads(raw)
-    wl = d.get('whitelist_v4', [])
+    ig = d.get('ignore_v4', [])
     logs = subprocess.check_output(['docker', 'logs', '${CONTAINER_NAME}'], stderr=subprocess.STDOUT, text=True)
-    if ('198.51.100.210' in wl or '198.51.100.210/32' in wl) and logs.count(\"tailing file '/tmp/test-auth.log'\") >= 3:
+    if ('198.51.100.210' in ig or '198.51.100.210/32' in ig) and logs.count(\"tailing file '/tmp/test-auth.log'\") >= 3:
         ok = True
         break
     time.sleep(0.2)
-assert ok, 'Stateful SIGHUP whitelist reload did not complete'
-" || fail "Stateful SIGHUP whitelist reload failed"
+assert ok, 'Stateful SIGHUP ignore_v4 reload did not complete'
+" || fail "Stateful SIGHUP ignore_v4 reload failed"
 POST_HANDLE="$(docker exec "${CONTAINER_NAME}" nft -a list chain inet spritz prerouting | grep '@banned_v4' | awk '{print $NF}')"
 [[ "${PRE_HANDLE}" == "${POST_HANDLE}" ]] || fail "SIGHUP with unchanged ignore_interfaces flushed prerouting chain (handle ${PRE_HANDLE} -> ${POST_HANDLE})"
 
@@ -529,6 +529,7 @@ echo "    Verified progressive ban escalation (5s -> 10s -> 20s) and stateful SI
 PROM_OUT="$(docker exec "${CONTAINER_NAME}" spritz status --prometheus)"
 grep -Fq 'spritz_table_exists{table="spritz"} 1' <<< "${PROM_OUT}" || fail "Prometheus output missing table_exists: ${PROM_OUT}"
 grep -Fq 'spritz_active_bans{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_bans: ${PROM_OUT}"
+grep -Fq 'spritz_ignore_entries{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing ignore_entries: ${PROM_OUT}"
 grep -Fq 'spritz_dropped_packets_total{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing monotonic dropped_packets_total: ${PROM_OUT}"
 grep -Fq 'spritz_active_bans_by_jail{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_bans_by_jail: ${PROM_OUT}"
 grep -Fq 'spritz_active_ban_dropped_packets{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_ban_dropped_packets: ${PROM_OUT}"

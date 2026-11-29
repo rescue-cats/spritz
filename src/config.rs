@@ -18,14 +18,30 @@ pub enum LogFormat {
 
 pub const DEFAULT_NFT_BIN: &str = "/usr/sbin/nft";
 pub const DEFAULT_JOURNALCTL_BIN: &str = "/usr/bin/journalctl";
-pub const DEFAULT_TABLE_NAME: &str = "spritz";
+pub const DEFAULT_NFT_TABLE: &str = "spritz";
 pub const DEFAULT_FIND_TIME_SECS: u64 = 600;
 pub const DEFAULT_BAN_TIME_SECS: u64 = 3600;
 pub const DEFAULT_BAN_TIME_MAX_SECS: u64 = 86_400;
-pub const DEFAULT_BAN_TIME_WINDOW_SECS: u64 = 86_400;
+pub const DEFAULT_BAN_TIME_DECAY_SECS: u64 = 86_400;
 pub const DEFAULT_MAX_RETRIES: usize = 5;
 pub const DEFAULT_MAX_TRACKED_IPS: usize = 65_536;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 16_384;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,16 +57,16 @@ struct RawConfig {
 struct RawGlobal {
     nft_bin: Option<PathBuf>,
     journalctl_bin: Option<PathBuf>,
-    table_name: Option<String>,
+    nft_table: Option<String>,
     find_time: Option<String>,
     ban_time: Option<String>,
     ban_time_multiplier: Option<f64>,
     ban_time_max: Option<String>,
-    ban_time_window: Option<String>,
+    ban_time_decay: Option<String>,
     max_retries: Option<usize>,
     max_tracked_ips: Option<usize>,
     max_line_bytes: Option<usize>,
-    include_default_ignores: Option<bool>,
+    ignore_defaults: Option<bool>,
     ignore_self: Option<bool>,
     ignore_self_refresh: Option<String>,
     log_format: Option<LogFormat>,
@@ -66,21 +82,19 @@ struct RawJail {
     #[serde(default = "default_true")]
     enabled: bool,
     log_path: Option<PathBuf>,
-    systemd_unit: Option<String>,
-    #[serde(default)]
-    systemd_units: Vec<String>,
+    systemd_units: Option<StringOrVec>,
     syslog_identifier: Option<String>,
     find_time: Option<String>,
     ban_time: Option<String>,
     ban_time_multiplier: Option<f64>,
     ban_time_max: Option<String>,
-    ban_time_window: Option<String>,
+    ban_time_decay: Option<String>,
     max_retries: Option<usize>,
     max_tracked_ips: Option<usize>,
     #[serde(default)]
-    fail_regex: Vec<String>,
+    fail_regexes: Vec<String>,
     #[serde(default)]
-    ignore_regex: Vec<String>,
+    ignore_regexes: Vec<String>,
     #[serde(default)]
     ignore_ips: Vec<String>,
 }
@@ -102,7 +116,7 @@ pub enum LogSourceKind {
 pub struct BanEscalation {
     pub multiplier: f64,
     pub max_ban_time: Duration,
-    pub window: Duration,
+    pub decay: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +128,8 @@ pub struct JailConfig {
     pub escalation: Option<BanEscalation>,
     pub max_retries: usize,
     pub max_tracked_ips: usize,
-    pub fail_regex: Vec<String>,
-    pub ignore_regex: Vec<String>,
+    pub fail_regexes: Vec<String>,
+    pub ignore_regexes: Vec<String>,
     pub raw_ignore_ips: Vec<String>,
     pub ignore_ips: IgnoreList,
 }
@@ -124,9 +138,9 @@ pub struct JailConfig {
 pub struct Config {
     pub nft_bin: PathBuf,
     pub journalctl_bin: PathBuf,
-    pub table_name: String,
+    pub nft_table: String,
     pub max_line_bytes: usize,
-    pub include_default_ignores: bool,
+    pub ignore_defaults: bool,
     pub ignore_self: bool,
     pub ignore_self_refresh: Option<Duration>,
     pub log_format: LogFormat,
@@ -163,11 +177,11 @@ impl Config {
             .global
             .journalctl_bin
             .unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNALCTL_BIN));
-        let table_name = parsed
+        let nft_table = parsed
             .global
-            .table_name
-            .unwrap_or_else(|| DEFAULT_TABLE_NAME.to_string());
-        validate_nft_ident(&table_name, "global.table_name")?;
+            .nft_table
+            .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_string());
+        validate_nft_ident(&nft_table, "global.nft_table")?;
 
         let default_find_time = parse_opt_duration(
             parsed.global.find_time.as_deref(),
@@ -187,8 +201,8 @@ impl Config {
             Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_max")?),
             None => None,
         };
-        let default_ban_window = match parsed.global.ban_time_window.as_deref() {
-            Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_window")?),
+        let default_ban_decay = match parsed.global.ban_time_decay.as_deref() {
+            Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_decay")?),
             None => None,
         };
         let default_max_retries = parsed.global.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
@@ -210,7 +224,7 @@ impl Config {
             return Err("global.max_line_bytes must be >= 64".into());
         }
 
-        let include_defaults = parsed.global.include_default_ignores.unwrap_or(true);
+        let ignore_defaults = parsed.global.ignore_defaults.unwrap_or(true);
         let ignore_self = parsed.global.ignore_self.unwrap_or(true);
         let ignore_self_refresh = match parsed.global.ignore_self_refresh.as_deref() {
             Some(s) => Some(parse_duration_nonzero(s, "global.ignore_self_refresh")?),
@@ -226,7 +240,7 @@ impl Config {
 
         let raw_global_ignore_ips = parsed.global.ignore_ips;
         let global_ignores =
-            IgnoreList::from_options(&raw_global_ignore_ips, include_defaults, ignore_self)?;
+            IgnoreList::from_options(&raw_global_ignore_ips, ignore_defaults, ignore_self)?;
 
         let mut jails = Vec::new();
         for (name, raw_jail) in parsed.jails {
@@ -235,15 +249,10 @@ impl Config {
             }
             validate_comment_safe(&name, "jail name")?;
 
-            if raw_jail.systemd_unit.is_some() && !raw_jail.systemd_units.is_empty() {
-                return Err(format!(
-                    "jail '{name}': specify either 'systemd_unit' or 'systemd_units', not both"
-                ));
-            }
-            let mut units = raw_jail.systemd_units;
-            if let Some(unit) = raw_jail.systemd_unit {
-                units.push(unit);
-            }
+            let mut units = raw_jail
+                .systemd_units
+                .map(StringOrVec::into_vec)
+                .unwrap_or_default();
             let has_journald = !units.is_empty() || raw_jail.syslog_identifier.is_some();
 
             let source = match (raw_jail.log_path, has_journald) {
@@ -264,19 +273,19 @@ impl Config {
                 }
                 (Some(_), true) => {
                     return Err(format!(
-                        "jail '{name}': specify either 'log_path' or journald selectors ('systemd_unit'/'systemd_units'/'syslog_identifier'), not both"
+                        "jail '{name}': specify either 'log_path' or journald selectors ('systemd_units'/'syslog_identifier'), not both"
                     ));
                 }
                 (None, false) => {
                     return Err(format!(
-                        "jail '{name}': must specify 'log_path' or a journald selector ('systemd_unit', 'systemd_units', or 'syslog_identifier')"
+                        "jail '{name}': must specify 'log_path' or a journald selector ('systemd_units' or 'syslog_identifier')"
                     ));
                 }
             };
 
-            if raw_jail.fail_regex.is_empty() {
+            if raw_jail.fail_regexes.is_empty() {
                 return Err(format!(
-                    "jail '{name}': must specify at least one pattern in 'fail_regex'"
+                    "jail '{name}': must specify at least one pattern in 'fail_regexes'"
                 ));
             }
 
@@ -304,12 +313,12 @@ impl Config {
                 )?),
                 None => default_ban_max,
             };
-            let jail_ban_window = match raw_jail.ban_time_window.as_deref() {
+            let jail_ban_decay = match raw_jail.ban_time_decay.as_deref() {
                 Some(s) => Some(parse_duration_nonzero(
                     s,
-                    &format!("jails.{name}.ban_time_window"),
+                    &format!("jails.{name}.ban_time_decay"),
                 )?),
-                None => default_ban_window,
+                None => default_ban_decay,
             };
             let escalation = match jail_multiplier {
                 Some(mult) if mult > 1.0 => {
@@ -323,12 +332,12 @@ impl Config {
                             ban_time.as_secs()
                         ));
                     }
-                    let window = jail_ban_window
-                        .unwrap_or_else(|| Duration::from_secs(DEFAULT_BAN_TIME_WINDOW_SECS));
+                    let decay = jail_ban_decay
+                        .unwrap_or_else(|| Duration::from_secs(DEFAULT_BAN_TIME_DECAY_SECS));
                     Some(BanEscalation {
                         multiplier: mult,
                         max_ban_time,
-                        window,
+                        decay,
                     })
                 }
                 _ => None,
@@ -356,8 +365,8 @@ impl Config {
                 escalation,
                 max_retries,
                 max_tracked_ips,
-                fail_regex: raw_jail.fail_regex,
-                ignore_regex: raw_jail.ignore_regex,
+                fail_regexes: raw_jail.fail_regexes,
+                ignore_regexes: raw_jail.ignore_regexes,
                 raw_ignore_ips: raw_jail.ignore_ips,
                 ignore_ips: jail_ignores,
             });
@@ -366,9 +375,9 @@ impl Config {
         Ok(Config {
             nft_bin,
             journalctl_bin,
-            table_name,
+            nft_table,
             max_line_bytes,
-            include_default_ignores: include_defaults,
+            ignore_defaults,
             ignore_self,
             ignore_self_refresh,
             log_format,
@@ -504,14 +513,16 @@ pub fn validate_interface_name(name: &str, field: &str) -> Result<(), String> {
 
 fn validate_unit_name(unit: &str, jail: &str) -> Result<(), String> {
     if unit.is_empty() || unit.len() > 128 || unit.starts_with('-') {
-        return Err(format!("jail '{jail}': invalid systemd_unit '{unit}'"));
+        return Err(format!(
+            "jail '{jail}': invalid systemd_units entry '{unit}'"
+        ));
     }
     if !unit
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
     {
         return Err(format!(
-            "jail '{jail}': invalid characters in systemd_unit '{unit}'"
+            "jail '{jail}': invalid characters in systemd_units entry '{unit}'"
         ));
     }
     Ok(())
@@ -546,18 +557,26 @@ ban_time = "30m"
 ignore_ips = ["10.0.0.0/8"]
 
 [jails.sshd]
-systemd_unit = "ssh.service"
-fail_regex = ['Failed password for .* from <HOST>']
+systemd_units = "ssh.service"
+fail_regexes = ['Failed password for .* from <HOST>']
 
 [jails.disabled_jail]
 enabled = false
 log_path = "/var/log/nope.log"
-fail_regex = ['bad <HOST>']
+fail_regexes = ['bad <HOST>']
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.table_name, "spritz");
+        assert_eq!(cfg.nft_table, "spritz");
+        assert!(cfg.ignore_defaults);
         assert_eq!(cfg.jails.len(), 1);
         assert_eq!(cfg.jails[0].name, "sshd");
+        assert_eq!(
+            cfg.jails[0].source,
+            LogSourceKind::Journald {
+                units: vec!["ssh.service".into()],
+                syslog_identifier: None,
+            }
+        );
         assert_eq!(cfg.jails[0].ban_time, Duration::from_secs(1800));
         assert_eq!(cfg.jails[0].find_time, Duration::from_secs(600));
         assert_eq!(cfg.jails[0].max_retries, 5);
@@ -568,8 +587,8 @@ fail_regex = ['bad <HOST>']
         let toml = r#"
 [jails.bad]
 log_path = "/var/log/a.log"
-systemd_unit = "ssh.service"
-fail_regex = ['from <HOST>']
+systemd_units = "ssh.service"
+fail_regexes = ['from <HOST>']
 "#;
         assert!(Config::from_toml_str(toml).is_err());
     }
@@ -580,12 +599,12 @@ fail_regex = ['from <HOST>']
 [jails.sshd]
 systemd_units = ["sshd.service", "ssh.service", "ssh.service"]
 syslog_identifier = "sshd"
-fail_regex = ['Failed password for .+ from <HOST> port \d+ ssh2$']
+fail_regexes = ['Failed password for .+ from <HOST> port \d+ ssh2$']
 
 [jails.ident_only]
 enabled = false
 syslog_identifier = "dropbear"
-fail_regex = ['Bad password attempt for .+ from <HOST>:\d+$']
+fail_regexes = ['Bad password attempt for .+ from <HOST>:\d+$']
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
         assert_eq!(cfg.jails.len(), 1);
@@ -610,25 +629,31 @@ fail_regex = ['Bad password attempt for .+ from <HOST>:\d+$']
 
     #[test]
     fn rejects_conflicting_or_malicious_journald_selectors() {
-        let both_units = r#"
+        let empty_unit = r#"
+[jails.bad]
+systemd_units = ""
+fail_regexes = ['from <HOST>$']
+"#;
+        assert!(Config::from_toml_str(empty_unit).is_err());
+
+        let legacy_key = r#"
 [jails.bad]
 systemd_unit = "ssh.service"
-systemd_units = ["sshd.service"]
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#;
-        assert!(Config::from_toml_str(both_units).is_err());
+        assert!(Config::from_toml_str(legacy_key).is_err());
 
         let file_and_ident = r#"
 [jails.bad]
 log_path = "/var/log/auth.log"
 syslog_identifier = "sshd"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#;
         assert!(Config::from_toml_str(file_and_ident).is_err());
 
         for bad_ident in ["--unit=foo", "sshd; id", "sshd $(whoami)", ""] {
             let toml = format!(
-                "[jails.bad]\nsyslog_identifier = \"{bad_ident}\"\nfail_regex = ['from <HOST>$']\n"
+                "[jails.bad]\nsyslog_identifier = \"{bad_ident}\"\nfail_regexes = ['from <HOST>$']\n"
             );
             assert!(
                 Config::from_toml_str(&toml).is_err(),
@@ -644,23 +669,23 @@ fail_regex = ['from <HOST>$']
 ban_time = "10m"
 ban_time_multiplier = 2.0
 ban_time_max = "2h"
-ban_time_window = "12h"
+ban_time_decay = "12h"
 
 [jails.inherits]
 log_path = "/tmp/a.log"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 
 [jails.disabled_escalation]
 log_path = "/tmp/b.log"
 ban_time_multiplier = 1.0
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 
 [jails.custom]
 log_path = "/tmp/c.log"
 ban_time = "5m"
 ban_time_multiplier = 3.0
 ban_time_max = "1h"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
         let by_name = |n: &str| cfg.jails.iter().find(|j| j.name == n).unwrap();
@@ -668,22 +693,22 @@ fail_regex = ['from <HOST>$']
         let inh = by_name("inherits").escalation.unwrap();
         assert_eq!(inh.multiplier, 2.0);
         assert_eq!(inh.max_ban_time, Duration::from_secs(7200));
-        assert_eq!(inh.window, Duration::from_secs(43200));
+        assert_eq!(inh.decay, Duration::from_secs(43200));
 
         assert!(by_name("disabled_escalation").escalation.is_none());
 
         let cust = by_name("custom").escalation.unwrap();
         assert_eq!(cust.multiplier, 3.0);
         assert_eq!(cust.max_ban_time, Duration::from_secs(3600));
-        assert_eq!(cust.window, Duration::from_secs(43200));
+        assert_eq!(cust.decay, Duration::from_secs(43200));
 
         // Rejects multiplier < 1.0 or ban_time_max < ban_time
         assert!(Config::from_toml_str(
-            "[global]\nban_time_multiplier = 0.5\n[jails.a]\nlog_path = \"/tmp/a\"\nfail_regex = ['from <HOST>$']\n"
+            "[global]\nban_time_multiplier = 0.5\n[jails.a]\nlog_path = \"/tmp/a\"\nfail_regexes = ['from <HOST>$']\n"
         )
         .is_err());
         assert!(Config::from_toml_str(
-            "[jails.a]\nlog_path = \"/tmp/a\"\nban_time = \"1h\"\nban_time_multiplier = 2.0\nban_time_max = \"10m\"\nfail_regex = ['from <HOST>$']\n"
+            "[jails.a]\nlog_path = \"/tmp/a\"\nban_time = \"1h\"\nban_time_multiplier = 2.0\nban_time_max = \"10m\"\nfail_regexes = ['from <HOST>$']\n"
         )
         .is_err());
     }
