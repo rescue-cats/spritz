@@ -14,8 +14,8 @@ use crate::config::{
 use crate::ip::{IgnoreList, IpKey};
 use crate::logging::emit_json_log;
 
-pub const SET_WHITELIST_V4: &str = "whitelist_v4";
-pub const SET_WHITELIST_V6: &str = "whitelist_v6";
+pub const SET_IGNORE_V4: &str = "ignore_v4";
+pub const SET_IGNORE_V6: &str = "ignore_v6";
 pub const SET_BANNED_V4: &str = "banned_v4";
 pub const SET_BANNED_V6: &str = "banned_v6";
 pub const CHAIN_PREROUTING: &str = "prerouting";
@@ -43,8 +43,8 @@ pub struct BanEntry {
 pub struct TableStatus {
     pub table: String,
     pub exists: bool,
-    pub whitelist_v4: Vec<String>,
-    pub whitelist_v6: Vec<String>,
+    pub ignore_v4: Vec<String>,
+    pub ignore_v6: Vec<String>,
     pub bans: Vec<BanEntry>,
     #[serde(default)]
     pub total_dropped_packets_v4: u64,
@@ -63,7 +63,7 @@ impl NftClient {
         dry_run: bool,
     ) -> Result<Self, String> {
         let table_name = table_name.into();
-        validate_nft_ident(&table_name, "table_name")?;
+        validate_nft_ident(&table_name, "nft_table")?;
         Ok(Self {
             nft_bin: nft_bin.into(),
             table_name,
@@ -104,15 +104,15 @@ impl NftClient {
         &self.nft_bin
     }
 
-    /// Build the idempotent initialization script (without interface whitelisting).
+    /// Build the idempotent initialization script (without interface ignore rules).
     /// Preserves existing `banned_v4` / `banned_v6` elements and remaining timeouts across restarts,
-    /// while cleanly refreshing `whitelist_v4` / `whitelist_v6` and `prerouting` rule order.
+    /// while cleanly refreshing `ignore_v4` / `ignore_v6` and `prerouting` rule order.
     pub fn build_init_script(&self, ignores: &IgnoreList) -> String {
         self.build_init_script_with_interfaces(ignores, &[])
             .expect("empty interface list is always valid")
     }
 
-    /// Build the idempotent initialization script with optional exact `iifname` whitelisting.
+    /// Build the idempotent initialization script with optional exact `iifname` ignore rules.
     /// Emits ZERO `iifname` rules when `ignore_interfaces` is empty.
     pub fn build_init_script_with_interfaces(
         &self,
@@ -127,10 +127,10 @@ impl NftClient {
         let mut s = String::with_capacity(1024);
         s.push_str(&format!("add table inet {t}\n"));
         s.push_str(&format!(
-            "add set inet {t} {SET_WHITELIST_V4} {{ type ipv4_addr; flags interval; auto-merge; }}\n"
+            "add set inet {t} {SET_IGNORE_V4} {{ type ipv4_addr; flags interval; auto-merge; }}\n"
         ));
         s.push_str(&format!(
-            "add set inet {t} {SET_WHITELIST_V6} {{ type ipv6_addr; flags interval; auto-merge; }}\n"
+            "add set inet {t} {SET_IGNORE_V6} {{ type ipv6_addr; flags interval; auto-merge; }}\n"
         ));
         s.push_str(&format!(
             "add set inet {t} {SET_BANNED_V4} {{ type ipv4_addr; flags timeout; counter; }}\n"
@@ -142,20 +142,20 @@ impl NftClient {
             "add chain inet {t} {CHAIN_PREROUTING} {{ type filter hook prerouting priority raw; policy accept; }}\n"
         ));
         s.push_str(&format!("flush chain inet {t} {CHAIN_PREROUTING}\n"));
-        s.push_str(&format!("flush set inet {t} {SET_WHITELIST_V4}\n"));
-        s.push_str(&format!("flush set inet {t} {SET_WHITELIST_V6}\n"));
+        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V4}\n"));
+        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V6}\n"));
 
         if !ignores.v4_cidrs().is_empty() {
             let elems: Vec<String> = ignores.v4_cidrs().iter().map(|c| c.to_string()).collect();
             s.push_str(&format!(
-                "add element inet {t} {SET_WHITELIST_V4} {{ {} }}\n",
+                "add element inet {t} {SET_IGNORE_V4} {{ {} }}\n",
                 elems.join(", ")
             ));
         }
         if !ignores.v6_cidrs().is_empty() {
             let elems: Vec<String> = ignores.v6_cidrs().iter().map(|c| c.to_string()).collect();
             s.push_str(&format!(
-                "add element inet {t} {SET_WHITELIST_V6} {{ {} }}\n",
+                "add element inet {t} {SET_IGNORE_V6} {{ {} }}\n",
                 elems.join(", ")
             ));
         }
@@ -172,10 +172,10 @@ impl NftClient {
         }
 
         s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_WHITELIST_V4} return\n"
+            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_IGNORE_V4} return\n"
         ));
         s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_WHITELIST_V6} return\n"
+            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_IGNORE_V6} return\n"
         ));
         s.push_str(&format!(
             "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_BANNED_V4} counter drop\n"
@@ -186,24 +186,24 @@ impl NftClient {
         Ok(s)
     }
 
-    /// Build a lightweight atomic script that refreshes ONLY `whitelist_v4` / `whitelist_v6`,
+    /// Build a lightweight atomic script that refreshes ONLY `ignore_v4` / `ignore_v6`,
     /// leaving chains and active `banned_v4` / `banned_v6` elements completely untouched.
-    pub fn build_refresh_whitelists_script(&self, ignores: &IgnoreList) -> String {
+    pub fn build_refresh_ignores_script(&self, ignores: &IgnoreList) -> String {
         let t = &self.table_name;
         let mut s = String::with_capacity(512);
-        s.push_str(&format!("flush set inet {t} {SET_WHITELIST_V4}\n"));
-        s.push_str(&format!("flush set inet {t} {SET_WHITELIST_V6}\n"));
+        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V4}\n"));
+        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V6}\n"));
         if !ignores.v4_cidrs().is_empty() {
             let elems: Vec<String> = ignores.v4_cidrs().iter().map(|c| c.to_string()).collect();
             s.push_str(&format!(
-                "add element inet {t} {SET_WHITELIST_V4} {{ {} }}\n",
+                "add element inet {t} {SET_IGNORE_V4} {{ {} }}\n",
                 elems.join(", ")
             ));
         }
         if !ignores.v6_cidrs().is_empty() {
             let elems: Vec<String> = ignores.v6_cidrs().iter().map(|c| c.to_string()).collect();
             s.push_str(&format!(
-                "add element inet {t} {SET_WHITELIST_V6} {{ {} }}\n",
+                "add element inet {t} {SET_IGNORE_V6} {{ {} }}\n",
                 elems.join(", ")
             ));
         }
@@ -369,8 +369,8 @@ impl NftClient {
         self.apply_script(&script)
     }
 
-    pub fn refresh_whitelists(&self, ignores: &IgnoreList) -> Result<(), String> {
-        let script = self.build_refresh_whitelists_script(ignores);
+    pub fn refresh_ignores(&self, ignores: &IgnoreList) -> Result<(), String> {
+        let script = self.build_refresh_ignores_script(ignores);
         self.apply_script(&script)
     }
 
@@ -503,8 +503,8 @@ impl NftClient {
                 return Ok(TableStatus {
                     table: self.table_name.clone(),
                     exists: false,
-                    whitelist_v4: Vec::new(),
-                    whitelist_v6: Vec::new(),
+                    ignore_v4: Vec::new(),
+                    ignore_v6: Vec::new(),
                     bans: Vec::new(),
                     total_dropped_packets_v4: 0,
                     total_dropped_bytes_v4: 0,
@@ -533,8 +533,8 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
         .and_then(|v| v.as_array())
         .ok_or_else(|| "unexpected nft JSON: missing 'nftables' array".to_string())?;
 
-    let mut whitelist_v4 = Vec::new();
-    let mut whitelist_v6 = Vec::new();
+    let mut ignore_v4 = Vec::new();
+    let mut ignore_v6 = Vec::new();
     let mut bans = Vec::new();
     let mut total_dropped_packets_v4 = 0u64;
     let mut total_dropped_bytes_v4 = 0u64;
@@ -593,17 +593,17 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
         };
 
         match name {
-            SET_WHITELIST_V4 => {
+            SET_IGNORE_V4 => {
                 for e in elems {
-                    if let Some(s) = format_whitelist_elem(e) {
-                        whitelist_v4.push(s);
+                    if let Some(s) = format_ignore_elem(e) {
+                        ignore_v4.push(s);
                     }
                 }
             }
-            SET_WHITELIST_V6 => {
+            SET_IGNORE_V6 => {
                 for e in elems {
-                    if let Some(s) = format_whitelist_elem(e) {
-                        whitelist_v6.push(s);
+                    if let Some(s) = format_ignore_elem(e) {
+                        ignore_v6.push(s);
                     }
                 }
             }
@@ -633,8 +633,8 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
     Ok(TableStatus {
         table: table_name.to_string(),
         exists: true,
-        whitelist_v4,
-        whitelist_v6,
+        ignore_v4,
+        ignore_v6,
         bans,
         total_dropped_packets_v4,
         total_dropped_bytes_v4,
@@ -670,17 +670,15 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
         "spritz_active_bans{{table=\"{tbl}\",family=\"ipv6\"}} {v6_bans}\n"
     ));
 
-    out.push_str(
-        "# HELP spritz_whitelist_entries Number of whitelisted CIDR entries in nftables sets.\n",
-    );
-    out.push_str("# TYPE spritz_whitelist_entries gauge\n");
+    out.push_str("# HELP spritz_ignore_entries Number of ignored CIDR entries in nftables sets.\n");
+    out.push_str("# TYPE spritz_ignore_entries gauge\n");
     out.push_str(&format!(
-        "spritz_whitelist_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
-        status.whitelist_v4.len()
+        "spritz_ignore_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+        status.ignore_v4.len()
     ));
     out.push_str(&format!(
-        "spritz_whitelist_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
-        status.whitelist_v6.len()
+        "spritz_ignore_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+        status.ignore_v6.len()
     ));
 
     // True monotonic lifetime drop counters maintained directly by kernel prerouting drop rules
@@ -770,7 +768,7 @@ fn escape_prom_label(s: &str) -> String {
     out
 }
 
-fn format_whitelist_elem(v: &Value) -> Option<String> {
+fn format_ignore_elem(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
         return Some(s.to_string());
     }
@@ -870,7 +868,7 @@ mod tests {
             {"metainfo": {"version": "1.0.6", "json_schema_version": 1}},
             {"table": {"family": "inet", "name": "spritz", "handle": 1}},
             {"set": {
-              "family": "inet", "name": "whitelist_v4", "table": "spritz",
+              "family": "inet", "name": "ignore_v4", "table": "spritz",
               "type": "ipv4_addr", "flags": ["interval"],
               "elem": [{"prefix": {"addr": "127.0.0.0", "len": 8}}]
             }},
@@ -921,7 +919,7 @@ mod tests {
 
         let status = parse_table_status("spritz", json).unwrap();
         assert!(status.exists);
-        assert_eq!(status.whitelist_v4, vec!["127.0.0.0/8"]);
+        assert_eq!(status.ignore_v4, vec!["127.0.0.0/8"]);
         assert_eq!(status.bans.len(), 2);
         assert_eq!(status.bans[0].ip, "2001:db8:abcd:1234::/64");
         assert_eq!(status.bans[0].expires_secs, Some(3400));
@@ -941,7 +939,7 @@ mod tests {
         let ignores = IgnoreList::from_strings(&["10.0.0.0/8".into()], true).unwrap();
         let init = client.build_init_script(&ignores);
         assert!(init.contains("add table inet spritz"));
-        assert!(init.contains("ip saddr @whitelist_v4 return"));
+        assert!(init.contains("ip saddr @ignore_v4 return"));
         assert!(init.contains("ip saddr @banned_v4 counter drop"));
         assert!(init.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 counter drop"));
         assert!(!init.contains("flush set inet spritz banned_v4"));
@@ -1007,8 +1005,8 @@ mod tests {
             .expect("missing drop rule");
         assert!(if_pos < drop_pos);
 
-        let refresh = client.build_refresh_whitelists_script(&ignores);
-        assert!(refresh.contains("flush set inet spritz whitelist_v4"));
+        let refresh = client.build_refresh_ignores_script(&ignores);
+        assert!(refresh.contains("flush set inet spritz ignore_v4"));
         assert!(!refresh.contains("banned_v4"));
         assert!(!refresh.contains("flush chain"));
     }
@@ -1018,8 +1016,8 @@ mod tests {
         let status = TableStatus {
             table: "spritz".into(),
             exists: true,
-            whitelist_v4: vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()],
-            whitelist_v6: vec!["::1".into()],
+            ignore_v4: vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()],
+            ignore_v6: vec!["::1".into()],
             total_dropped_packets_v4: 100,
             total_dropped_bytes_v4: 6000,
             total_dropped_packets_v6: 5,
@@ -1059,8 +1057,8 @@ mod tests {
         assert!(prom.contains("spritz_table_exists{table=\"spritz\"} 1\n"));
         assert!(prom.contains("spritz_active_bans{table=\"spritz\",family=\"ipv4\"} 2\n"));
         assert!(prom.contains("spritz_active_bans{table=\"spritz\",family=\"ipv6\"} 1\n"));
-        assert!(prom.contains("spritz_whitelist_entries{table=\"spritz\",family=\"ipv4\"} 2\n"));
-        assert!(prom.contains("spritz_whitelist_entries{table=\"spritz\",family=\"ipv6\"} 1\n"));
+        assert!(prom.contains("spritz_ignore_entries{table=\"spritz\",family=\"ipv4\"} 2\n"));
+        assert!(prom.contains("spritz_ignore_entries{table=\"spritz\",family=\"ipv6\"} 1\n"));
         assert!(
             prom.contains("spritz_dropped_packets_total{table=\"spritz\",family=\"ipv4\"} 100\n")
         );
@@ -1083,8 +1081,8 @@ mod tests {
         let missing = TableStatus {
             table: "spritz".into(),
             exists: false,
-            whitelist_v4: vec![],
-            whitelist_v6: vec![],
+            ignore_v4: vec![],
+            ignore_v6: vec![],
             bans: vec![],
             total_dropped_packets_v4: 0,
             total_dropped_bytes_v4: 0,

@@ -18,21 +18,21 @@ All durations use human-readable syntax (`30s`, `10m`, `1h`, `24h`, `7d`) and mu
 | --- | --- | --- | --- |
 | `nft_bin` | path | `"/usr/sbin/nft"` | Path to the `nft` binary. |
 | `journalctl_bin` | path | `"/usr/bin/journalctl"` | Path to the `journalctl` binary (only needed when at least one jail uses journald). |
-| `table_name` | string | `"spritz"` | `inet` nftables table name (`[A-Za-z][A-Za-z0-9_-]{0,63}`, excluding reserved nftables keywords). |
+| `nft_table` | string | `"spritz"` | `inet` nftables table name (`[A-Za-z][A-Za-z0-9_-]{0,63}`, excluding reserved nftables keywords). |
 | `find_time` | duration | `"10m"` | Default sliding window for counting failed attempts per IP. |
 | `ban_time` | duration | `"1h"` | Default kernel nftables set element timeout for new bans. |
 | `ban_time_multiplier` | float | omitted (disabled) | Optional progressive ban multiplier (`>= 1.0`; `1.0` or omitted disables escalation). |
 | `ban_time_max` | duration | `"24h"` (or `ban_time` if larger) | Cap for progressive ban duration when escalation is enabled. Must be `>= ban_time`. |
-| `ban_time_window` | duration | `"24h"` | In-memory decay window for repeat-offender strikes (zero-DB). |
+| `ban_time_decay` | duration | `"24h"` | In-memory decay window for repeat-offender strikes (zero-DB). |
 | `max_retries` | integer | `5` | Default failures within `find_time` required to trigger a ban (`>= 1`). |
 | `max_tracked_ips` | integer | `65536` | Default per-jail memory cap on tracked IPs (`>= 1`). |
 | `max_line_bytes` | integer | `16384` | Maximum log line length matched in full (`>= 64`). Longer lines are safely truncated and skip `$`-anchored patterns. |
 | `log_format` | `"text"` \| `"json"` | `"text"` | Daemon log output format on `stderr` (overridable via `spritz run --log-format`). |
-| `include_default_ignores` | bool | `true` | Automatically protects `127.0.0.0/8`, `::1/128`, and `fe80::/10` in both userspace and kernel `return` rules. |
-| `ignore_self` | bool | `true` | Auto-discovers this host's local interface IPs via `/proc/net/*` and protects them in userspace and kernel whitelist sets. |
+| `ignore_defaults` | bool | `true` | Automatically protects `127.0.0.0/8`, `::1/128`, and `fe80::/10` in both userspace and kernel `return` rules. |
+| `ignore_self` | bool | `true` | Auto-discovers this host's local interface IPs via `/proc/net/*` and protects them in userspace and kernel ignore sets. |
 | `ignore_self_refresh` | duration | omitted (disabled) | Optional periodic re-scan interval for `ignore_self` (useful for DHCP, WireGuard, or Tailscale hosts). Zero overhead when omitted. |
-| `ignore_interfaces` | list of strings | `[]` | Exact ingress interface names (`iifname`) whitelisted at the top of the `prerouting` chain (e.g. `["lo", "wg0", "tailscale0"]`). Emits zero rules when empty. |
-| `ignore_ips` | list of CIDR/IP strings | `[]` | Global allowlist of IPv4/IPv6 addresses or CIDRs enforced in both userspace and kernel `return` rules. |
+| `ignore_interfaces` | list of strings | `[]` | Exact ingress interface names (`iifname`) ignored at the top of the `prerouting` chain (e.g. `["lo", "wg0", "tailscale0"]`). Emits zero rules when empty. |
+| `ignore_ips` | list of CIDR/IP strings | `[]` | Global ignore list of IPv4/IPv6 addresses or CIDRs enforced in both userspace and kernel `return` rules. |
 
 ### `[jails.<name>]`
 
@@ -42,23 +42,22 @@ Jail names must match `[A-Za-z0-9_.:/ -]{1,64}` and are stored in the nftables e
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Set `false` to skip the jail (still inspectable with `--include-disabled` in `check` / `test`). |
 | `log_path` | path | — | Plain log file to tail (supports rotation, `copytruncate`, and missing parent directories). Mutually exclusive with journald selectors. |
-| `systemd_unit` | string | — | Single systemd unit passed to `journalctl -u`. Mutually exclusive with `systemd_units` and `log_path`. |
-| `systemd_units` | list of strings | `[]` | Multiple systemd units passed to `journalctl` (e.g. `["ssh.service", "sshd.service"]`). |
-| `syslog_identifier` | string | — | Optional `journalctl -t` syslog identifier (can be used alone or alongside `systemd_unit`/`systemd_units`). |
-| `fail_regex` | list of strings | **required** | Linear-time Rust regex patterns. Each must contain `<HOST>` or a named `(?P<ip>...)` capture group. |
-| `ignore_regex` | list of strings | `[]` | Optional linear-time Rust regex patterns; matching lines are ignored for this jail. |
+| `systemd_units` | string \| list of strings | `[]` | One or more systemd units passed to `journalctl -u` (e.g. `"postfix.service"` or `["ssh.service", "sshd.service"]`). Mutually exclusive with `log_path`. |
+| `syslog_identifier` | string | — | Optional `journalctl -t` syslog identifier (can be used alone or alongside `systemd_units`). |
+| `fail_regexes` | list of strings | **required** | Linear-time Rust regex patterns. Each must contain `<HOST>` or a named `(?P<ip>...)` capture group. |
+| `ignore_regexes` | list of strings | `[]` | Optional linear-time Rust regex patterns; matching lines are ignored for this jail. |
 | `find_time` | duration | inherits `[global]` | Jail-specific failure window. |
 | `ban_time` | duration | inherits `[global]` | Jail-specific base ban timeout. |
 | `ban_time_multiplier` | float | inherits `[global]` | Jail-specific escalation multiplier (`1.0` disables inherited escalation). |
 | `ban_time_max` | duration | inherits `[global]` | Jail-specific maximum escalated ban duration. |
-| `ban_time_window` | duration | inherits `[global]` | Jail-specific escalation strike decay window. |
+| `ban_time_decay` | duration | inherits `[global]` | Jail-specific escalation strike decay window. |
 | `max_retries` | integer | inherits `[global]` | Jail-specific failure threshold. |
 | `max_tracked_ips` | integer | inherits `[global]` | Jail-specific tracked-IP memory cap. |
-| `ignore_ips` | list of CIDR/IP strings | `[]` | Additional userspace allowlist entries merged with `[global].ignore_ips`. |
+| `ignore_ips` | list of CIDR/IP strings | `[]` | Additional userspace ignore entries merged with `[global].ignore_ips`. |
 
 ---
 
-## Writing Safe `fail_regex` Patterns
+## Writing Safe `fail_regexes` Patterns
 
 `spritz` uses Rust's `regex` engine (guaranteed linear time — immune to ReDoS/catastrophic backtracking) and compiles multi-pattern jails into a single combined alternation automaton whenever possible.
 
@@ -79,11 +78,11 @@ Note: When a log line exceeds `max_line_bytes`, `spritz` truncates it and automa
 ## Firewall & IPv6 Semantics
 
 ### `inet` Table at `prerouting` / `raw` Priority (`-300`)
-- `spritz` creates a dedicated `table inet <table_name>` with a `prerouting` chain at priority `raw` (`-300`) and policy `accept`.
+- `spritz` creates a dedicated `table inet <nft_table>` with a `prerouting` chain at priority `raw` (`-300`) and policy `accept`.
 - Dropping at `raw` prerouting runs **before `conntrack`**, which immediately severs active TCP connections (such as long-lived SSH/HTTP sessions) and protects both host services and forwarded container traffic (Docker/Podman/LXC) without touching your existing firewall tables.
 - **Rule order inside `prerouting`:**
   1. `iifname { ... } return` (only emitted when `ignore_interfaces` is non-empty)
-  2. `ip saddr @whitelist_v4 return` and `ip6 saddr @whitelist_v6 return`
+  2. `ip saddr @ignore_v4 return` and `ip6 saddr @ignore_v6 return`
   3. `ip saddr @banned_v4 counter drop`
   4. `ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 counter drop`
 - **Container & VPN note:** Because `prerouting` sees packets before routing/NAT, add trusted VPN or internal management interfaces to `ignore_interfaces` (e.g. `wg0`, `tailscale0`) and trusted subnets to `ignore_ips`. `ignore_self = true` already protects the host's own interface addresses (including Docker bridge host IPs).
@@ -101,10 +100,10 @@ Note: When a log line exceeds `max_line_bytes`, `spritz` truncates it and automa
 Send `SIGHUP` (or run `sudo systemctl reload spritz`) after editing `/etc/spritz/spritz.toml`:
 - Validates and compiles the new configuration **before** applying any changes; an invalid config leaves the running daemon untouched.
 - Preserves all active kernel bans and in-memory failure/escalation trackers for surviving jails.
-- Atomically updates kernel whitelist sets (`whitelist_v4`, `whitelist_v6`) and rebuilds the chain if `ignore_interfaces` or `table_name` changed.
+- Atomically updates kernel ignore sets (`ignore_v4`, `ignore_v6`) and rebuilds the chain if `ignore_interfaces` changed (`nft_table` requires a restart).
 
 ### Self-Healing nftables Recovery
-If an external firewall script or `systemctl restart nftables` flushes `table inet spritz`, the next ban attempt detects the missing table/set and automatically re-initializes the table, whitelists, and rules (rate-limited to avoid retry storms).
+If an external firewall script or `systemctl restart nftables` flushes `table inet spritz`, the next ban attempt detects the missing table/set and automatically re-initializes the table, ignore sets, and rules (rate-limited to avoid retry storms).
 
 ### Systemd Hardening & Log Permissions
 [`contrib/spritz.service`](../contrib/spritz.service) runs unprivileged via `DynamicUser=yes` with only `CAP_NET_ADMIN` and `SupplementaryGroups=adm systemd-journal`:
@@ -134,7 +133,7 @@ spritz status --prometheus > /var/lib/node_exporter/textfile_collector/spritz.pr
 Exported metrics:
 - `spritz_table_exists{table}` (gauge)
 - `spritz_active_bans{table,family}` (gauge)
-- `spritz_whitelist_entries{table,family}` (gauge)
+- `spritz_ignore_entries{table,family}` (gauge)
 - `spritz_dropped_packets_total{table,family}` (monotonic kernel rule counter)
 - `spritz_dropped_bytes_total{table,family}` (monotonic kernel rule counter)
 - `spritz_active_bans_by_jail{table,jail}` (gauge)
@@ -142,7 +141,7 @@ Exported metrics:
 - `spritz_active_ban_dropped_bytes{table,jail}` (gauge)
 
 ### JSON Status (`spritz status --json`)
-Returns a single JSON object containing `table`, `exists`, `whitelist_v4`, `whitelist_v6`, `bans` (each with `ip`, `family`, `timeout_secs`, `expires_secs`, `comment`, `packets`, `bytes`), and `total_dropped_{packets,bytes}_{v4,v6}`.
+Returns a single JSON object containing `table`, `exists`, `ignore_v4`, `ignore_v6`, `bans` (each with `ip`, `family`, `timeout_secs`, `expires_secs`, `comment`, `packets`, `bytes`), and `total_dropped_{packets,bytes}_{v4,v6}`.
 
 ### Structured Daemon Logs (`--log-format json` / `log_format = "json"`)
 Emits one NDJSON object per line to `stderr` with UTC RFC 3339 `ts`, `level`, `event`, and event-specific fields (e.g. `"event": "ban"` includes `jail`, `ip`, `timeout_secs`, `strike`).

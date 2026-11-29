@@ -102,7 +102,7 @@ impl ActiveTailers {
 enum NftCommand {
     BanBatch(Vec<BanTrigger>),
     PruneEscalations(Instant),
-    RefreshWhitelists {
+    RefreshIgnores {
         ignores: IgnoreList,
         ack: SyncSender<Result<(), String>>,
     },
@@ -163,19 +163,19 @@ impl NftWriterHandle {
         }
     }
 
-    fn refresh_whitelists(&self, ignores: IgnoreList) -> Result<(), String> {
+    fn refresh_ignores(&self, ignores: IgnoreList) -> Result<(), String> {
         let Some(ref tx) = self.tx else {
             return Err("nft writer thread is not running".into());
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        tx.send(NftCommand::RefreshWhitelists {
+        tx.send(NftCommand::RefreshIgnores {
             ignores,
             ack: ack_tx,
         })
         .map_err(|_| "nft writer channel closed".to_string())?;
         ack_rx
             .recv()
-            .map_err(|_| "nft writer exited before acknowledging whitelist refresh".to_string())?
+            .map_err(|_| "nft writer exited before acknowledging ignore refresh".to_string())?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,7 +238,7 @@ fn build_writer_jails(
                         spec.ban_time,
                         esc_cfg.multiplier,
                         esc_cfg.max_ban_time,
-                        esc_cfg.window,
+                        esc_cfg.decay,
                         spec.max_tracked_ips,
                         now,
                     );
@@ -248,7 +248,7 @@ fn build_writer_jails(
                         spec.ban_time,
                         esc_cfg.multiplier,
                         esc_cfg.max_ban_time,
-                        esc_cfg.window,
+                        esc_cfg.decay,
                         spec.max_tracked_ips,
                     )
                 }
@@ -296,7 +296,7 @@ fn run_nft_writer(
 
                 // Coalesce any additional ban batches that queued up while `nft` was committing
                 // the previous transaction, stopping before any non-ban control command so FIFO
-                // ordering with Reload / RefreshWhitelists is strictly preserved.
+                // ordering with Reload / RefreshIgnores is strictly preserved.
                 while triggers.len() < MAX_BANS_PER_BATCH {
                     match rx.try_recv() {
                         Ok(NftCommand::BanBatch(more)) => triggers.extend(more),
@@ -330,8 +330,8 @@ fn run_nft_writer(
                 }
                 prune_recent_bans(&mut recent_bans, now);
             }
-            NftCommand::RefreshWhitelists { ignores, ack } => {
-                let res = match nft.refresh_whitelists(&ignores) {
+            NftCommand::RefreshIgnores { ignores, ack } => {
+                let res = match nft.refresh_ignores(&ignores) {
                     Ok(()) => {
                         global_ignores = ignores;
                         Ok(())
@@ -364,7 +364,7 @@ fn run_nft_writer(
                 } else {
                     // Preserve prerouting chain rule counters when ignore_interfaces did not change;
                     // automatically fall back to full init if the table was deleted externally.
-                    match new_nft.refresh_whitelists(&new_ignores) {
+                    match new_nft.refresh_ignores(&new_ignores) {
                         Ok(()) => Ok(()),
                         Err(e) if NftClient::is_missing_table_or_set_error(&e) => {
                             new_nft.init_with_interfaces(&new_ignores, &new_ifaces)
@@ -656,8 +656,8 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
 
     for jail_cfg in &config.jails {
         let matcher = JailMatcher::compile(
-            &jail_cfg.fail_regex,
-            &jail_cfg.ignore_regex,
+            &jail_cfg.fail_regexes,
+            &jail_cfg.ignore_regexes,
             config.max_line_bytes,
         )?;
         let scratch = matcher.new_scratch();
@@ -810,13 +810,13 @@ fn run_daemon_inner(
     let mut active_cfg = initial_config.clone();
     let mut log_format = log_format_override.unwrap_or(active_cfg.log_format);
 
-    let nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.table_name, dry_run)?
+    let nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.nft_table, dry_run)?
         .with_log_format(log_format);
     nft.init_with_interfaces(&active_cfg.global_ignores, &active_cfg.ignore_interfaces)?;
     match log_format {
         LogFormat::Text => eprintln!(
             "[spritz] initialized nftables table 'inet {}' (dry_run={dry_run}, jails={}, ignore_interfaces={})",
-            active_cfg.table_name,
+            active_cfg.nft_table,
             active_cfg.jails.len(),
             active_cfg.ignore_interfaces.len()
         ),
@@ -824,7 +824,7 @@ fn run_daemon_inner(
             "info",
             "init",
             json!({
-                "table": active_cfg.table_name,
+                "table": active_cfg.nft_table,
                 "dry_run": dry_run,
                 "jails": active_cfg.jails.len(),
                 "ignore_interfaces": active_cfg.ignore_interfaces.len(),
@@ -907,7 +907,7 @@ fn run_daemon_inner(
                             last_self_refresh = Instant::now();
                             match log_format {
                                 LogFormat::Text => eprintln!(
-                                    "[spritz] reloaded config from '{}' (jails={}, whitelisted_v4={}, whitelisted_v6={}, ignore_interfaces={})",
+                                    "[spritz] reloaded config from '{}' (jails={}, ignored_v4={}, ignored_v6={}, ignore_interfaces={})",
                                     path.display(),
                                     active_cfg.jails.len(),
                                     active_cfg.global_ignores.v4_cidrs().len(),
@@ -920,8 +920,8 @@ fn run_daemon_inner(
                                     json!({
                                         "config_path": path.display().to_string(),
                                         "jails": active_cfg.jails.len(),
-                                        "whitelisted_v4": active_cfg.global_ignores.v4_cidrs().len(),
-                                        "whitelisted_v6": active_cfg.global_ignores.v6_cidrs().len(),
+                                        "ignored_v4": active_cfg.global_ignores.v4_cidrs().len(),
+                                        "ignored_v6": active_cfg.global_ignores.v6_cidrs().len(),
                                         "ignore_interfaces": active_cfg.ignore_interfaces.len(),
                                     }),
                                 ),
@@ -1013,7 +1013,7 @@ fn run_daemon_inner(
                                 last_local_ips = current_local_ips;
                                 match log_format {
                                     LogFormat::Text => eprintln!(
-                                        "[spritz] refreshed ignore_self whitelist (whitelisted_v4={}, whitelisted_v6={})",
+                                        "[spritz] refreshed ignore_self sets (ignored_v4={}, ignored_v6={})",
                                         active_cfg.global_ignores.v4_cidrs().len(),
                                         active_cfg.global_ignores.v6_cidrs().len()
                                     ),
@@ -1021,15 +1021,15 @@ fn run_daemon_inner(
                                         "info",
                                         "refresh_self",
                                         json!({
-                                            "whitelisted_v4": active_cfg.global_ignores.v4_cidrs().len(),
-                                            "whitelisted_v6": active_cfg.global_ignores.v6_cidrs().len(),
+                                            "ignored_v4": active_cfg.global_ignores.v4_cidrs().len(),
+                                            "ignored_v6": active_cfg.global_ignores.v6_cidrs().len(),
                                         }),
                                     ),
                                 }
                             }
                             Err(e) => match log_format {
                                 LogFormat::Text => eprintln!(
-                                    "[spritz] ERROR failed to refresh ignore_self whitelist: {e}"
+                                    "[spritz] ERROR failed to refresh ignore_self sets: {e}"
                                 ),
                                 LogFormat::Json => emit_json_log(
                                     "error",
@@ -1056,12 +1056,12 @@ fn run_daemon_inner(
     match log_format {
         LogFormat::Text => eprintln!(
             "[spritz] shutting down (preserving active bans in kernel table 'inet {}')",
-            active_cfg.table_name
+            active_cfg.nft_table
         ),
         LogFormat::Json => emit_json_log(
             "info",
             "shutdown",
-            json!({ "table": active_cfg.table_name, "preserved_bans": true }),
+            json!({ "table": active_cfg.nft_table, "preserved_bans": true }),
         ),
     }
     tailers.shutdown();
@@ -1084,16 +1084,16 @@ fn prepare_reload(
     log_format_override: Option<LogFormat>,
 ) -> Result<ReloadPlan, String> {
     let new_cfg = Config::from_file(config_path)?;
-    if new_cfg.table_name != current_cfg.table_name {
+    if new_cfg.nft_table != current_cfg.nft_table {
         return Err(format!(
-            "cannot change global.table_name on SIGHUP ('{}' -> '{}'); restart spritz instead",
-            current_cfg.table_name, new_cfg.table_name
+            "cannot change global.nft_table on SIGHUP ('{}' -> '{}'); restart spritz instead",
+            current_cfg.nft_table, new_cfg.nft_table
         ));
     }
     let runtime = compile_jails_and_sources(&new_cfg)?;
     let log_format = log_format_override.unwrap_or(new_cfg.log_format);
     let new_nft =
-        NftClient::new(&new_cfg.nft_bin, &new_cfg.table_name, dry_run)?.with_log_format(log_format);
+        NftClient::new(&new_cfg.nft_bin, &new_cfg.nft_table, dry_run)?.with_log_format(log_format);
     let full_init = new_cfg.ignore_interfaces != current_cfg.ignore_interfaces;
     Ok(ReloadPlan {
         config: new_cfg,
@@ -1111,10 +1111,10 @@ fn refresh_self_ignores(
 ) -> Result<(), String> {
     let new_global = IgnoreList::from_options(
         &active_cfg.raw_global_ignore_ips,
-        active_cfg.include_default_ignores,
+        active_cfg.ignore_defaults,
         true,
     )?;
-    nft_writer.refresh_whitelists(new_global.clone())?;
+    nft_writer.refresh_ignores(new_global.clone())?;
     for jail in compiled_jails.iter_mut() {
         let mut updated = new_global.clone();
         if !jail.config.raw_ignore_ips.is_empty() {
@@ -1180,12 +1180,12 @@ mod tests {
 ban_time = "60s"
 ban_time_multiplier = 2.0
 ban_time_max = "600s"
-ban_time_window = "3600s"
+ban_time_decay = "3600s"
 max_retries = 3
 
 [jails.sshd]
 log_path = "/tmp/sshd.log"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#;
         let cfg = Config::from_toml_str(cfg_toml).unwrap();
         let mut rt1 = compile_jails_and_sources(&cfg).unwrap();
@@ -1229,11 +1229,11 @@ fail_regex = ['from <HOST>$']
 ban_time = "60s"
 ban_time_multiplier = 2.0
 ban_time_max = "600s"
-ban_time_window = "3600s"
+ban_time_decay = "3600s"
 
 [jails.sshd]
 log_path = "/tmp/sshd.log"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#,
         )
         .unwrap();
@@ -1351,7 +1351,7 @@ fail_regex = ['from <HOST>$']
             r#"
 [jails.sshd]
 log_path = "/tmp/sshd.log"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#,
         )
         .unwrap();

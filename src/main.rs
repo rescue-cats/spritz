@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 
 use spritz::config::{
     parse_duration_nonzero, validate_comment_safe, Config, LogFormat, LogSourceKind,
-    DEFAULT_NFT_BIN, DEFAULT_TABLE_NAME,
+    DEFAULT_NFT_BIN, DEFAULT_NFT_TABLE,
 };
 use spritz::daemon::run_daemon_with_options;
 use spritz::ip::{IgnoreList, IpKey};
@@ -56,7 +56,7 @@ enum Commands {
     },
     /// Show active bans, remaining kernel TTLs, and dropped packet counters from nftables
     Status {
-        /// Optional config file to inherit table_name and nft_bin from
+        /// Optional config file to inherit nft_table and nft_bin from
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Override nftables table name
@@ -82,7 +82,7 @@ enum Commands {
         /// Reason stored in the nftables element comment
         #[arg(short, long, default_value = "manual")]
         reason: String,
-        /// Optional config file to inherit table_name, nft_bin, and ignore_ips from
+        /// Optional config file to inherit nft_table, nft_bin, and ignore_ips from
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Override nftables table name
@@ -91,7 +91,7 @@ enum Commands {
         /// Override path to nft binary
         #[arg(long)]
         nft_bin: Option<PathBuf>,
-        /// Allow banning even if the IP matches ignore_ips (kernel whitelist still applies)
+        /// Allow banning even if the IP matches ignore_ips (kernel ignore set still applies)
         #[arg(long)]
         force: bool,
     },
@@ -99,7 +99,7 @@ enum Commands {
     Unban {
         /// IPv4 address, IPv6 address, or IPv6 /64 prefix
         ip: String,
-        /// Optional config file to inherit table_name and nft_bin from
+        /// Optional config file to inherit nft_table and nft_bin from
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Override nftables table name
@@ -111,7 +111,7 @@ enum Commands {
     },
     /// Flush all currently banned IPs while keeping the nftables table and rules intact
     Flush {
-        /// Optional config file to inherit table_name and nft_bin from
+        /// Optional config file to inherit nft_table and nft_bin from
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Override nftables table name
@@ -123,7 +123,7 @@ enum Commands {
     },
     /// Remove the entire spritz nftables table from the kernel
     Teardown {
-        /// Optional config file to inherit table_name and nft_bin from
+        /// Optional config file to inherit nft_table and nft_bin from
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Override nftables table name
@@ -185,17 +185,17 @@ fn resolve_nft_client(
         None => None,
     };
 
-    let table_name = table_override
+    let nft_table = table_override
         .map(String::from)
-        .or_else(|| loaded_cfg.as_ref().map(|c| c.table_name.clone()))
-        .unwrap_or_else(|| DEFAULT_TABLE_NAME.to_string());
+        .or_else(|| loaded_cfg.as_ref().map(|c| c.nft_table.clone()))
+        .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_string());
 
     let nft_bin = nft_bin_override
         .map(PathBuf::from)
         .or_else(|| loaded_cfg.as_ref().map(|c| c.nft_bin.clone()))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_NFT_BIN));
 
-    let client = NftClient::new(nft_bin, table_name, false)?;
+    let client = NftClient::new(nft_bin, nft_table, false)?;
     Ok((client, loaded_cfg))
 }
 
@@ -240,9 +240,9 @@ fn execute(cli: Cli) -> Result<(), String> {
 
             println!("Table: inet {}", status.table);
             println!(
-                "Whitelisted CIDRs: {} IPv4, {} IPv6",
-                status.whitelist_v4.len(),
-                status.whitelist_v6.len()
+                "Ignored CIDRs: {} IPv4, {} IPv6",
+                status.ignore_v4.len(),
+                status.ignore_v6.len()
             );
             println!("Active bans: {}", status.bans.len());
             if !status.bans.is_empty() {
@@ -295,7 +295,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 };
                 if ignores.contains_key(key) {
                     return Err(format!(
-                        "refusing to ban whitelisted address '{key}' (pass --force to override userspace check)"
+                        "refusing to ban ignored address '{key}' (pass --force to override userspace check)"
                     ));
                 }
             }
@@ -379,11 +379,11 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
     let mut uses_journald = false;
 
     for jail in &cfg.jails {
-        JailMatcher::compile(&jail.fail_regex, &jail.ignore_regex, cfg.max_line_bytes)?;
+        JailMatcher::compile(&jail.fail_regexes, &jail.ignore_regexes, cfg.max_line_bytes)?;
         if matches!(jail.source, LogSourceKind::Journald { .. }) {
             uses_journald = true;
         }
-        for w in lint_fail_regexes(&jail.fail_regex) {
+        for w in lint_fail_regexes(&jail.fail_regexes) {
             warnings.push(format!(
                 "jail '{}' pattern '{}': {}",
                 jail.name, w.pattern, w.message
@@ -409,8 +409,8 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
     }
 
     println!(
-        "Config OK: table=inet {} jails={} whitelisted_v4={} whitelisted_v6={} warnings={}",
-        cfg.table_name,
+        "Config OK: table=inet {} jails={} ignored_v4={} ignored_v6={} warnings={}",
+        cfg.nft_table,
         cfg.jails.len(),
         cfg.global_ignores.v4_cidrs().len(),
         cfg.global_ignores.v6_cidrs().len(),
@@ -450,10 +450,10 @@ fn run_test(
     let mut matchers = Vec::with_capacity(selected.len());
     let mut warnings: Vec<String> = Vec::new();
     for j in &selected {
-        let matcher = JailMatcher::compile(&j.fail_regex, &j.ignore_regex, cfg.max_line_bytes)?;
+        let matcher = JailMatcher::compile(&j.fail_regexes, &j.ignore_regexes, cfg.max_line_bytes)?;
         let scratch = matcher.new_scratch();
         matchers.push((matcher, scratch));
-        for w in lint_fail_regexes(&j.fail_regex) {
+        for w in lint_fail_regexes(&j.fail_regexes) {
             warnings.push(format!(
                 "jail '{}' pattern '{}': {}",
                 j.name, w.pattern, w.message
