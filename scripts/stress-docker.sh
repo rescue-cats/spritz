@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BENCH_DIR="${ROOT_DIR}/benchmarks"
-E2E_IMAGE="rustban-e2e:test"
+E2E_IMAGE="spritz-e2e:test"
 OUT_JSON=""
 
 while [[ $# -gt 0 ]]; do
@@ -18,7 +18,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--json <path>]"
-      echo "  Runs an 8-file concurrent distributed scan stress test against rustban inside Docker"
+      echo "  Runs an 8-file concurrent distributed scan stress test against spritz inside Docker"
       echo "  (161,224 concurrent lines, 80,000 unique scanner IPs, 408 live kernel nftables bans)."
       echo "  --json <path>  Optionally write raw JSON metrics to <path>."
       exit 0
@@ -33,8 +33,8 @@ done
 TMP_OUT="$(mktemp)"
 trap 'rm -f "${TMP_OUT}"' EXIT
 
-echo "==> [1/2] Building static musl rustban E2E image inside Docker..."
-docker build --target e2e --build-arg "RUSTBAN_VERSION=${RUSTBAN_VERSION:-}" -t "${E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
+echo "==> [1/2] Building static musl spritz E2E image inside Docker..."
+docker build --target e2e --build-arg "SPRITZ_VERSION=${SPRITZ_VERSION:-}" -t "${E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
 
 echo "==> [2/2] Running 8-file concurrent distributed scan stress test (80k unique IPs, 408 kernel bans)..."
 docker run --rm \

@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::config::{Config, JailConfig, LogFormat, LogSourceKind};
 use crate::ip::{discover_local_interface_ips, is_unbannable_special, IgnoreList, IpKey};
-use crate::matcher::JailMatcher;
+use crate::matcher::{JailMatcher, MatchScratch};
 use crate::nft::NftClient;
 use crate::source::{spawn_file_tailer, spawn_journald_tailer, ChildRegistry, LogEvent};
 use crate::tracker::{EscalationTracker, FailureTracker};
@@ -19,6 +19,7 @@ use crate::tracker::{EscalationTracker, FailureTracker};
 struct CompiledJail {
     config: JailConfig,
     matcher: JailMatcher,
+    scratch: MatchScratch,
     tracker: FailureTracker,
     escalation: Option<EscalationTracker>,
 }
@@ -126,6 +127,7 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
             &jail_cfg.ignore_regex,
             config.max_line_bytes,
         )?;
+        let scratch = matcher.new_scratch();
         let tracker = FailureTracker::new(
             jail_cfg.find_time,
             jail_cfg.max_retries,
@@ -144,6 +146,7 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
         compiled_jails.push(CompiledJail {
             config: jail_cfg.clone(),
             matcher,
+            scratch,
             tracker,
             escalation,
         });
@@ -181,7 +184,9 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
 fn spawn_tailers(config: &Config, sources: Vec<SourceKey>) -> ActiveTailers {
     let stop = Arc::new(AtomicBool::new(false));
     let children = Arc::new(ChildRegistry::default());
-    let (tx, rx) = mpsc::sync_channel::<LogEvent>(4096);
+    // Each LogEvent carries up to a 64 KiB line-framed chunk, so 32 slots bounds in-flight RAM
+    // to ~2 MiB while still holding ~25,000 lines during bursts.
+    let (tx, rx) = mpsc::sync_channel::<LogEvent>(32);
     let mut handles = Vec::with_capacity(sources.len());
 
     for (source_id, source_key) in sources.into_iter().enumerate() {
@@ -239,7 +244,7 @@ fn run_daemon_inner(
     nft.init_with_interfaces(&active_cfg.global_ignores, &active_cfg.ignore_interfaces)?;
     match log_format {
         LogFormat::Text => eprintln!(
-            "[rustban] initialized nftables table 'inet {}' (dry_run={dry_run}, jails={}, ignore_interfaces={})",
+            "[spritz] initialized nftables table 'inet {}' (dry_run={dry_run}, jails={}, ignore_interfaces={})",
             active_cfg.table_name,
             active_cfg.jails.len(),
             active_cfg.ignore_interfaces.len()
@@ -279,7 +284,7 @@ fn run_daemon_inner(
         };
     let mut last_self_refresh = Instant::now();
 
-    const MAX_EVENTS_PER_BATCH: usize = 4096;
+    const MAX_LINES_PER_BATCH: usize = 8192;
     const MAX_BANS_PER_BATCH: usize = 256;
     let mut pending_bans: Vec<(IpKey, Duration, String)> = Vec::new();
 
@@ -313,7 +318,7 @@ fn run_daemon_inner(
                         last_self_refresh = Instant::now();
                         match log_format {
                             LogFormat::Text => eprintln!(
-                                "[rustban] reloaded config from '{}' (jails={}, whitelisted_v4={}, whitelisted_v6={}, ignore_interfaces={})",
+                                "[spritz] reloaded config from '{}' (jails={}, whitelisted_v4={}, whitelisted_v6={}, ignore_interfaces={})",
                                 path.display(),
                                 active_cfg.jails.len(),
                                 active_cfg.global_ignores.v4_cidrs().len(),
@@ -335,7 +340,7 @@ fn run_daemon_inner(
                     }
                     Err(e) => match log_format {
                         LogFormat::Text => eprintln!(
-                            "[rustban] ERROR SIGHUP reload rejected (keeping previous config active): {e}"
+                            "[spritz] ERROR SIGHUP reload rejected (keeping previous config active): {e}"
                         ),
                         LogFormat::Json => {
                             emit_json_log("error", "reload_error", json!({ "error": e }))
@@ -345,7 +350,7 @@ fn run_daemon_inner(
             } else {
                 match log_format {
                     LogFormat::Text => eprintln!(
-                        "[rustban] warn: SIGHUP received but daemon has no config file path"
+                        "[spritz] warn: SIGHUP received but daemon has no config file path"
                     ),
                     LogFormat::Json => emit_json_log(
                         "warn",
@@ -360,7 +365,7 @@ fn run_daemon_inner(
             Ok(first_event) => {
                 let now = Instant::now();
                 pending_bans.clear();
-                process_log_event(
+                let mut lines_processed = process_log_event(
                     &first_event,
                     &source_subscribers,
                     &mut compiled_jails,
@@ -369,14 +374,14 @@ fn run_daemon_inner(
                     &mut pending_bans,
                 );
 
-                // Drain any already-queued events without blocking so attack bursts coalesce into
+                // Drain any already-queued chunks without blocking so attack bursts coalesce into
                 // a single atomic `nft -f -` transaction while single bans flush immediately.
-                let mut drained = 1usize;
-                while drained < MAX_EVENTS_PER_BATCH && pending_bans.len() < MAX_BANS_PER_BATCH {
+                while lines_processed < MAX_LINES_PER_BATCH
+                    && pending_bans.len() < MAX_BANS_PER_BATCH
+                {
                     match tailers.rx.try_recv() {
                         Ok(ev) => {
-                            drained += 1;
-                            process_log_event(
+                            lines_processed += process_log_event(
                                 &ev,
                                 &source_subscribers,
                                 &mut compiled_jails,
@@ -393,7 +398,7 @@ fn run_daemon_inner(
                     if let Err(e) = nft.ban_batch(&pending_bans) {
                         match log_format {
                             LogFormat::Text => eprintln!(
-                                "[rustban] ERROR failed to apply ban batch ({} entries): {e}",
+                                "[spritz] ERROR failed to apply ban batch ({} entries): {e}",
                                 pending_bans.len()
                             ),
                             LogFormat::Json => emit_json_log(
@@ -407,7 +412,7 @@ fn run_daemon_inner(
                                 if let Err(ie) = nft.ban(*key, *ban_time, jail_name) {
                                     match log_format {
                                         LogFormat::Text => eprintln!(
-                                            "[rustban] ERROR failed to ban ip={key} jail={jail_name}: {ie}"
+                                            "[spritz] ERROR failed to ban ip={key} jail={jail_name}: {ie}"
                                         ),
                                         LogFormat::Json => emit_json_log(
                                             "error",
@@ -440,7 +445,7 @@ fn run_daemon_inner(
                                 last_local_ips = current_local_ips;
                                 match log_format {
                                     LogFormat::Text => eprintln!(
-                                        "[rustban] refreshed ignore_self whitelist (whitelisted_v4={}, whitelisted_v6={})",
+                                        "[spritz] refreshed ignore_self whitelist (whitelisted_v4={}, whitelisted_v6={})",
                                         active_cfg.global_ignores.v4_cidrs().len(),
                                         active_cfg.global_ignores.v6_cidrs().len()
                                     ),
@@ -456,7 +461,7 @@ fn run_daemon_inner(
                             }
                             Err(e) => match log_format {
                                 LogFormat::Text => eprintln!(
-                                    "[rustban] ERROR failed to refresh ignore_self whitelist: {e}"
+                                    "[spritz] ERROR failed to refresh ignore_self whitelist: {e}"
                                 ),
                                 LogFormat::Json => emit_json_log(
                                     "error",
@@ -484,7 +489,7 @@ fn run_daemon_inner(
 
     match log_format {
         LogFormat::Text => eprintln!(
-            "[rustban] shutting down (preserving active bans in kernel table 'inet {}')",
+            "[spritz] shutting down (preserving active bans in kernel table 'inet {}')",
             active_cfg.table_name
         ),
         LogFormat::Json => emit_json_log(
@@ -511,7 +516,7 @@ fn reload_configuration(
     let new_cfg = Config::from_file(config_path)?;
     if new_cfg.table_name != current_cfg.table_name {
         return Err(format!(
-            "cannot change global.table_name on SIGHUP ('{}' -> '{}'); restart rustban instead",
+            "cannot change global.table_name on SIGHUP ('{}' -> '{}'); restart spritz instead",
             current_cfg.table_name, new_cfg.table_name
         ));
     }
@@ -555,11 +560,20 @@ fn process_log_event(
     now: Instant,
     log_format: LogFormat,
     pending_bans: &mut Vec<(IpKey, Duration, String)>,
-) {
-    if let Some(jail_indices) = source_subscribers.get(event.source_id) {
+) -> usize {
+    let mut lines_processed = 0usize;
+    let Some(jail_indices) = source_subscribers.get(event.source_id) else {
+        return 0;
+    };
+
+    for line in event.lines() {
+        lines_processed += 1;
         for &jail_idx in jail_indices {
             let jail = &mut compiled_jails[jail_idx];
-            if let Some(raw_ip) = jail.matcher.match_line(&event.line) {
+            if let Some(raw_ip) = jail
+                .matcher
+                .match_line_with_scratch(line, &mut jail.scratch)
+            {
                 let key = IpKey::from_ip(raw_ip);
                 if is_unbannable_special(raw_ip)
                     || key.is_unbannable_special()
@@ -577,7 +591,7 @@ fn process_log_event(
                         LogFormat::Text => {
                             if strike > 1 {
                                 eprintln!(
-                                    "[rustban] BAN jail={} ip={} timeout={}s strike={}",
+                                    "[spritz] BAN jail={} ip={} timeout={}s strike={}",
                                     jail.config.name,
                                     key,
                                     ban_time.as_secs(),
@@ -585,7 +599,7 @@ fn process_log_event(
                                 );
                             } else {
                                 eprintln!(
-                                    "[rustban] BAN jail={} ip={} timeout={}s",
+                                    "[spritz] BAN jail={} ip={} timeout={}s",
                                     jail.config.name,
                                     key,
                                     ban_time.as_secs()
@@ -608,6 +622,7 @@ fn process_log_event(
             }
         }
     }
+    lines_processed
 }
 
 #[cfg(test)]

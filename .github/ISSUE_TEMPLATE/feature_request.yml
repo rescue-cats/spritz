@@ -1,5 +1,5 @@
 name: Feature request
-description: Propose a new feature or improvement aligned with rustban's lightweight design
+description: Propose a new feature or improvement aligned with spritz's lightweight design
 title: "[Feature]: "
 labels: ["enhancement"]
 body:

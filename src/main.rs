@@ -6,18 +6,18 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use rustban::config::{
+use spritz::config::{
     parse_duration_nonzero, validate_comment_safe, Config, LogFormat, LogSourceKind,
     DEFAULT_NFT_BIN, DEFAULT_TABLE_NAME,
 };
-use rustban::daemon::run_daemon_with_options;
-use rustban::ip::{is_unbannable_special, IgnoreList, IpKey};
-use rustban::matcher::{lint_fail_regexes, JailMatcher};
-use rustban::nft::{format_prometheus_metrics, NftClient};
+use spritz::daemon::run_daemon_with_options;
+use spritz::ip::{is_unbannable_special, IgnoreList, IpKey};
+use spritz::matcher::{lint_fail_regexes, JailMatcher};
+use spritz::nft::{format_prometheus_metrics, NftClient};
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/rustban/rustban.toml";
+const DEFAULT_CONFIG_PATH: &str = "/etc/spritz/spritz.toml";
 
-const VERSION: &str = match option_env!("RUSTBAN_VERSION") {
+const VERSION: &str = match option_env!("SPRITZ_VERSION") {
     Some(v) => {
         if v.is_empty() {
             env!("CARGO_PKG_VERSION")
@@ -30,7 +30,7 @@ const VERSION: &str = match option_env!("RUSTBAN_VERSION") {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "rustban",
+    name = "spritz",
     version = VERSION,
     about = "Lightweight Fail2Ban replacement offloading ban expiration to Linux nftables timeout sets"
 )]
@@ -41,7 +41,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the rustban daemon watching configured log files and systemd units
+    /// Run the spritz daemon watching configured log files and systemd units
     Run {
         /// Path to TOML configuration file
         #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
@@ -120,7 +120,7 @@ enum Commands {
         #[arg(long)]
         nft_bin: Option<PathBuf>,
     },
-    /// Remove the entire rustban nftables table from the kernel
+    /// Remove the entire spritz nftables table from the kernel
     Teardown {
         /// Optional config file to inherit table_name and nft_bin from
         #[arg(short, long)]
@@ -449,11 +449,9 @@ fn run_test(
     let mut matchers = Vec::with_capacity(selected.len());
     let mut warnings: Vec<String> = Vec::new();
     for j in &selected {
-        matchers.push(JailMatcher::compile(
-            &j.fail_regex,
-            &j.ignore_regex,
-            cfg.max_line_bytes,
-        )?);
+        let matcher = JailMatcher::compile(&j.fail_regex, &j.ignore_regex, cfg.max_line_bytes)?;
+        let scratch = matcher.new_scratch();
+        matchers.push((matcher, scratch));
         for w in lint_fail_regexes(&j.fail_regex) {
             warnings.push(format!(
                 "jail '{}' pattern '{}': {}",
@@ -472,7 +470,7 @@ fn run_test(
         ));
     }
 
-    let reader: Box<dyn BufRead> = if log_file == "-" {
+    let mut reader: Box<dyn BufRead> = if log_file == "-" {
         Box::new(BufReader::new(io::stdin()))
     } else {
         let f = File::open(log_file)
@@ -485,11 +483,19 @@ fn run_test(
     let mut ignored_counts = vec![0usize; selected.len()];
     let mut unique_ips: Vec<BTreeSet<IpKey>> = vec![BTreeSet::new(); selected.len()];
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("error reading input: {e}"))?;
+    let mut line_buf = String::with_capacity(512);
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_line(&mut line_buf)
+            .map_err(|e| format!("error reading input: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         total_lines += 1;
-        for (idx, (jail, matcher)) in selected.iter().zip(&matchers).enumerate() {
-            if let Some(raw_ip) = matcher.match_line(&line) {
+        for (idx, (jail, (matcher, scratch))) in selected.iter().zip(&mut matchers).enumerate() {
+            if let Some(raw_ip) = matcher.match_line_with_scratch(line, scratch) {
                 let key = IpKey::from_ip(raw_ip);
                 if is_unbannable_special(raw_ip)
                     || key.is_unbannable_special()

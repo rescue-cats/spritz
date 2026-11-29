@@ -1,7 +1,135 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::ip::IpKey;
+
+/// Inline hit-timestamp capacity inside `MultiHits`.
+const INLINE_HITS: usize = 4;
+const ONE_SEC_US: u64 = 1_000_000;
+
+/// Compact failure-timestamp window per tracked IP.
+///
+/// Single-attempt IPs (e.g. distributed spoofed-IP floods and 1-shot scanners) stay completely
+/// inline in `One(ts)` (16 bytes, zero heap allocation). Only repeat offenders (2+ hits within
+/// `find_time`) box a `MultiHits` window.
+#[derive(Debug)]
+enum HitWindow {
+    One(u64),
+    Multi(Box<MultiHits>),
+}
+
+#[derive(Debug)]
+enum MultiHits {
+    Inline { len: u8, buf: [u64; INLINE_HITS] },
+    Heap(VecDeque<u64>),
+}
+
+impl HitWindow {
+    #[inline]
+    fn new(ts: u64) -> Self {
+        Self::One(ts)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Multi(m) => match m.as_ref() {
+                MultiHits::Inline { len, .. } => *len as usize,
+                MultiHits::Heap(q) => q.len(),
+            },
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn back(&self) -> Option<u64> {
+        match self {
+            Self::One(ts) => Some(*ts),
+            Self::Multi(m) => match m.as_ref() {
+                MultiHits::Inline { len, buf } => {
+                    if *len == 0 {
+                        None
+                    } else {
+                        Some(buf[*len as usize - 1])
+                    }
+                }
+                MultiHits::Heap(q) => q.back().copied(),
+            },
+        }
+    }
+
+    /// Remove timestamps strictly older than `cutoff`. Returns `true` if any timestamps remain.
+    #[inline]
+    fn prune_before(&mut self, cutoff: u64) -> bool {
+        match self {
+            Self::One(ts) => *ts >= cutoff,
+            Self::Multi(m) => {
+                match m.as_mut() {
+                    MultiHits::Inline { len, buf } => {
+                        let n = *len as usize;
+                        let mut first_keep = 0;
+                        while first_keep < n && buf[first_keep] < cutoff {
+                            first_keep += 1;
+                        }
+                        if first_keep > 0 {
+                            buf.copy_within(first_keep..n, 0);
+                            *len = (n - first_keep) as u8;
+                        }
+                    }
+                    MultiHits::Heap(q) => {
+                        while let Some(&front) = q.front() {
+                            if front < cutoff {
+                                q.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                !self.is_empty()
+            }
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, ts: u64, max_retries: usize) {
+        match self {
+            Self::One(prev) => {
+                let first = *prev;
+                *self = Self::Multi(Box::new(MultiHits::Inline {
+                    len: 2,
+                    buf: [first, ts, 0, 0],
+                }));
+            }
+            Self::Multi(m) => match m.as_mut() {
+                MultiHits::Inline { len, buf } => {
+                    let n = *len as usize;
+                    if n < INLINE_HITS {
+                        buf[n] = ts;
+                        *len = (n + 1) as u8;
+                    } else {
+                        let mut q = VecDeque::with_capacity(max_retries);
+                        q.extend(buf.iter().copied());
+                        q.push_back(ts);
+                        **m = MultiHits::Heap(q);
+                    }
+                }
+                MultiHits::Heap(q) => q.push_back(ts),
+            },
+        }
+    }
+}
+
+#[inline]
+fn duration_to_us(d: Duration) -> u64 {
+    d.as_micros().min(u64::MAX as u128) as u64
+}
 
 /// Ephemeral in-memory failure counter for a single jail.
 ///
@@ -9,27 +137,37 @@ use crate::ip::IpKey;
 /// it is evicted from this map and handed off to `nftables` (which owns ban expiration).
 ///
 /// Eviction when `max_tracked_ips` is reached is amortized O(1) via an age queue so
-/// distributed IP-spoofing floods cannot cause O(N²) CPU stalls.
+/// distributed IP-spoofing floods cannot cause O(N²) CPU stalls. Timestamps are stored
+/// as compact `u64` microsecond offsets inside inline hit windows (zero per-IP heap
+/// allocations for `max_retries <= 5`).
 #[derive(Debug)]
 pub struct FailureTracker {
-    find_time: Duration,
+    find_time_us: u64,
     max_retries: usize,
     max_tracked_ips: usize,
-    hits: HashMap<IpKey, VecDeque<Instant>>,
-    order: VecDeque<(IpKey, Instant)>,
-    last_prune: Option<Instant>,
+    epoch: Option<Instant>,
+    hits: HashMap<IpKey, HitWindow>,
+    order: VecDeque<(IpKey, u64)>,
+    last_prune_us: Option<u64>,
 }
 
 impl FailureTracker {
     pub fn new(find_time: Duration, max_retries: usize, max_tracked_ips: usize) -> Self {
         Self {
-            find_time,
+            find_time_us: duration_to_us(find_time),
             max_retries: max_retries.max(1),
             max_tracked_ips: max_tracked_ips.max(1),
+            epoch: None,
             hits: HashMap::new(),
             order: VecDeque::new(),
-            last_prune: None,
+            last_prune_us: None,
         }
+    }
+
+    #[inline]
+    fn elapsed_us(&mut self, now: Instant) -> u64 {
+        let epoch = *self.epoch.get_or_insert(now);
+        duration_to_us(now.saturating_duration_since(epoch))
     }
 
     /// Record a failed attempt at `now`.
@@ -40,43 +178,42 @@ impl FailureTracker {
             return true;
         }
 
-        if !self.hits.contains_key(&key) && self.hits.len() >= self.max_tracked_ips {
+        let now_us = self.elapsed_us(now);
+
+        if self.hits.len() >= self.max_tracked_ips && !self.hits.contains_key(&key) {
             // Rate-limit full-table sweeps to avoid O(N²) CPU DoS under high-rate IP floods.
             let should_prune = self
-                .last_prune
-                .map(|lp| now.saturating_duration_since(lp) >= Duration::from_secs(1))
+                .last_prune_us
+                .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
                 .unwrap_or(true);
             if should_prune {
-                self.prune(now);
+                self.prune_us(now_us);
             }
             if self.hits.len() >= self.max_tracked_ips {
                 self.evict_oldest_o1();
             }
         }
 
-        let cutoff = now.checked_sub(self.find_time);
-        let entry = self
-            .hits
-            .entry(key)
-            .or_insert_with(|| VecDeque::with_capacity(self.max_retries));
-
-        if let Some(cutoff) = cutoff {
-            while let Some(&front) = entry.front() {
-                if front < cutoff {
-                    entry.pop_front();
+        let cutoff = now_us.checked_sub(self.find_time_us);
+        match self.hits.entry(key) {
+            Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                let still_alive = cutoff.map(|c| entry.prune_before(c)).unwrap_or(true);
+                if !still_alive {
+                    *entry = HitWindow::new(now_us);
+                } else if entry.len() + 1 >= self.max_retries {
+                    occ.remove();
+                    return true;
                 } else {
-                    break;
+                    entry.push(now_us, self.max_retries);
                 }
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(HitWindow::new(now_us));
             }
         }
 
-        entry.push_back(now);
-        if entry.len() >= self.max_retries {
-            self.hits.remove(&key);
-            return true;
-        }
-
-        self.order.push_back((key, now));
+        self.order.push_back((key, now_us));
         // Bound stale tombstone accumulation in `order`.
         let max_order = self.max_tracked_ips.saturating_mul(4).max(64);
         if self.order.len() > max_order {
@@ -87,27 +224,23 @@ impl FailureTracker {
 
     /// Remove stale timestamps and empty IP entries older than `find_time`.
     pub fn prune(&mut self, now: Instant) {
-        self.last_prune = Some(now);
-        let Some(cutoff) = now.checked_sub(self.find_time) else {
+        let now_us = self.elapsed_us(now);
+        self.prune_us(now_us);
+    }
+
+    fn prune_us(&mut self, now_us: u64) {
+        self.last_prune_us = Some(now_us);
+        let Some(cutoff) = now_us.checked_sub(self.find_time_us) else {
             return;
         };
-        self.hits.retain(|_, times| {
-            while let Some(&front) = times.front() {
-                if front < cutoff {
-                    times.pop_front();
-                } else {
-                    break;
-                }
-            }
-            !times.is_empty()
-        });
+        self.hits.retain(|_, window| window.prune_before(cutoff));
         self.compact_order();
     }
 
     /// Amortized O(1) eviction of the least-recently-seen IP using the age queue.
     fn evict_oldest_o1(&mut self) {
         while let Some((candidate, ts)) = self.order.pop_front() {
-            let is_live = self.hits.get(&candidate).and_then(|q| q.back()).copied() == Some(ts);
+            let is_live = self.hits.get(&candidate).and_then(HitWindow::back) == Some(ts);
             if is_live {
                 self.hits.remove(&candidate);
                 return;
@@ -121,7 +254,7 @@ impl FailureTracker {
 
     fn compact_order(&mut self) {
         self.order
-            .retain(|(k, ts)| self.hits.get(k).and_then(|q| q.back()).copied() == Some(*ts));
+            .retain(|(k, ts)| self.hits.get(k).and_then(HitWindow::back) == Some(*ts));
     }
 
     pub fn tracked_len(&self) -> usize {
@@ -139,11 +272,12 @@ pub struct EscalationTracker {
     base_ban_time: Duration,
     multiplier: f64,
     max_ban_time: Duration,
-    window: Duration,
+    window_us: u64,
     max_tracked_ips: usize,
-    strikes: HashMap<IpKey, (u32, Instant)>,
-    order: VecDeque<(IpKey, Instant)>,
-    last_prune: Option<Instant>,
+    epoch: Option<Instant>,
+    strikes: HashMap<IpKey, (u32, u64)>,
+    order: VecDeque<(IpKey, u64)>,
+    last_prune_us: Option<u64>,
 }
 
 impl EscalationTracker {
@@ -158,30 +292,39 @@ impl EscalationTracker {
             base_ban_time,
             multiplier: multiplier.max(1.0),
             max_ban_time: max_ban_time.max(base_ban_time),
-            window,
+            window_us: duration_to_us(window),
             max_tracked_ips: max_tracked_ips.max(1),
+            epoch: None,
             strikes: HashMap::new(),
             order: VecDeque::new(),
-            last_prune: None,
+            last_prune_us: None,
         }
+    }
+
+    #[inline]
+    fn elapsed_us(&mut self, now: Instant) -> u64 {
+        let epoch = *self.epoch.get_or_insert(now);
+        duration_to_us(now.saturating_duration_since(epoch))
     }
 
     /// Record a ban for `key` at `now` and return `(escalated_duration, strike_count)`.
     pub fn record_ban(&mut self, key: IpKey, now: Instant) -> (Duration, u32) {
-        if !self.strikes.contains_key(&key) && self.strikes.len() >= self.max_tracked_ips {
+        let now_us = self.elapsed_us(now);
+
+        if self.strikes.len() >= self.max_tracked_ips && !self.strikes.contains_key(&key) {
             let should_prune = self
-                .last_prune
-                .map(|lp| now.saturating_duration_since(lp) >= Duration::from_secs(1))
+                .last_prune_us
+                .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
                 .unwrap_or(true);
             if should_prune {
-                self.prune(now);
+                self.prune_us(now_us);
             }
             if self.strikes.len() >= self.max_tracked_ips {
                 self.evict_oldest_o1();
             }
         }
 
-        let cutoff = now.checked_sub(self.window);
+        let cutoff = now_us.checked_sub(self.window_us);
         let strike = match self.strikes.get(&key).copied() {
             Some((prev_count, prev_ts)) if cutoff.map(|c| prev_ts >= c).unwrap_or(true) => {
                 prev_count.saturating_add(1)
@@ -189,8 +332,8 @@ impl EscalationTracker {
             _ => 1,
         };
 
-        self.strikes.insert(key, (strike, now));
-        self.order.push_back((key, now));
+        self.strikes.insert(key, (strike, now_us));
+        self.order.push_back((key, now_us));
 
         let max_order = self.max_tracked_ips.saturating_mul(4).max(64);
         if self.order.len() > max_order {
@@ -216,8 +359,13 @@ impl EscalationTracker {
 
     /// Remove strike entries older than `window`.
     pub fn prune(&mut self, now: Instant) {
-        self.last_prune = Some(now);
-        let Some(cutoff) = now.checked_sub(self.window) else {
+        let now_us = self.elapsed_us(now);
+        self.prune_us(now_us);
+    }
+
+    fn prune_us(&mut self, now_us: u64) {
+        self.last_prune_us = Some(now_us);
+        let Some(cutoff) = now_us.checked_sub(self.window_us) else {
             return;
         };
         self.strikes.retain(|_, (_, ts)| *ts >= cutoff);
@@ -337,5 +485,47 @@ mod tests {
         }
         assert!(esc.tracked_len() <= 500);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn handles_inline_boundary_and_heap_promotion_for_high_max_retries() {
+        let t0 = Instant::now();
+        let ip = IpKey::V4("203.0.113.99".parse().unwrap());
+
+        // Single hit stays inline in HitWindow::One (zero heap allocation)
+        let mut inline_tracker = FailureTracker::new(Duration::from_secs(60), 5, 100);
+        assert!(!inline_tracker.record_failure(ip, t0));
+        assert!(matches!(
+            inline_tracker.hits.get(&ip),
+            Some(HitWindow::One(_))
+        ));
+
+        // Hits 2..=4 stay in MultiHits::Inline, 5th bans & removes
+        for s in 1..4 {
+            assert!(!inline_tracker.record_failure(ip, t0 + Duration::from_secs(s)));
+        }
+        assert!(matches!(
+            inline_tracker.hits.get(&ip),
+            Some(HitWindow::Multi(m)) if matches!(m.as_ref(), MultiHits::Inline { len: 4, .. })
+        ));
+        assert!(inline_tracker.record_failure(ip, t0 + Duration::from_secs(4)));
+        assert_eq!(inline_tracker.tracked_len(), 0);
+
+        // max_retries = 8 promotes cleanly from Inline to Heap on 5th hit and expires old hits
+        let mut heap_tracker = FailureTracker::new(Duration::from_secs(30), 8, 100);
+        for s in 0..7 {
+            assert!(!heap_tracker.record_failure(ip, t0 + Duration::from_secs(s)));
+        }
+        assert!(matches!(
+            heap_tracker.hits.get(&ip),
+            Some(HitWindow::Multi(m)) if matches!(m.as_ref(), MultiHits::Heap(q) if q.len() == 7)
+        ));
+        // Advance past the first 3 hits (t=0,1,2) so 4 remain (t=3,4,5,6), plus 1 new -> 5 (not banned yet)
+        assert!(!heap_tracker.record_failure(ip, t0 + Duration::from_millis(32_500)));
+        // 3 more hits before t=3s expires keep t=3..=6 in window -> 4 + 4 = 8 -> ban triggered
+        assert!(!heap_tracker.record_failure(ip, t0 + Duration::from_millis(32_600)));
+        assert!(!heap_tracker.record_failure(ip, t0 + Duration::from_millis(32_700)));
+        assert!(heap_tracker.record_failure(ip, t0 + Duration::from_millis(32_800)));
+        assert_eq!(heap_tracker.tracked_len(), 0);
     }
 }
