@@ -19,7 +19,7 @@ fail() {
   exit 1
 }
 
-echo "==> [1/8] Compiling static musl release binary and running Cargo release + security exploit tests inside Docker..."
+echo "==> [1/9] Compiling static musl release binary and running Cargo release + security exploit tests inside Docker..."
 docker build --target tester -t "${TESTER_IMAGE}" "${ROOT_DIR}"
 docker build --target runtime -t "${RUNTIME_IMAGE}" "${ROOT_DIR}"
 docker build --target e2e -t "${E2E_IMAGE}" "${ROOT_DIR}"
@@ -32,7 +32,7 @@ docker run --rm --entrypoint /bin/sh "${RUNTIME_IMAGE}" -c '
   /usr/local/bin/spritz check -c /etc/spritz/spritz.toml.example
 ' >/dev/null || fail "Alpine runtime image smoke test failed"
 
-echo "==> [2/8] Starting isolated spritz container (CAP_NET_ADMIN) with live TCP responder..."
+echo "==> [2/9] Starting isolated spritz container (CAP_NET_ADMIN) with live TCP responder..."
 docker run -d \
   --name "${CONTAINER_NAME}" \
   --cap-add=NET_ADMIN \
@@ -147,7 +147,7 @@ u.sendto(b'PING', ('${CONTAINER_IP}', 5353)); assert u.recvfrom(64)[0].strip() =
   sleep 0.2
 done
 
-echo "==> [3/8] Verifying pre-ban connectivity on all services (TCP 2222, TCP 8080, UDP 5353)..."
+echo "==> [3/9] Verifying pre-ban connectivity on all services (TCP 2222, TCP 8080, UDP 5353)..."
 python3 -c "
 import socket
 s = socket.create_connection(('${CONTAINER_IP}', 2222), timeout=2)
@@ -159,7 +159,7 @@ u.sendto(b'PING', ('${CONTAINER_IP}', 5353)); assert u.recvfrom(64)[0].strip() =
 print('    All 3 services reachable pre-ban: TCP 2222, TCP 8080, UDP 5353')
 " || fail "Pre-ban multi-service connectivity failed"
 
-echo "==> [4/8 & 5/8] Triggering ban via test-sshd (TCP 2222) and proving ALL ports/protocols & established sessions are dropped..."
+echo "==> [4/9 & 5/9] Triggering ban via test-sshd (TCP 2222) and proving ALL ports/protocols & established sessions are dropped..."
 python3 -c "
 import json, socket, subprocess, time
 
@@ -244,7 +244,7 @@ pkts, nbytes = b["packets"], b["bytes"]
 print(f"    Kernel drop counter verified: packets={pkts} bytes={nbytes}")
 ' || fail "Kernel packet drop counter did not increment"
 
-echo "==> [6/8] Waiting for kernel nftables timeout (5s) to expire automatically..."
+echo "==> [6/9] Waiting for kernel nftables timeout (5s) to expire automatically..."
 EXPIRED=0
 for _ in $(seq 1 40); do
   if docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
@@ -272,7 +272,7 @@ u.sendto(b'PING', ('${CONTAINER_IP}', 5353)); assert u.recvfrom(64)[0].strip() =
 " || fail "All services did not recover after kernel timeout expiration"
 echo "    Auto-unban verified: TCP 2222, TCP 8080, and UDP 5353 all recovered after kernel TTL expiry!"
 
-echo "==> [7/8] Running LIVE exploit attempts against the container (host-IP self-ban, log spoofing, injection, IPv6 rotation)..."
+echo "==> [7/9] Running LIVE exploit attempts against the container (host-IP self-ban, log spoofing, injection, IPv6 rotation)..."
 
 # 7a. Verify container's own IP is automatically in kernel ignore_v4 (ignore_self = true)
 docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c "
@@ -379,7 +379,7 @@ print('    Blocked IPv6 host-bit rotation evasion -> banned 2001:db8:cafe:1234::
 " || fail "IPv6 rotation evasion check failed"
 docker exec "${CONTAINER_NAME}" spritz flush >/dev/null
 
-echo "==> [8/8] Verifying CLI ban/unban/flush/test/teardown..."
+echo "==> [8/9] Verifying CLI ban/unban/flush/test/teardown..."
 docker exec "${CONTAINER_NAME}" spritz ban 2001:db8:abcd:1234:dead:beef::9 -t 30s -r manual >/dev/null
 docker exec "${CONTAINER_NAME}" spritz unban 2001:db8:abcd:1234::/64 >/dev/null
 docker exec "${CONTAINER_NAME}" spritz status --json | python3 -c '
@@ -601,6 +601,267 @@ import json, sys
 d = json.load(sys.stdin)
 assert d["exists"] is False, f"expected table removed after teardown, got: {d}"
 ' || fail "Teardown failed"
+
+echo "==> [9/9] Verifying full config-option E2E matrix (custom nft_table/nft_bin, journald, ignore_regexes, ignore_defaults/self=false, ignore_interfaces, per-jail overrides, ban_time_decay, ignore_self_refresh, TOML log_format=json)..."
+docker exec "${CONTAINER_NAME}" /bin/sh -c '
+set -eu
+
+cat > /tmp/nft-wrapper.sh << "SH"
+#!/bin/sh
+echo "nft $*" >> /tmp/nft-wrapper.calls
+exec /usr/sbin/nft "$@"
+SH
+chmod 0755 /tmp/nft-wrapper.sh
+rm -f /tmp/nft-wrapper.calls /tmp/fake-journalctl.args /tmp/cfg-daemon.log
+
+cat > /tmp/fake-journalctl.sh << "SH"
+#!/bin/sh
+echo "$*" >> /tmp/fake-journalctl.args
+case "$*" in
+  *"--unit=mock-ssh.service"*)
+    echo "Failed password for root from 198.51.100.64 port 41001 ssh2"
+    ;;
+  *"--unit=svc-a.service"*"--unit=svc-b.service"*"--identifier=mockd"*)
+    echo "Failed password for root from 198.51.100.65 port 41002 ssh2"
+    ;;
+esac
+exec sleep 30
+SH
+chmod 0755 /tmp/fake-journalctl.sh
+
+touch /tmp/cfg-a.log /tmp/cfg-b.log /tmp/cfg-disabled.log
+
+cat > /tmp/cfg-matrix.toml << "TOML"
+[global]
+nft_bin = "/tmp/nft-wrapper.sh"
+journalctl_bin = "/tmp/fake-journalctl.sh"
+nft_table = "spritz_cfgtest"
+find_time = "30s"
+ban_time = "4s"
+ban_time_multiplier = 2.0
+ban_time_max = "16s"
+ban_time_decay = "3s"
+max_retries = 2
+max_tracked_ips = 128
+max_line_bytes = 256
+ignore_defaults = false
+ignore_self = false
+log_format = "json"
+ignore_ips = []
+ignore_interfaces = ["lo"]
+
+[jails.jail-a]
+enabled = true
+log_path = "/tmp/cfg-a.log"
+fail_regexes = ["^<HOST> FAIL"]
+ignore_regexes = ["skip-me"]
+ignore_ips = ["198.51.100.61/32"]
+
+[jails.jail-b]
+enabled = true
+log_path = "/tmp/cfg-b.log"
+ban_time = "7s"
+ban_time_multiplier = 1.0
+max_retries = 1
+fail_regexes = ["^<HOST> FAIL$"]
+
+[jails.jail-disabled]
+enabled = false
+log_path = "/tmp/cfg-disabled.log"
+max_retries = 1
+fail_regexes = ["^<HOST> FAIL$"]
+
+[jails.jail-journal-str]
+enabled = true
+systemd_units = "mock-ssh.service"
+ban_time = "10s"
+max_retries = 1
+fail_regexes = ["Failed password for .+ from <HOST> port \\d+ ssh2$"]
+
+[jails.jail-journal-list]
+enabled = true
+systemd_units = ["svc-b.service", "svc-a.service"]
+syslog_identifier = "mockd"
+ban_time = "10s"
+max_retries = 1
+fail_regexes = ["Failed password for .+ from <HOST> port \\d+ ssh2$"]
+TOML
+
+# Add a non-loopback IP to lo so we can test live ignore_interfaces=["lo"] packet survival
+# even when ignore_defaults=false and ignore_self=false (ignore_v4 is completely empty).
+ip addr add 198.51.100.250/32 dev lo
+
+spritz run -c /tmp/cfg-matrix.toml 2>/tmp/cfg-daemon.log &
+CFG_PID=$!
+trap "kill ${CFG_PID} 2>/dev/null || true; wait ${CFG_PID} 2>/dev/null || true; spritz teardown --table spritz_cfgtest >/dev/null 2>&1 || true; ip addr del 198.51.100.250/32 dev lo 2>/dev/null || true; ip addr del 198.51.100.251/32 dev lo 2>/dev/null || true" EXIT
+
+# Wait for custom table initialization + journald mock bans
+python3 - << "PY"
+import json, subprocess, time
+
+deadline = time.monotonic() + 8.0
+status = None
+while time.monotonic() < deadline:
+    raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
+    status = json.loads(raw)
+    ips = {b["ip"] for b in status.get("bans", [])}
+    if status.get("exists") and {"198.51.100.64", "198.51.100.65"}.issubset(ips):
+        break
+    time.sleep(0.1)
+
+assert status and status["exists"], f"custom nft_table spritz_cfgtest not created: {status}"
+assert status["ignore_v4"] == [], f"ignore_defaults=false & ignore_self=false should yield empty ignore_v4: {status}"
+assert status["ignore_v6"] == [], f"ignore_defaults=false & ignore_self=false should yield empty ignore_v6: {status}"
+ips = {b["ip"] for b in status["bans"]}
+assert "198.51.100.64" in ips, f"journald single-string systemd_units did not ban 198.51.100.64: {status}"
+assert "198.51.100.65" in ips, f"journald list systemd_units + syslog_identifier did not ban 198.51.100.65: {status}"
+PY
+
+# Verify custom nft_bin wrapper & fake journalctl CLI arguments
+test -s /tmp/nft-wrapper.calls || { echo "nft_bin wrapper was never invoked" >&2; exit 1; }
+grep -Fq -- "--unit=mock-ssh.service" /tmp/fake-journalctl.args || { echo "missing single-unit journalctl arg" >&2; exit 1; }
+grep -Fq -- "--unit=svc-a.service --unit=svc-b.service --identifier=mockd" /tmp/fake-journalctl.args || { echo "missing sorted multi-unit + identifier journalctl args" >&2; exit 1; }
+
+# Verify TOML log_format = "json" emitted valid NDJSON without --log-format CLI flag
+python3 - << "PY"
+import json
+with open("/tmp/cfg-daemon.log") as f:
+    events = [json.loads(line) for line in f if line.strip()]
+assert any(e.get("event") == "init" and e.get("table") == "spritz_cfgtest" for e in events), events
+assert any(e.get("event") == "ban" and e.get("ip") == "198.51.100.64" for e in events), events
+PY
+
+# Live proof of ignore_interfaces = ["lo"]: ban 198.51.100.250 using -c (inherits nft_table, nft_bin,
+# and ignore_self=false so ignore_v4 is empty!) and confirm traffic on lo still survives via iifname return.
+spritz ban 198.51.100.250 -c /tmp/cfg-matrix.toml -t 30s >/dev/null
+python3 - << "PY"
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2.0)
+s.bind(("198.51.100.250", 0))
+s.connect(("198.51.100.250", 2222))
+s.sendall(b"PING\n")
+assert s.recv(64).strip() == b"HELLO_OK"
+s.close()
+PY
+
+# Exercise ignore_regexes, per-jail ignore_ips, enabled=false, per-jail ban_time/max_retries/multiplier=1.0, and ban_time_decay
+# Wait briefly so the file tailer has opened /tmp/cfg-*.log at EOF before appending
+sleep 0.2
+cat >> /tmp/cfg-a.log << "EOF"
+198.51.100.60 FAIL skip-me
+198.51.100.60 FAIL skip-me
+198.51.100.61 FAIL real
+198.51.100.61 FAIL real
+198.51.100.62 FAIL real
+198.51.100.62 FAIL real
+EOF
+echo "198.51.100.61 FAIL" >> /tmp/cfg-b.log
+echo "198.51.100.63 FAIL" >> /tmp/cfg-disabled.log
+
+python3 - << "PY"
+import json, subprocess, time
+
+deadline = time.monotonic() + 5.0
+by_ip = {}
+while time.monotonic() < deadline:
+    raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
+    d = json.loads(raw)
+    by_ip = {b["ip"]: b for b in d.get("bans", [])}
+    if "198.51.100.62" in by_ip and "198.51.100.61" in by_ip:
+        break
+    time.sleep(0.1)
+
+assert "198.51.100.60" not in by_ip, f"ignore_regexes failed to suppress 198.51.100.60: {by_ip}"
+assert "198.51.100.63" not in by_ip, f"enabled=false jail banned 198.51.100.63: {by_ip}"
+assert by_ip["198.51.100.61"]["comment"] == "jail-b", f"per-jail ignore_ips failed on jail-a: {by_ip}"
+assert by_ip["198.51.100.61"]["timeout_secs"] == 7, f"per-jail ban_time=7s not applied: {by_ip}"
+assert by_ip["198.51.100.62"]["comment"] == "jail-a", f"expected jail-a ban for 198.51.100.62: {by_ip}"
+assert by_ip["198.51.100.62"]["timeout_secs"] == 4, f"expected strike-1 4s ban: {by_ip}"
+PY
+
+# Wait past ban_time_decay=3s (also > 2s dedup cooldown):
+# - 198.51.100.62 in jail-a must decay back to strike 1 (4s, NOT 8s!)
+# - 198.51.100.61 in jail-b (ban_time_multiplier = 1.0) must stay at 7s
+sleep 3.3
+printf "198.51.100.62 FAIL real\n198.51.100.62 FAIL real\n" >> /tmp/cfg-a.log
+echo "198.51.100.61 FAIL" >> /tmp/cfg-b.log
+
+python3 - << "PY"
+import json, subprocess, time
+
+deadline = time.monotonic() + 5.0
+ok = False
+last = None
+while time.monotonic() < deadline:
+    raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
+    d = json.loads(raw)
+    by_ip = {b["ip"]: b for b in d.get("bans", [])}
+    last = by_ip
+    b62 = by_ip.get("198.51.100.62")
+    b61 = by_ip.get("198.51.100.61")
+    if b62 and b62["timeout_secs"] == 4 and (b62.get("expires_secs") or 0) >= 2 and b61 and b61["timeout_secs"] == 7:
+        ok = True
+        break
+    time.sleep(0.1)
+assert ok, f"ban_time_decay or per-jail multiplier=1.0 failed: {last}"
+PY
+
+# Verify SIGHUP rejects nft_table change cleanly while keeping daemon alive
+sed -i "s/nft_table = \"spritz_cfgtest\"/nft_table = \"spritz_other\"/" /tmp/cfg-matrix.toml
+kill -HUP "${CFG_PID}"
+python3 - << "PY"
+import json, time
+deadline = time.monotonic() + 5.0
+found = False
+while time.monotonic() < deadline:
+    with open("/tmp/cfg-daemon.log") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    if any(e.get("event") == "reload_error" and "nft_table" in e.get("error", "") for e in events):
+        found = True
+        break
+    time.sleep(0.1)
+assert found, "SIGHUP did not log reload_error for nft_table change"
+PY
+kill -0 "${CFG_PID}"
+
+# Restore nft_table, enable ignore_self + ignore_self_refresh="1s", reload, then add a new local IP
+# and prove ignore_self_refresh discovers it automatically without another SIGHUP!
+sed -i "s/nft_table = \"spritz_other\"/nft_table = \"spritz_cfgtest\"/" /tmp/cfg-matrix.toml
+sed -i "s/ignore_self = false/ignore_self = true\nignore_self_refresh = \"1s\"/" /tmp/cfg-matrix.toml
+kill -HUP "${CFG_PID}"
+python3 - << "PY"
+import json, subprocess, time
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
+    d = json.loads(raw)
+    if "198.51.100.250" in d.get("ignore_v4", []) or "198.51.100.250/32" in d.get("ignore_v4", []):
+        break
+    time.sleep(0.1)
+else:
+    raise AssertionError("SIGHUP did not enable ignore_self")
+PY
+
+ip addr add 198.51.100.251/32 dev lo
+python3 - << "PY"
+import ipaddress, json, subprocess, time
+target = ipaddress.ip_address("198.51.100.251")
+deadline = time.monotonic() + 5.0
+last = None
+while time.monotonic() < deadline:
+    raw = subprocess.check_output(["spritz", "status", "--table", "spritz_cfgtest", "--json"])
+    last = json.loads(raw)
+    ig = last.get("ignore_v4", [])
+    if any(target in ipaddress.ip_network(entry, strict=False) for entry in ig):
+        break
+    time.sleep(0.1)
+else:
+    raise AssertionError(f"ignore_self_refresh=1s did not auto-discover 198.51.100.251: {last}")
+PY
+
+echo "    Verified full config-option E2E matrix (custom nft_table/nft_bin, journald selectors, ignore_regexes, ignore_defaults/self=false, live ignore_interfaces, per-jail overrides, ban_time_decay, SIGHUP nft_table guard, ignore_self_refresh, TOML log_format=json)"
+' || fail "Full config-option E2E matrix failed"
 
 echo ""
 echo "ALL TESTS & EXPLOIT CHECKS PASSED! spritz built in Docker (--release), passed all Cargo + exploit tests, and resisted all live container exploit attempts."
