@@ -225,9 +225,9 @@ impl NftClient {
     /// Build a single atomic `nft -f -` script banning/refreshing multiple IPs in one kernel
     /// netlink transaction. Deduplicates repeated keys within the batch (keeping the latest entry)
     /// so every `add`/`delete` set-element list is valid under nftables >= 0.9.
-    pub fn build_ban_batch_script(
+    pub fn build_ban_batch_script<S: AsRef<str>>(
         &self,
-        bans: &[(IpKey, Duration, String)],
+        bans: &[(IpKey, Duration, S)],
     ) -> Result<String, String> {
         if bans.is_empty() {
             return Ok(String::new());
@@ -238,6 +238,7 @@ impl NftClient {
         let mut order: Vec<IpKey> = Vec::with_capacity(bans.len());
         let mut dedup: HashMap<IpKey, (Duration, &str)> = HashMap::with_capacity(bans.len());
         for (key, timeout, comment) in bans {
+            let comment = comment.as_ref();
             if key.is_unbannable_special() {
                 return Err(format!(
                     "refusing to ban special/non-routable address '{key}'"
@@ -247,12 +248,12 @@ impl NftClient {
             match dedup.get_mut(key) {
                 Some(existing) => {
                     if *timeout >= existing.0 {
-                        *existing = (*timeout, comment.as_str());
+                        *existing = (*timeout, comment);
                     }
                 }
                 None => {
                     order.push(*key);
-                    dedup.insert(*key, (*timeout, comment.as_str()));
+                    dedup.insert(*key, (*timeout, comment));
                 }
             }
         }
@@ -378,7 +379,7 @@ impl NftClient {
         self.apply_script(&script)
     }
 
-    pub fn ban_batch(&self, bans: &[(IpKey, Duration, String)]) -> Result<(), String> {
+    pub fn ban_batch<S: AsRef<str>>(&self, bans: &[(IpKey, Duration, S)]) -> Result<(), String> {
         if bans.is_empty() {
             return Ok(());
         }
@@ -959,22 +960,22 @@ mod tests {
                 (
                     IpKey::V4("203.0.113.9".parse().unwrap()),
                     Duration::from_secs(600),
-                    "sshd".into(),
+                    "sshd",
                 ),
                 (
                     IpKey::V4("203.0.113.9".parse().unwrap()),
                     Duration::from_secs(60),
-                    "nginx".into(),
+                    "nginx",
                 ),
                 (
                     IpKey::V4("203.0.113.10".parse().unwrap()),
                     Duration::from_secs(300),
-                    "sshd".into(),
+                    "sshd",
                 ),
                 (
                     IpKey::from_ip("2001:db8:abcd:1234::5".parse().unwrap()),
                     Duration::from_secs(600),
-                    "sshd".into(),
+                    "sshd",
                 ),
             ])
             .unwrap();

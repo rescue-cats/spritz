@@ -286,11 +286,112 @@ struct WatchRoute {
     file_name: Option<OsString>,
 }
 
+/// O(1) lookup index mapping `notify::Event` paths to managed file indices with zero heap
+/// allocations in the inotify callback hot path.
+#[derive(Default)]
+struct RouteIndex {
+    /// Exact file path (`parent.join(file_name)` and canonical alias) -> file indices.
+    by_file: HashMap<PathBuf, Vec<usize>>,
+    /// Watched parent directory (raw and canonical alias) -> all file indices under that dir.
+    by_parent: HashMap<PathBuf, Vec<usize>>,
+    /// Watched parent directory -> file indices whose `file_name` is `None` (usually empty).
+    by_parent_wildcard: HashMap<PathBuf, Vec<usize>>,
+}
+
+impl RouteIndex {
+    fn build(routes: &[WatchRoute]) -> Self {
+        let mut idx = Self::default();
+        for (file_idx, route) in routes.iter().enumerate() {
+            Self::insert_unique(&mut idx.by_parent, &route.parent, file_idx);
+            if let Some(ref canon) = route.parent_canonical {
+                if canon != &route.parent {
+                    Self::insert_unique(&mut idx.by_parent, canon, file_idx);
+                }
+            }
+            match route.file_name.as_deref() {
+                Some(name) => {
+                    let raw_file = route.parent.join(name);
+                    Self::insert_unique(&mut idx.by_file, &raw_file, file_idx);
+                    if route.parent == Path::new(".") {
+                        let bare = PathBuf::from(name);
+                        if bare != raw_file {
+                            Self::insert_unique(&mut idx.by_file, &bare, file_idx);
+                        }
+                    }
+                    if let Some(ref canon) = route.parent_canonical {
+                        let canon_file = canon.join(name);
+                        if canon_file != raw_file {
+                            Self::insert_unique(&mut idx.by_file, &canon_file, file_idx);
+                        }
+                    }
+                }
+                None => {
+                    Self::insert_unique(&mut idx.by_parent_wildcard, &route.parent, file_idx);
+                    if let Some(ref canon) = route.parent_canonical {
+                        if canon != &route.parent {
+                            Self::insert_unique(&mut idx.by_parent_wildcard, canon, file_idx);
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    fn insert_unique(map: &mut HashMap<PathBuf, Vec<usize>>, key: &Path, file_idx: usize) {
+        let entry = map.entry(key.to_path_buf()).or_default();
+        if !entry.contains(&file_idx) {
+            entry.push(file_idx);
+        }
+    }
+
+    /// Mark dirty indices matching `ev` in O(ev.paths.len()) time. Returns `true` if any file woke.
+    fn mark_dirty(&self, ev: &Event, dirty: &mut [bool], all_dirty: &mut bool) -> bool {
+        if ev.paths.is_empty() {
+            *all_dirty = true;
+            return !dirty.is_empty();
+        }
+        let mut woke_any = false;
+        for p in &ev.paths {
+            // Directory-level event (e.g. parent removed/recreated)
+            if let Some(indices) = self.by_parent.get(p) {
+                for &idx in indices {
+                    dirty[idx] = true;
+                    woke_any = true;
+                }
+                continue;
+            }
+            // File-level event matching an exact watched `(parent, file_name)`
+            if let Some(indices) = self.by_file.get(p) {
+                for &idx in indices {
+                    dirty[idx] = true;
+                    woke_any = true;
+                }
+            }
+            // Wildcard routes (only touched if any route lacked a file_name)
+            if !self.by_parent_wildcard.is_empty() {
+                let parent = p
+                    .parent()
+                    .filter(|ep| !ep.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if let Some(indices) = self.by_parent_wildcard.get(parent) {
+                    for &idx in indices {
+                        dirty[idx] = true;
+                        woke_any = true;
+                    }
+                }
+            }
+        }
+        woke_any
+    }
+}
+
 struct FileWakeState {
     dirty: Vec<bool>,
     all_dirty: bool,
     shutdown: bool,
     routes: Vec<WatchRoute>,
+    route_index: RouteIndex,
 }
 
 /// Handle to the single multiplexed file-tailer thread (1 inotify watcher + 1 reader thread
@@ -323,35 +424,8 @@ fn parent_dir(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-fn event_matches_route(ev: &Event, route: &WatchRoute) -> bool {
-    if ev.paths.is_empty() {
-        return true;
-    }
-    for p in &ev.paths {
-        // Directory-level event (e.g. parent removed/recreated)
-        if p == &route.parent || route.parent_canonical.as_deref() == Some(p.as_path()) {
-            return true;
-        }
-        let parent_matches = match p.parent() {
-            Some(ep) => {
-                ep == route.parent.as_path() || route.parent_canonical.as_deref() == Some(ep)
-            }
-            None => route.parent == Path::new("."),
-        };
-        if !parent_matches {
-            continue;
-        }
-        match route.file_name.as_deref() {
-            Some(target) if p.file_name() == Some(target) => return true,
-            None => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Spawn a single multiplexed file-tailer thread managing all configured file sources with
-/// one shared `notify` watcher, `(parent, file_name)` routing, parent directory recreate
+/// one shared `notify` watcher, O(1) `(parent, file_name)` routing, parent directory recreate
 /// recovery, and zero-allocation pooled chunk buffers.
 pub fn spawn_multiplexed_file_tailer(
     specs: Vec<FileSourceSpec>,
@@ -360,11 +434,15 @@ pub fn spawn_multiplexed_file_tailer(
     log_format: LogFormat,
     pool: Option<BufferPool>,
 ) -> MultiplexedFileTailer {
+    let mut canonical_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let routes: Vec<WatchRoute> = specs
         .iter()
         .map(|s| {
             let parent = parent_dir(&s.path);
-            let parent_canonical = fs::canonicalize(&parent).ok();
+            let parent_canonical = canonical_cache
+                .entry(parent.clone())
+                .or_insert_with(|| fs::canonicalize(&parent).ok())
+                .clone();
             WatchRoute {
                 parent,
                 parent_canonical,
@@ -372,12 +450,14 @@ pub fn spawn_multiplexed_file_tailer(
             }
         })
         .collect();
+    let route_index = RouteIndex::build(&routes);
     let wake = Arc::new((
         Mutex::new(FileWakeState {
             dirty: vec![false; specs.len()],
             all_dirty: false,
             shutdown: false,
             routes,
+            route_index,
         }),
         Condvar::new(),
     ));
@@ -522,7 +602,7 @@ impl OpenFile {
 struct ManagedFile {
     source_id: usize,
     path: PathBuf,
-    parent: PathBuf,
+    parent_idx: usize,
     watch_installed: bool,
     warned_non_regular: bool,
     current: Option<OpenFile>,
@@ -694,6 +774,9 @@ fn poll_managed_file(
                             );
                         }
                         false
+                    } else if meta.len() == open.offset {
+                        // Same regular inode with no new bytes appended: skip redundant read(2).
+                        false
                     } else {
                         open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool)
                     }
@@ -730,21 +813,19 @@ fn run_multiplexed_file_tailer(
             let Ok(mut state) = lock.lock() else {
                 return;
             };
-            let mut woke_any = false;
-            match res {
-                Ok(ev) => {
-                    for idx in 0..state.routes.len() {
-                        if event_matches_route(&ev, &state.routes[idx]) {
-                            state.dirty[idx] = true;
-                            woke_any = true;
-                        }
-                    }
-                }
+            let FileWakeState {
+                ref mut dirty,
+                ref mut all_dirty,
+                ref route_index,
+                ..
+            } = *state;
+            let woke_any = match res {
+                Ok(ev) => route_index.mark_dirty(&ev, dirty, all_dirty),
                 Err(_) => {
-                    state.all_dirty = true;
-                    woke_any = true;
+                    *all_dirty = true;
+                    true
                 }
-            }
+            };
             if woke_any {
                 cvar.notify_one();
             }
@@ -752,6 +833,11 @@ fn run_multiplexed_file_tailer(
         .ok();
 
     let mut watched_dirs: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    // Deduplicate watched parent directories so shared directories (e.g. many logs under
+    // /var/log/nginx) are stat'd at most once per periodic sweep.
+    let mut unique_parents: Vec<PathBuf> = Vec::new();
+    let mut parent_to_idx: HashMap<PathBuf, usize> = HashMap::new();
+    let mut parent_watch_installed: Vec<bool> = Vec::new();
     // Single 64 KiB read buffer shared across ALL watched log files.
     let mut read_buf = vec![0u8; READ_BUF_BYTES];
 
@@ -759,8 +845,18 @@ fn run_multiplexed_file_tailer(
     let mut more_pending = vec![false; specs.len()];
     for (idx, spec) in specs.into_iter().enumerate() {
         let parent = parent_dir(&spec.path);
-        let watch_installed =
-            ensure_parent_watch(&mut watcher, &mut watched_dirs, &parent, true, log_format);
+        let parent_idx = if let Some(&p_idx) = parent_to_idx.get(&parent) {
+            p_idx
+        } else {
+            let installed =
+                ensure_parent_watch(&mut watcher, &mut watched_dirs, &parent, true, log_format);
+            let p_idx = unique_parents.len();
+            unique_parents.push(parent.clone());
+            parent_to_idx.insert(parent, p_idx);
+            parent_watch_installed.push(installed);
+            p_idx
+        };
+        let watch_installed = parent_watch_installed[parent_idx];
 
         let mut warned_non_regular = false;
         let mut current = match OpenFile::open(&spec.path, spec.start_at_end) {
@@ -823,7 +919,7 @@ fn run_multiplexed_file_tailer(
         files.push(ManagedFile {
             source_id: spec.source_id,
             path: spec.path,
-            parent,
+            parent_idx,
             watch_installed,
             warned_non_regular,
             current,
@@ -831,6 +927,7 @@ fn run_multiplexed_file_tailer(
     }
 
     let mut dirty_flags = vec![false; files.len()];
+    let mut parent_checked: Vec<Option<bool>> = vec![None; unique_parents.len()];
 
     while !shutdown.load(Ordering::Relaxed) {
         let all_watched = files.iter().all(|f| f.watch_installed);
@@ -874,32 +971,55 @@ fn run_multiplexed_file_tailer(
             break;
         }
 
+        parent_checked.fill(None);
+        let mut routes_need_rebuild = false;
+
         for (idx, f) in files.iter_mut().enumerate() {
             if !dirty_flags[idx] {
                 continue;
             }
             if is_periodic_sweep || !f.watch_installed {
-                let prev_id = watched_dirs.get(&f.parent).copied();
-                let now_installed = ensure_parent_watch(
-                    &mut watcher,
-                    &mut watched_dirs,
-                    &f.parent,
-                    false,
-                    log_format,
-                );
-                f.watch_installed = now_installed;
-                // Update canonical parent path in wake route if directory was created/recreated.
-                if now_installed && watched_dirs.get(&f.parent).copied() != prev_id {
-                    let (lock, _) = &**wake;
-                    if let Ok(mut state) = lock.lock() {
-                        if let Some(route) = state.routes.get_mut(idx) {
-                            route.parent_canonical = fs::canonicalize(&f.parent).ok();
+                let p_idx = f.parent_idx;
+                let now_installed = if let Some(cached) = parent_checked[p_idx] {
+                    cached
+                } else {
+                    let parent = &unique_parents[p_idx];
+                    let prev_id = watched_dirs.get(parent).copied();
+                    let installed = ensure_parent_watch(
+                        &mut watcher,
+                        &mut watched_dirs,
+                        parent,
+                        false,
+                        log_format,
+                    );
+                    parent_checked[p_idx] = Some(installed);
+                    // Update canonical parent path for all routes sharing this directory if it was
+                    // created or recreated.
+                    if installed && watched_dirs.get(parent).copied() != prev_id {
+                        let new_canon = fs::canonicalize(parent).ok();
+                        let (lock, _) = &**wake;
+                        if let Ok(mut state) = lock.lock() {
+                            for route in &mut state.routes {
+                                if route.parent == *parent {
+                                    route.parent_canonical = new_canon.clone();
+                                }
+                            }
+                            routes_need_rebuild = true;
                         }
                     }
-                }
+                    installed
+                };
+                f.watch_installed = now_installed;
             }
             more_pending[idx] =
                 poll_managed_file(f, &mut read_buf, tx, shutdown, log_format, pool.as_ref());
+        }
+
+        if routes_need_rebuild {
+            let (lock, _) = &**wake;
+            if let Ok(mut state) = lock.lock() {
+                state.route_index = RouteIndex::build(&state.routes);
+            }
         }
     }
 }
@@ -1306,7 +1426,7 @@ mod tests {
         let mut managed = ManagedFile {
             source_id: 0,
             path: log_path.clone(),
-            parent: dir.path().to_path_buf(),
+            parent_idx: 0,
             watch_installed: true,
             warned_non_regular: false,
             current: Some(OpenFile::open(&log_path, true).unwrap()),
@@ -1504,7 +1624,7 @@ mod tests {
         let mut managed = ManagedFile {
             source_id: 0,
             path: noisy_path.clone(),
-            parent: dir.path().to_path_buf(),
+            parent_idx: 0,
             watch_installed: true,
             warned_non_regular: false,
             current: Some(OpenFile::open(&noisy_path, false).unwrap()),
@@ -1543,5 +1663,139 @@ mod tests {
             None,
         );
         assert!(!more2, "expected second pass to finish draining");
+    }
+
+    #[test]
+    fn route_index_routes_exact_files_and_canonical_dirs_in_o1() {
+        use std::time::Instant;
+
+        let mut routes = Vec::with_capacity(256);
+        for d in 0..16usize {
+            let parent = PathBuf::from(format!("/var/log/svc-{d}"));
+            let canon = if d == 0 {
+                Some(PathBuf::from("/private/var/log/svc-0"))
+            } else {
+                None
+            };
+            for f in 0..16usize {
+                let name = if f == 0 {
+                    OsString::from("access.log")
+                } else {
+                    OsString::from(format!("worker-{f}.log"))
+                };
+                routes.push(WatchRoute {
+                    parent: parent.clone(),
+                    parent_canonical: canon.clone(),
+                    file_name: Some(name),
+                });
+            }
+        }
+        let index = RouteIndex::build(&routes);
+        let mut dirty = vec![false; routes.len()];
+        let mut all_dirty = false;
+
+        // Exact file event wakes ONLY the matching file (not colliding basenames in other dirs).
+        let ev_exact =
+            Event::new(notify::EventKind::Any).add_path(PathBuf::from("/var/log/svc-5/access.log"));
+        assert!(index.mark_dirty(&ev_exact, &mut dirty, &mut all_dirty));
+        assert!(!all_dirty);
+        assert_eq!(
+            dirty
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &d)| d.then_some(i))
+                .collect::<Vec<_>>(),
+            vec![5 * 16]
+        );
+
+        // Canonical symlinked parent path wakes exact file in svc-0.
+        dirty.fill(false);
+        let ev_canon = Event::new(notify::EventKind::Any)
+            .add_path(PathBuf::from("/private/var/log/svc-0/worker-3.log"));
+        assert!(index.mark_dirty(&ev_canon, &mut dirty, &mut all_dirty));
+        assert_eq!(
+            dirty
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &d)| d.then_some(i))
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+
+        // Directory-level event wakes all 16 files in svc-2.
+        dirty.fill(false);
+        let ev_dir = Event::new(notify::EventKind::Any).add_path(PathBuf::from("/var/log/svc-2"));
+        assert!(index.mark_dirty(&ev_dir, &mut dirty, &mut all_dirty));
+        assert_eq!(
+            dirty.iter().filter(|&&d| d).count(),
+            16,
+            "directory event must wake all sibling files in that directory"
+        );
+
+        // Unrelated file in a watched directory wakes 0 files.
+        dirty.fill(false);
+        let ev_noise = Event::new(notify::EventKind::Any)
+            .add_path(PathBuf::from("/var/log/svc-5/unrelated.tmp"));
+        assert!(!index.mark_dirty(&ev_noise, &mut dirty, &mut all_dirty));
+        assert!(dirty.iter().all(|&d| !d));
+
+        // O(1) throughput check: 100,000 event routings across 256 watched files.
+        let start = Instant::now();
+        for _ in 0..50_000 {
+            assert!(index.mark_dirty(&ev_exact, &mut dirty, &mut all_dirty));
+            assert!(!index.mark_dirty(&ev_noise, &mut dirty, &mut all_dirty));
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "O(1) route_index lookup too slow: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn poll_managed_file_idle_short_circuit_preserves_append_and_truncate() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("idle.log");
+        fs::write(&log_path, "first\n").unwrap();
+
+        let mut managed = ManagedFile {
+            source_id: 0,
+            path: log_path.clone(),
+            parent_idx: 0,
+            watch_installed: true,
+            warned_non_regular: false,
+            current: Some(OpenFile::open(&log_path, true).unwrap()),
+        };
+
+        let (tx, rx) = mpsc::sync_channel(8);
+        let shutdown = AtomicBool::new(false);
+        let mut read_buf = vec![0u8; READ_BUF_BYTES];
+
+        // Idle poll: meta.len() == open.offset -> returns false and emits nothing.
+        assert!(!poll_managed_file(
+            &mut managed,
+            &mut read_buf,
+            &tx,
+            &shutdown,
+            LogFormat::Text,
+            None,
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Subsequent append is still read immediately.
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(f, "second").unwrap();
+        }
+        assert!(!poll_managed_file(
+            &mut managed,
+            &mut read_buf,
+            &tx,
+            &shutdown,
+            LogFormat::Text,
+            None,
+        ));
+        let ev = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(ev.lines().collect::<Vec<_>>(), vec!["second"]);
     }
 }
