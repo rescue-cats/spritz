@@ -12,7 +12,8 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 
-# Run unprivileged with only CAP_NET_ADMIN and log-reading group membership
+# Run unprivileged with only CAP_NET_ADMIN and log-reading group membership.
+# Add any service-specific log group (e.g. nginx, caddy) if tailing restricted files.
 DynamicUser=yes
 SupplementaryGroups=adm systemd-journal
 AmbientCapabilities=CAP_NET_ADMIN
@@ -32,7 +33,7 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-ReadOnlyPaths=/etc/spritz /var/log
+ReadOnlyPaths=-/etc/spritz -/var/log
 
 [Install]
 WantedBy=multi-user.target

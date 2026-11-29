@@ -26,4 +26,4 @@ You can expect an initial acknowledgement within 72 hours and coordinated disclo
 
 ## Automated Security Verification
 
-Every push runs unit/integration exploit tests (`tests/security_exploits.rs`) and live Docker `nftables` exploit checks (`./scripts/test-docker.sh`). Every release runs `cargo audit` and the 13-vector live security gate (`./scripts/security-check-docker.sh`).
+Every pull request and push to `main` runs unit/integration exploit tests (`tests/security_exploits.rs`), live Docker `nftables` E2E tests (`./scripts/test-docker.sh`), `cargo audit`, and the 13-vector live security gate (`./scripts/security-check-docker.sh`). Every release re-runs `cargo audit` and the 13-vector live security gate and attaches the verification reports.

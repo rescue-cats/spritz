@@ -51,8 +51,10 @@ ignore_ips = [
 # --- OpenSSH via systemd-journald ---
 [jails.sshd]
 enabled = true
-systemd_unit = "ssh.service"
-# Alternatively, watch a plain log file instead of systemd_unit:
+# Matches both Debian/Ubuntu (ssh.service) and RHEL/Fedora/Arch/openSUSE (sshd.service)
+systemd_units = ["ssh.service", "sshd.service"]
+# Alternatively, filter by syslog_identifier or watch a plain log file instead:
+# syslog_identifier = "sshd"
 # log_path = "/var/log/auth.log"
 max_retries = 5
 find_time = "10m"
