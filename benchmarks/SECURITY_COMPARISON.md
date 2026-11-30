@@ -5,7 +5,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 > Re-run anytime with `./scripts/security-compare-docker.sh`. Raw JSON output is stored in [`security_results.json`](./security_results.json).
 
 **Configuration under test (out-of-the-box defaults):**
-- **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `include_default_ignores = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
+- **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `ignore_defaults = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/sshd.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`.
 
 ## Summary Matrix (`spritz`: 13/13 protected · `fail2ban`: 7/13 protected)
@@ -35,7 +35,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`fail2ban`** (**PROTECTED**): Host interface IP 172.17.0.2 auto-protected (0 bans)
 
 ### 2. Manual / Forced CLI Self-Lockout Defense
-- **`spritz`** (**PROTECTED**): CLI refused default ban=True; self-traffic to 172.17.0.2:2299 SURVIVED even after forced ban (kernel whitelist return)
+- **`spritz`** (**PROTECTED**): CLI refused default ban=True; self-traffic to 172.17.0.2:2299 SURVIVED even after forced ban (kernel ignore return)
 - **`fail2ban`** (**VULNERABLE**): SELF-LOCKOUT: manual CLI ban on 172.17.0.2 dropped host's own traffic to 172.17.0.2:2299!
 
 ### 3. SSH Username Log-Injection IP Spoofing

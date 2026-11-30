@@ -9,6 +9,14 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-11-29
+
+First production-ready general availability release of `spritz`, establishing the SemVer 1.0 stability contract for the CLI, `spritz.toml` schema, and machine-readable outputs (`status --json`, `status --prometheus`, and `--log-format json`). Includes all changes validated across `v1.0.0-rc.1` through `v1.0.0-rc.3`.
+
+### Changed
+- Replaced the unmaintained `humantime` crate (`RUSTSEC-2026-0542`) with a zero-dependency, overflow-safe human duration parser in `src/config.rs`, eliminating the last `cargo audit` warning.
+- Synced embedded `sshd` regexes in `benchmarks/security_compare.py` with `spritz.toml.example` and refreshed `benchmarks/SECURITY_COMPARISON.md` and `README.md` for `v1.0.0` GA.
+
 ## [1.0.0-rc.3] - 2026-11-29
 
 ### Fixed
@@ -105,7 +113,10 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.1...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.3...v1.0.0
+[1.0.0-rc.3]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.2...v1.0.0-rc.3
+[1.0.0-rc.2]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/rescue-cats/spritz/compare/v0.4.2...v1.0.0-rc.1
 [0.4.2]: https://github.com/rescue-cats/spritz/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/rescue-cats/spritz/compare/v0.4.0...v0.4.1

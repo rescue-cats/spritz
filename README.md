@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/rescue-cats/spritz/actions/workflows/ci.yml"><img src="https://github.com/rescue-cats/spritz/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/rescue-cats/spritz/actions/workflows/release.yml"><img src="https://github.com/rescue-cats/spritz/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
-  <a href="https://github.com/rescue-cats/spritz/releases"><img src="https://img.shields.io/github/v/release/rescue-cats/spritz?include_prereleases" alt="Release Version" /></a>
+  <a href="https://github.com/rescue-cats/spritz/releases"><img src="https://img.shields.io/github/v/release/rescue-cats/spritz" alt="Release Version" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
