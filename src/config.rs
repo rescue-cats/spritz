@@ -531,12 +531,105 @@ fn load_jails_dir(
 }
 
 pub fn parse_duration_nonzero(s: &str, field: &str) -> Result<Duration, String> {
-    let d = humantime::parse_duration(s.trim())
+    let d = parse_human_duration(s.trim())
         .map_err(|e| format!("invalid duration for {field} ('{s}'): {e}"))?;
     if d.as_secs() == 0 {
         return Err(format!("{field} must be at least 1s (got '{s}')"));
     }
     Ok(d)
+}
+
+/// Zero-dependency human duration parser compatible with `humantime` syntax
+/// (e.g. `"30s"`, `"10m"`, `"1h30m"`, `"24h"`, `"7d"`, `"1w 2d"`, `"1y"`).
+fn parse_human_duration(input: &str) -> Result<Duration, String> {
+    if input.is_empty() {
+        return Err("empty duration string".into());
+    }
+
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut total_secs: u64 = 0;
+    let mut total_nanos: u32 = 0;
+    let mut parsed_any = false;
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+
+        let num_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == num_start {
+            return Err(format!("expected number at '{}'", &input[pos..]));
+        }
+        let value: u64 = input[num_start..pos]
+            .parse()
+            .map_err(|_| format!("duration value overflow at '{}'", &input[num_start..pos]))?;
+
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+
+        let unit_start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_digit() && !bytes[pos].is_ascii_whitespace()
+        {
+            pos += 1;
+        }
+        if pos == unit_start {
+            return Err(format!(
+                "missing duration unit after '{}'",
+                &input[num_start..unit_start].trim()
+            ));
+        }
+        let unit = &input[unit_start..pos];
+
+        let (add_secs, add_nanos): (u64, u32) = match unit {
+            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => {
+                (value / 1_000_000_000, (value % 1_000_000_000) as u32)
+            }
+            "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => {
+                (value / 1_000_000, ((value % 1_000_000) * 1_000) as u32)
+            }
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
+                (value / 1_000, ((value % 1_000) * 1_000_000) as u32)
+            }
+            "s" | "sec" | "secs" | "second" | "seconds" => (value, 0),
+            "m" | "min" | "mins" | "minute" | "minutes" => {
+                (value.checked_mul(60).ok_or("duration overflow")?, 0)
+            }
+            "h" | "hr" | "hrs" | "hour" | "hours" => {
+                (value.checked_mul(3_600).ok_or("duration overflow")?, 0)
+            }
+            "d" | "day" | "days" => (value.checked_mul(86_400).ok_or("duration overflow")?, 0),
+            "w" | "week" | "weeks" => (value.checked_mul(604_800).ok_or("duration overflow")?, 0),
+            "M" | "month" | "months" => {
+                (value.checked_mul(2_630_016).ok_or("duration overflow")?, 0)
+            }
+            "y" | "yr" | "yrs" | "year" | "years" => {
+                (value.checked_mul(31_557_600).ok_or("duration overflow")?, 0)
+            }
+            _ => return Err(format!("unknown duration unit '{unit}'")),
+        };
+
+        let carry_secs = u64::from((total_nanos + add_nanos) / 1_000_000_000);
+        total_nanos = (total_nanos + add_nanos) % 1_000_000_000;
+        total_secs = total_secs
+            .checked_add(add_secs)
+            .and_then(|s| s.checked_add(carry_secs))
+            .ok_or("duration overflow")?;
+        parsed_any = true;
+    }
+
+    if !parsed_any {
+        return Err("empty duration string".into());
+    }
+
+    Ok(Duration::new(total_secs, total_nanos))
 }
 
 fn parse_opt_duration(
@@ -1202,5 +1295,55 @@ fail_regexes = ['^<HOST> bad$']
             "[global]\njails_dir = \"/nonexistent/spritz/jails.d\"\n[jails.a]\nlog_path = \"/tmp/a\"\nfail_regexes = ['^<HOST>$']\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn parses_human_durations_and_rejects_invalid() {
+        let cases = [
+            ("1s", Duration::from_secs(1)),
+            ("30sec", Duration::from_secs(30)),
+            ("10m", Duration::from_secs(600)),
+            ("1h", Duration::from_secs(3600)),
+            ("1h30m", Duration::from_secs(5400)),
+            ("1h 30m 15s", Duration::from_secs(5415)),
+            ("24h", Duration::from_secs(86_400)),
+            ("7d", Duration::from_secs(7 * 86_400)),
+            ("1w 2days", Duration::from_secs(9 * 86_400)),
+            ("1M", Duration::from_secs(2_630_016)),
+            ("1y", Duration::from_secs(31_557_600)),
+            ("1500ms", Duration::new(1, 500_000_000)),
+            ("1s 500µs", Duration::new(1, 500_000)),
+            ("  2 hours 5 mins  ", Duration::from_secs(7500)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                parse_duration_nonzero(input, "test").unwrap(),
+                expected,
+                "failed to parse '{input}'"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "0s",
+            "500ms",
+            "999999us",
+            "-10s",
+            "60",
+            "s",
+            "10x",
+            "1h 20",
+            "1h foo",
+            "🔥",
+            "10🔥",
+            "99999999999999999999s",
+            "999999999999999999y",
+        ] {
+            assert!(
+                parse_duration_nonzero(bad, "test").is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
     }
 }
