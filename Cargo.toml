@@ -1,6 +1,6 @@
 [package]
 name = "spritz"
-version = "1.0.0-rc.3"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.91"
 description = "Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux nftables timeout sets — zero database, zero timers, lockout-proof."
