@@ -9,6 +9,14 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+### Added
+- `spritz test --unmatched` flag to stream input lines that did not match any selected jail, plus per-IP hit counts sorted by frequency descending and a `>= max_retries` threshold indicator.
+- Default `[jails.sshd]` patterns in `spritz.toml.example` for OpenSSH `Unable to negotiate ... [preauth]` and `Timeout before authentication for connection from ...` abuse.
+- Pre-reload config validation (`ExecReload=/usr/local/bin/spritz check -c /etc/spritz/spritz.toml`) before `kill -HUP` in `contrib/spritz.service` (rewritten to `/usr/bin/spritz` in `.deb` packages) so `systemctl reload spritz` fails loudly on invalid configs.
+
+### Changed
+- `spritz status` human-readable table now formats multi-day durations in days (e.g. `30d`, `29d23h45m19s`) and labels counter columns `DROPPED PKTS` / `DROPPED BYTES` (`--json` and `--prometheus` outputs are unchanged).
+
 ## [1.0.0-rc.1] - 2026-11-29
 
 ### Added
