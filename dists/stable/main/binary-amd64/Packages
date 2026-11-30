@@ -1,5 +1,26 @@
 Package: spritz
 Architecture: amd64
+Version: 1.0.0
+Priority: optional
+Section: net
+Maintainer: rescue-cats <https://github.com/rescue-cats/spritz>
+Installed-Size: 3520
+Depends: nftables
+Recommends: systemd
+Filename: pool/main/s/spritz/spritz_1.0.0_amd64.deb
+Size: 1158402
+MD5sum: 13f86fc2a13d3917a560e25bf497b14c
+SHA1: 0ac2793e29fa662648a9ef36b274f0723101d12e
+SHA256: a2f02da24a637ecdb5ee4614734ad0c6a38a8f3d912c8495073ddf8a8d55d658
+SHA512: ea8e90de122ab7cd10660564897fc7fb080a720bbde204047349e33aee56102f6b2ebaaca0a2d89b56c21c854ebe1a669f82fb06026b798921dd412bf8855b29
+Homepage: https://github.com/rescue-cats/spritz
+Description: Lightweight Fail2Ban replacement using Linux nftables timeout sets
+ spritz tails log files and systemd-journald with linear-time Rust regexes
+ and offloads ban expiration to kernel nftables timeout sets. Zero database,
+ zero userspace unban timers, and lockout-proof by default.
+
+Package: spritz
+Architecture: amd64
 Version: 1.0.0~rc.1
 Priority: optional
 Section: net
