@@ -54,7 +54,8 @@ docker run --rm \
       --binary /work/spritz \
       --out-dir /tmp/debs
 
-    DEB_FILE="/tmp/debs/spritz_${CARGO_VER}_${DEB_ARCH}.deb"
+    DEB_VER="${CARGO_VER/-/\~}"
+    DEB_FILE="/tmp/debs/spritz_${DEB_VER}_${DEB_ARCH}.deb"
     DEB_INFO="$(dpkg-deb -I "${DEB_FILE}")"
     DEB_FILES="$(dpkg-deb -c "${DEB_FILE}")"
     grep -Fq "Package: spritz" <<< "${DEB_INFO}"
