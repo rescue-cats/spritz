@@ -583,7 +583,7 @@ fn parse_human_duration(input: &str) -> Result<Duration, String> {
         if pos == unit_start {
             return Err(format!(
                 "missing duration unit after '{}'",
-                &input[num_start..unit_start].trim()
+                input[num_start..unit_start].trim()
             ));
         }
         let unit = &input[unit_start..pos];

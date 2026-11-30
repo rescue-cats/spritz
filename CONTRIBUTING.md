@@ -16,7 +16,7 @@ Thank you for your interest in contributing to `spritz`!
 ### Prerequisites
 
 - Docker (with Linux kernel `nftables` support for live E2E tests)
-- Rust stable toolchain (`>= 1.91`, optional locally for `cargo fmt` and `cargo clippy`)
+- Rust stable toolchain (`>= 1.100.1`, pinned via `rust-toolchain.toml`, optional locally for `cargo fmt` and `cargo clippy`)
 
 ### Running Checks
 
