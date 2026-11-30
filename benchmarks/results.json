@@ -1,9 +1,9 @@
 {
-  "generated_at_utc": "2026-11-30T02:11:03Z",
+  "generated_at_utc": "2026-11-30T11:09:49Z",
   "environment": {
-    "kernel": "7.0.0-1018-aws",
+    "kernel": "7.0.0-1020-azure",
     "arch": "x86_64",
-    "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
     "cpu_cores": 4,
     "docker_version": "29.4.2",
     "container_base": "debian:bookworm-slim"
@@ -11,51 +11,51 @@
   "spritz": {
     "target": "spritz",
     "meta": {
-      "tool_version": "spritz 1.0.0-rc.3",
+      "tool_version": "spritz 1.0.1",
       "nft_version": "nftables v1.0.6 (Lester Gooch #5)",
-      "binary_bytes": 3495176,
-      "runtime_image_bytes": 6608129
+      "binary_bytes": 3492744,
+      "runtime_image_bytes": 6606871
     },
     "startup_and_idle": {
       "cold_startup_ms_runs": [
-        13.87,
-        12.24,
-        21.16,
-        18.19,
-        14.36
+        12.04,
+        12.43,
+        12.9,
+        11.25,
+        12.19
       ],
-      "cold_startup_ms_median": 14.36,
-      "cold_startup_ms_min": 12.24,
+      "cold_startup_ms_median": 12.19,
+      "cold_startup_ms_min": 11.25,
       "idle_memory": {
-        "rss_kib": 3404,
-        "hwm_kib": 3404,
-        "pss_kib": 3396,
+        "rss_kib": 3428,
+        "hwm_kib": 3444,
+        "pss_kib": 3420,
         "threads": 4
       }
     },
     "single_ip_latency": {
       "trials": 20,
-      "min_ms": 7.83,
-      "p50_ms": 11.84,
-      "mean_ms": 11.79,
-      "p95_ms": 15.86,
-      "max_ms": 17.88
+      "min_ms": 5.81,
+      "p50_ms": 10.92,
+      "mean_ms": 10.45,
+      "p95_ms": 11.99,
+      "max_ms": 12.78
     },
     "noise_throughput_100k": {
       "lines": 100000,
       "payload_mb": 10.11,
-      "wall_secs": 0.0222,
-      "lines_per_sec": 4507036.6,
+      "wall_secs": 0.0241,
+      "lines_per_sec": 4157156.8,
       "memory": {
-        "rss_kib": 3812,
-        "hwm_kib": 3812,
-        "pss_kib": 3804,
+        "rss_kib": 3844,
+        "hwm_kib": 3844,
+        "pss_kib": 3836,
         "threads": 4
       },
       "cpu": {
-        "self_cpu_ms": 10.0,
+        "self_cpu_ms": 20.0,
         "child_cpu_ms": 0.0,
-        "total_cpu_ms": 10.0
+        "total_cpu_ms": 20.0
       }
     },
     "attack_burst_200": {
@@ -63,12 +63,12 @@
       "bans_triggered": 200,
       "unique_scanners_tracked": 5000,
       "noise_lines": 10000,
-      "wall_secs": 0.0242,
-      "bans_per_sec": 8253.7,
+      "wall_secs": 0.0183,
+      "bans_per_sec": 10917.0,
       "memory": {
-        "rss_kib": 4732,
-        "hwm_kib": 4732,
-        "pss_kib": 4724,
+        "rss_kib": 4712,
+        "hwm_kib": 4712,
+        "pss_kib": 4704,
         "threads": 4
       },
       "cpu": {
@@ -76,38 +76,38 @@
         "child_cpu_ms": 0.0,
         "total_cpu_ms": 10.0
       },
-      "cli_status_ms_median": 4.46,
-      "cli_status_ms_min": 4.41
+      "cli_status_ms_median": 6.26,
+      "cli_status_ms_min": 6.09
     },
     "spoofed_ip_flood_50k": {
       "unique_ips": 50000,
-      "wall_secs": 0.0614,
-      "ips_per_sec": 814541.5,
+      "wall_secs": 0.0765,
+      "ips_per_sec": 653420.3,
       "memory": {
-        "rss_kib": 9156,
-        "hwm_kib": 9664,
-        "pss_kib": 9148,
+        "rss_kib": 9164,
+        "hwm_kib": 9800,
+        "pss_kib": 9156,
         "threads": 4
       },
       "cpu": {
-        "self_cpu_ms": 50.0,
+        "self_cpu_ms": 70.0,
         "child_cpu_ms": 0.0,
-        "total_cpu_ms": 50.0
+        "total_cpu_ms": 70.0
       }
     },
     "ban_expiration_100": {
       "bans_expired": 100,
       "configured_ban_time_secs": 5,
-      "drain_wall_secs": 5.023,
+      "drain_wall_secs": 5.025,
       "expiration_cpu": {
         "self_cpu_ms": 0.0,
         "child_cpu_ms": 0.0,
         "total_cpu_ms": 0.0
       },
       "post_expiry_memory": {
-        "rss_kib": 3656,
-        "hwm_kib": 3656,
-        "pss_kib": 3648,
+        "rss_kib": 3588,
+        "hwm_kib": 3588,
+        "pss_kib": 3580,
         "threads": 4
       }
     },
@@ -115,12 +115,12 @@
       "total_lines": 100000,
       "matched_lines": 10000,
       "runs_secs": [
-        0.0295,
-        0.0292,
-        0.0285
+        0.038,
+        0.038,
+        0.0381
       ],
-      "median_secs": 0.0292,
-      "lines_per_sec": 3424657.5
+      "median_secs": 0.038,
+      "lines_per_sec": 2631578.9
     }
   },
   "fail2ban": {
@@ -129,48 +129,48 @@
       "tool_version": "Fail2Ban v1.0.2 (Python 3.11.2)",
       "nft_version": "nftables v1.0.6 (Lester Gooch #5)",
       "installed_pkg_bytes": 23949312,
-      "runtime_image_bytes": 45480508
+      "runtime_image_bytes": 45480606
     },
     "startup_and_idle": {
       "cold_startup_ms_runs": [
-        183.23,
-        185.24,
-        187.82,
-        184.54,
-        185.17
+        218.13,
+        218.2,
+        218.79,
+        217.9,
+        219.04
       ],
-      "cold_startup_ms_median": 185.17,
-      "cold_startup_ms_min": 183.23,
+      "cold_startup_ms_median": 218.2,
+      "cold_startup_ms_min": 217.9,
       "idle_memory": {
-        "rss_kib": 18128,
-        "hwm_kib": 18128,
-        "pss_kib": 15384,
+        "rss_kib": 18084,
+        "hwm_kib": 18084,
+        "pss_kib": 15454,
         "threads": 5
       }
     },
     "single_ip_latency": {
       "trials": 20,
-      "min_ms": 152.81,
-      "p50_ms": 153.59,
-      "mean_ms": 166.23,
-      "p95_ms": 155.53,
-      "max_ms": 402.89
+      "min_ms": 154.12,
+      "p50_ms": 155.66,
+      "mean_ms": 168.19,
+      "p95_ms": 157.74,
+      "max_ms": 402.7
     },
     "noise_throughput_100k": {
       "lines": 100000,
       "payload_mb": 10.11,
-      "wall_secs": 1.869,
-      "lines_per_sec": 53503.7,
+      "wall_secs": 1.428,
+      "lines_per_sec": 70027.3,
       "memory": {
-        "rss_kib": 19836,
-        "hwm_kib": 19836,
-        "pss_kib": 17088,
+        "rss_kib": 19860,
+        "hwm_kib": 19860,
+        "pss_kib": 17010,
         "threads": 5
       },
       "cpu": {
-        "self_cpu_ms": 1060.0,
+        "self_cpu_ms": 1430.0,
         "child_cpu_ms": 0.0,
-        "total_cpu_ms": 1060.0
+        "total_cpu_ms": 1430.0
       }
     },
     "attack_burst_200": {
@@ -178,51 +178,51 @@
       "bans_triggered": 200,
       "unique_scanners_tracked": 5000,
       "noise_lines": 10000,
-      "wall_secs": 1.0793,
-      "bans_per_sec": 185.3,
+      "wall_secs": 1.3888,
+      "bans_per_sec": 144.0,
       "memory": {
-        "rss_kib": 26920,
-        "hwm_kib": 26920,
-        "pss_kib": 24092,
+        "rss_kib": 26856,
+        "hwm_kib": 26856,
+        "pss_kib": 24026,
         "threads": 5
       },
       "cpu": {
-        "self_cpu_ms": 630.0,
-        "child_cpu_ms": 530.0,
-        "total_cpu_ms": 1160.0
+        "self_cpu_ms": 950.0,
+        "child_cpu_ms": 800.0,
+        "total_cpu_ms": 1750.0
       },
-      "cli_status_ms_median": 40.48,
-      "cli_status_ms_min": 39.99
+      "cli_status_ms_median": 53.3,
+      "cli_status_ms_min": 51.9
     },
     "spoofed_ip_flood_50k": {
       "unique_ips": 50000,
-      "wall_secs": 3.3756,
-      "ips_per_sec": 14812.3,
+      "wall_secs": 2.4424,
+      "ips_per_sec": 20471.7,
       "memory": {
-        "rss_kib": 73444,
-        "hwm_kib": 73444,
-        "pss_kib": 70618,
+        "rss_kib": 73088,
+        "hwm_kib": 73088,
+        "pss_kib": 70314,
         "threads": 5
       },
       "cpu": {
-        "self_cpu_ms": 3400.0,
+        "self_cpu_ms": 2460.0,
         "child_cpu_ms": 10.0,
-        "total_cpu_ms": 3410.0
+        "total_cpu_ms": 2470.0
       }
     },
     "ban_expiration_100": {
       "bans_expired": 100,
       "configured_ban_time_secs": 5,
-      "drain_wall_secs": 5.08,
+      "drain_wall_secs": 5.084,
       "expiration_cpu": {
-        "self_cpu_ms": 100.0,
-        "child_cpu_ms": 260.0,
-        "total_cpu_ms": 360.0
+        "self_cpu_ms": 160.0,
+        "child_cpu_ms": 380.0,
+        "total_cpu_ms": 540.0
       },
       "post_expiry_memory": {
-        "rss_kib": 20352,
-        "hwm_kib": 20352,
-        "pss_kib": 17526,
+        "rss_kib": 20236,
+        "hwm_kib": 20236,
+        "pss_kib": 17374,
         "threads": 5
       }
     },
@@ -230,12 +230,12 @@
       "total_lines": 100000,
       "matched_lines": 10000,
       "runs_secs": [
-        1.3185,
-        1.3085,
-        1.3001
+        1.7394,
+        1.6846,
+        1.7016
       ],
-      "median_secs": 1.3085,
-      "lines_per_sec": 76423.4
+      "median_secs": 1.7016,
+      "lines_per_sec": 58768.2
     }
   }
 }
