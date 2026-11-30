@@ -9,6 +9,14 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-11-30
+
+### Fixed
+- Resolved Rust 1.100 Clippy `clippy::useless_borrows_in_formatting` error in `src/config.rs` and removed redundant `package.homepage` warning in `Cargo.toml`.
+
+### Changed
+- Pinned the Rust toolchain to `1.100.1` across `rust-toolchain.toml`, `Dockerfile`, `.github/workflows/ci.yml`, `Cargo.toml` (`rust-version = "1.100.1"`), and `CONTRIBUTING.md`.
+
 ## [1.0.0] - 2026-11-29
 
 First production-ready general availability release of `spritz`, establishing the SemVer 1.0 stability contract for the CLI, `spritz.toml` schema, and machine-readable outputs (`status --json`, `status --prometheus`, and `--log-format json`). Includes all changes validated across `v1.0.0-rc.1` through `v1.0.0-rc.3`.
@@ -113,7 +121,8 @@ First production-ready general availability release of `spritz`, establishing th
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/rescue-cats/spritz/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.3...v1.0.0
 [1.0.0-rc.3]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.2...v1.0.0-rc.3
 [1.0.0-rc.2]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.1...v1.0.0-rc.2

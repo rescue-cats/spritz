@@ -1,17 +1,18 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes"
 
+WORKDIR /src
+
+COPY rust-toolchain.toml ./
 RUN MUSL_TARGET="$(uname -m)-unknown-linux-musl" \
     && rustup target add "${MUSL_TARGET}" \
     && echo "${MUSL_TARGET}" > /tmp/musl-target
-
-WORKDIR /src
 
 # Cache dependency compilation first
 COPY Cargo.toml Cargo.lock ./
@@ -36,11 +37,7 @@ COPY spritz.toml.example ./spritz.toml.example
 RUN cargo test --release --locked --target "$(cat /tmp/musl-target)"
 
 # Cross-compilation stage: builds fully static Linux musl release binaries (x86_64 & aarch64)
-FROM rust:1-bookworm AS cross-builder
-
-RUN rustup target add \
-        x86_64-unknown-linux-musl \
-        aarch64-unknown-linux-musl
+FROM rust:1.100-bookworm AS cross-builder
 
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
@@ -48,6 +45,11 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes"
 
 WORKDIR /src
+
+COPY rust-toolchain.toml ./
+RUN rustup target add \
+        x86_64-unknown-linux-musl \
+        aarch64-unknown-linux-musl
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
