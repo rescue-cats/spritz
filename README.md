@@ -79,7 +79,7 @@ spritz ban 203.0.113.42 -t 1h -r manual                              # Manual IP
 spritz unban 203.0.113.42                                            # Remove a ban
 spritz flush                                                         # Clear active bans
 spritz teardown                                                      # Remove table inet spritz
-spritz test -c /etc/spritz/spritz.toml [--strict] /var/log/auth.log  # Offline regex test (or '-' stdin)
+spritz test -c /etc/spritz/spritz.toml [--strict] [--unmatched] /var/log/auth.log  # Offline regex test (or '-' stdin)
 ```
 
 ## Build & Test (Docker)

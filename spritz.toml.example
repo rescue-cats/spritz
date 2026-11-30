@@ -130,6 +130,8 @@ fail_regexes = [
     'Connection closed by (?:authenticating|invalid) user .+ <HOST> port \d+(?: \[preauth\])?$',
     'Disconnected from (?:authenticating|invalid) user .+ <HOST> port \d+(?: \[preauth\])?$',
     'maximum authentication attempts exceeded for (?:invalid user )?.+ from <HOST> port \d+ ssh2 \[preauth\]$',
+    'Unable to negotiate with <HOST> port \d+: [^\[\]]+ \[preauth\]$',
+    'Timeout before authentication for connection from <HOST> to [^\s,]+, pid = \d+$',
 ]
 
 # Optional: lines matching any `ignore_regexes` pattern are skipped by this jail.

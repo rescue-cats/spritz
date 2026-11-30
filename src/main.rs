@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -160,6 +160,9 @@ enum Commands {
         /// Fail with non-zero exit code if advisory regex safety warnings are found
         #[arg(long)]
         strict: bool,
+        /// Print input lines that did not match any selected jail
+        #[arg(long)]
+        unmatched: bool,
         /// Path to log file, or '-' to read from stdin
         log_file: String,
     },
@@ -248,8 +251,8 @@ fn execute(cli: Cli) -> Result<(), String> {
             println!("Active bans: {}", status.bans.len());
             if !status.bans.is_empty() {
                 println!(
-                    "{:<38} {:<16} {:<10} {:<10} {:>10} {:>12}",
-                    "IP / PREFIX", "REASON", "EXPIRES", "TIMEOUT", "PACKETS", "BYTES"
+                    "{:<38} {:<16} {:<12} {:<12} {:>12} {:>13}",
+                    "IP / PREFIX", "REASON", "EXPIRES", "TIMEOUT", "DROPPED PKTS", "DROPPED BYTES"
                 );
                 for b in &status.bans {
                     let expires = b
@@ -262,7 +265,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                         .unwrap_or_else(|| "-".into());
                     let reason = b.comment.as_deref().unwrap_or("-");
                     println!(
-                        "{:<38} {:<16} {:<10} {:<10} {:>10} {:>12}",
+                        "{:<38} {:<16} {:<12} {:<12} {:>12} {:>13}",
                         b.ip, reason, expires, timeout, b.packets, b.bytes
                     );
                 }
@@ -359,12 +362,14 @@ fn execute(cli: Cli) -> Result<(), String> {
             jail,
             include_disabled,
             strict,
+            unmatched,
             log_file,
         } => run_test(
             &config,
             jail.as_deref(),
             include_disabled,
             strict,
+            unmatched,
             &log_file,
         ),
     }
@@ -432,6 +437,7 @@ fn run_test(
     jail_filter: Option<&str>,
     include_disabled: bool,
     strict: bool,
+    show_unmatched: bool,
     log_file: &str,
 ) -> Result<(), String> {
     let cfg = Config::from_file_with_options(config_path, include_disabled)?;
@@ -481,49 +487,77 @@ fn run_test(
     };
 
     let mut total_lines = 0usize;
+    let mut unmatched_lines = 0usize;
     let mut matched_counts = vec![0usize; selected.len()];
     let mut ignored_counts = vec![0usize; selected.len()];
-    let mut unique_ips: Vec<BTreeSet<IpKey>> = vec![BTreeSet::new(); selected.len()];
+    let mut unique_ips: Vec<BTreeMap<IpKey, usize>> = vec![BTreeMap::new(); selected.len()];
 
     let mut chunk = vec![0u8; READ_BUF_BYTES];
     let mut chunker = LineChunker::default();
-    let mut process_batch = |batch: &str| {
-        for line in batch.split('\n').filter(|s| !s.is_empty()) {
-            total_lines += 1;
-            for (idx, (jail, (matcher, scratch))) in selected.iter().zip(&mut matchers).enumerate()
-            {
-                if let Some(raw_ip) = matcher.match_line_with_scratch(line, scratch) {
-                    let key = IpKey::from_ip(raw_ip);
-                    if key.is_unbannable_special() || jail.ignore_ips.contains_key(key) {
-                        ignored_counts[idx] += 1;
-                    } else {
-                        matched_counts[idx] += 1;
-                        unique_ips[idx].insert(key);
+    {
+        let stdout = io::stdout();
+        let mut unmatched_out = show_unmatched.then(|| BufWriter::new(stdout.lock()));
+        let mut process_batch = |batch: &str| {
+            for line in batch.split('\n').filter(|s| !s.is_empty()) {
+                total_lines += 1;
+                let mut matched_any = false;
+                for (idx, (jail, (matcher, scratch))) in
+                    selected.iter().zip(&mut matchers).enumerate()
+                {
+                    if let Some(raw_ip) = matcher.match_line_with_scratch(line, scratch) {
+                        matched_any = true;
+                        let key = IpKey::from_ip(raw_ip);
+                        if key.is_unbannable_special() || jail.ignore_ips.contains_key(key) {
+                            ignored_counts[idx] += 1;
+                        } else {
+                            matched_counts[idx] += 1;
+                            *unique_ips[idx].entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if !matched_any {
+                    unmatched_lines += 1;
+                    if let Some(ref mut out) = unmatched_out {
+                        if unmatched_lines == 1 {
+                            let _ = writeln!(out, "Unmatched lines:");
+                        }
+                        let _ = writeln!(out, "  {line}");
                     }
                 }
             }
-        }
-    };
+        };
 
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => {
-                if let Some(batch) = chunker.flush_partial() {
-                    process_batch(&batch);
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    if let Some(batch) = chunker.flush_partial() {
+                        process_batch(&batch);
+                    }
+                    break;
                 }
-                break;
-            }
-            Ok(n) => {
-                if let Some(batch) = chunker.push_bytes(&chunk[..n]) {
-                    process_batch(&batch);
+                Ok(n) => {
+                    if let Some(batch) = chunker.push_bytes(&chunk[..n]) {
+                        process_batch(&batch);
+                    }
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("error reading input: {e}")),
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("error reading input: {e}")),
+        }
+
+        if let Some(ref mut out) = unmatched_out {
+            if unmatched_lines > 0 {
+                let _ = writeln!(out);
+            }
+            let _ = out.flush();
         }
     }
 
-    println!("Config OK ({} lines scanned)", total_lines);
+    if show_unmatched {
+        println!("Config OK ({total_lines} lines scanned, {unmatched_lines} unmatched)");
+    } else {
+        println!("Config OK ({total_lines} lines scanned)");
+    }
     for (idx, jail) in selected.iter().enumerate() {
         println!(
             "  jail={:<16} matches={:<6} ignored={:<6} unique_targets={}",
@@ -532,22 +566,58 @@ fn run_test(
             ignored_counts[idx],
             unique_ips[idx].len()
         );
-        for key in unique_ips[idx].iter().take(10) {
-            println!("    -> {key}");
+        let mut targets: Vec<(IpKey, usize)> =
+            unique_ips[idx].iter().map(|(&k, &v)| (k, v)).collect();
+        targets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (key, hits) in targets.iter().take(10) {
+            let unit = if *hits == 1 { "hit" } else { "hits" };
+            if *hits >= jail.max_retries {
+                println!("    -> {key} ({hits} {unit}, >= max_retries)");
+            } else {
+                println!("    -> {key} ({hits} {unit})");
+            }
         }
-        if unique_ips[idx].len() > 10 {
-            println!("    -> ... (+{} more)", unique_ips[idx].len() - 10);
+        if targets.len() > 10 {
+            println!("    -> ... (+{} more)", targets.len() - 10);
         }
     }
     Ok(())
 }
 
 fn format_secs(secs: u64) -> String {
-    if secs >= 3600 {
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let rem = secs % 86_400;
+        if rem == 0 {
+            format!("{days}d")
+        } else {
+            let hours = rem / 3600;
+            let mins = (rem % 3600) / 60;
+            let s = rem % 60;
+            format!("{days}d{hours}h{mins}m{s}s")
+        }
+    } else if secs >= 3600 {
         format!("{}h{}m{}s", secs / 3600, (secs % 3600) / 60, secs % 60)
     } else if secs >= 60 {
         format!("{}m{}s", secs / 60, secs % 60)
     } else {
         format!("{secs}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_seconds_minutes_hours_and_days() {
+        assert_eq!(format_secs(0), "0s");
+        assert_eq!(format_secs(45), "45s");
+        assert_eq!(format_secs(60), "1m0s");
+        assert_eq!(format_secs(3661), "1h1m1s");
+        assert_eq!(format_secs(86_400), "1d");
+        assert_eq!(format_secs(2_592_000), "30d");
+        assert_eq!(format_secs(2_591_119), "29d23h45m19s");
+        assert_eq!(format_secs(90_061), "1d1h1m1s");
     }
 }

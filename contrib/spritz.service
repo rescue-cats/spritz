@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 ExecStartPre=/usr/local/bin/spritz check -c /etc/spritz/spritz.toml
 ExecStart=/usr/local/bin/spritz run -c /etc/spritz/spritz.toml
+ExecReload=/usr/local/bin/spritz check -c /etc/spritz/spritz.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s

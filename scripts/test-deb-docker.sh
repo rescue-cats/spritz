@@ -89,9 +89,10 @@ docker run --rm \
     /usr/bin/spritz --version | grep -Fq "spritz ${CARGO_VER}"
     test -x /usr/sbin/nft
     grep -Fq "ExecStart=/usr/bin/spritz run -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
+    grep -Fq "ExecReload=/usr/bin/spritz check -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
     ! grep -Fq "/usr/local/bin/spritz" /lib/systemd/system/spritz.service
     test -d /etc/spritz/jails.d
-    /usr/bin/spritz check -c /etc/spritz/spritz.toml --include-disabled >/dev/null
+    /usr/bin/spritz check -c /etc/spritz/spritz.toml --include-disabled --strict >/dev/null
 
     # Verify conffile preservation on upgrade to a newer version
     echo "# user-custom-marker" >> /etc/spritz/spritz.toml
