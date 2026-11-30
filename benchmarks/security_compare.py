@@ -125,11 +125,14 @@ ignore_ips = []
 enabled = true
 log_path = "{LOG_PATH}"
 fail_regexes = [
-    'Failed (?:password|publickey) for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$',
-    'Invalid user .+ from <HOST> port \\d+$',
-    'Connection closed by (?:authenticating|invalid) user .+ <HOST> port \\d+(?: \\[preauth\\])?$',
-    'Disconnected from (?:authenticating|invalid) user .+ <HOST> port \\d+(?: \\[preauth\\])?$',
-    'maximum authentication attempts exceeded for (?:invalid user )?.+ from <HOST> port \\d+ ssh2 \\[preauth\\]$',
+    'Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \\d+ ssh2$',
+    'Invalid user .* from <HOST> port \\d+$',
+    'Connection closed by (?:authenticating|invalid) user .* <HOST> port \\d+(?: \\[preauth\\])?$',
+    'Disconnected from (?:authenticating|invalid) user .* <HOST> port \\d+(?: \\[preauth\\])?$',
+    'maximum authentication attempts exceeded for (?:invalid user )?.* from <HOST> port \\d+ ssh2 \\[preauth\\]$',
+    'Unable to negotiate with <HOST> port \\d+: [^\\[\\]]+ \\[preauth\\]$',
+    'Timeout before authentication for connection from <HOST> to [^\\s,]+, pid = \\d+$',
+    'banner exchange: Connection from <HOST> port \\d+: invalid format$',
 ]
 {extra_jails}
 """
