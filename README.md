@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://github.com/rescue-cats/spritz/actions/workflows/ci.yml"><img src="https://github.com/rescue-cats/spritz/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/rescue-cats/spritz/actions/workflows/release.yml"><img src="https://github.com/rescue-cats/spritz/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="https://github.com/rescue-cats/spritz/releases"><img src="https://img.shields.io/github/v/release/rescue-cats/spritz?include_prereleases" alt="Release Version" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
@@ -18,35 +19,47 @@
   Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux <code>nftables</code> timeout sets — zero database, zero timers, lockout-proof.
 </p>
 
-## Highlights
+```text
+$ sudo spritz status
+Table: inet spritz
+Ignored CIDRs: 6 IPv4, 3 IPv6
+Active bans: 3
+IP / PREFIX                            REASON           EXPIRES      TIMEOUT      DROPPED PKTS DROPPED BYTES
+198.51.100.77                          sshd             57m38s       1h0m0s                 14           840
+2001:db8:cafe:1234::/64                sshd             23h41m12s    1d                     63          4536
+203.0.113.42                           nginx-botsearch  29d23h1m4s   30d                   951         66044
+```
 
-- **Kernel-owned bans**: Active bans live in `nftables` O(1) timeout sets (`banned_v4` `/32`, `banned_v6` `/64`) with per-element and per-rule drop counters — no SQLite, no unban timers, no `tokio`, no C FFI.
-- **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop packets before `conntrack` (severing active TCP sessions and protecting containers), with loopback, link-local, `ignore_self` host IPs, `ignore_ips`, and `ignore_interfaces` enforced in both userspace and kernel `return` rules.
-- **Resilient & stateless**: Preserves active bans across restarts and `SIGHUP` reloads, auto-recovers `table inet spritz` if flushed externally, and offers opt-in zero-DB progressive ban escalation (`ban_time_multiplier`).
-- **Fast, safe log ingestion**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers and linear-time ReDoS-safe TOML regexes ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
+## Why `spritz`?
+
+- **Kernel-owned bans**: Active bans live directly in `nftables` O(1) timeout sets (`banned_v4` `/32`, `banned_v6` `/64`) with per-element and per-rule drop counters. Expiration happens inside the Linux kernel at **0 ms userspace CPU** — no SQLite, no unban timers, no `tokio`, no C FFI.
+- **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop traffic before `conntrack` (immediately severing established TCP sessions and protecting Docker/Podman/LXC containers), while enforcing loopback, link-local, `ignore_self` host interface IPs, `ignore_ips`, and `ignore_interfaces` in both userspace and kernel `return` rules.
+- **Resilient & stateless**: Active bans survive daemon restarts, package upgrades, and `SIGHUP` reloads without interruption; external `nft flush ruleset` is auto-recovered; opt-in zero-DB progressive ban escalation (`ban_time_multiplier`) scales repeat offenders automatically.
+- **Fast, safe log ingestion**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, and optional `jails_dir` drop-in files ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 
 ## Benchmarks (`spritz` vs `fail2ban`)
 
-Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` + `nftables` all-ports drop). Full methodology and raw data: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) · [`benchmarks/SECURITY_COMPARISON.md`](benchmarks/SECURITY_COMPARISON.md).
+Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` + `nftables` all-ports drop) with apples-to-apples single-pattern SSH rules. Full methodology and raw data: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) · [`benchmarks/SECURITY_COMPARISON.md`](benchmarks/SECURITY_COMPARISON.md).
 
 | Workload | `spritz` | `fail2ban` | Difference |
 |---|---:|---:|---|
-| Binary / package footprint | 3.28 MiB | 22.84 MiB | **7.0x smaller** |
-| Cold startup (median) | 14.03 ms | 188.87 ms | **13.5x faster** |
-| Idle RAM (`VmRSS`) | 3.28 MiB | 17.43 MiB | **5.3x less RAM** |
-| Single-IP ban latency (p50) | 11.13 ms | 153.42 ms | **13.8x faster** |
-| 100k noise log ingestion | 4,554,763 lines/s | 54,453 lines/s | **83.6x faster** |
-| 200-ban attack burst (wall / CPU) | 0.021s / 10 ms | 1.075s / 1,200 ms | **50.2x faster / 120x less CPU** |
-| 50k spoofed-IP flood (wall / peak RSS) | 0.068s / 9.30 MiB | 2.299s / 69.93 MiB | **33.8x faster / 7.5x less RAM** |
+| Binary / package footprint | 3.33 MiB | 22.84 MiB | **6.9x smaller** |
+| Minimal runtime Docker image | 6.30 MiB | 43.37 MiB | **6.9x smaller** |
+| Cold startup (median) | 15.32 ms | 190.66 ms | **12.4x faster** |
+| Idle RAM (`VmRSS`) | 3.26 MiB | 17.68 MiB | **5.4x less RAM** |
+| Single-IP ban latency (p50) | 11.84 ms | 154.12 ms | **13.0x faster** |
+| 100k noise log ingestion | 3.99M lines/s | 85.9k lines/s | **46.4x faster** |
+| 200-ban attack burst (wall / CPU) | 0.023s / 10 ms | 1.078s / 1,140 ms | **47.7x faster / 114x less CPU** |
+| 50k spoofed-IP flood (wall / peak RSS) | 0.060s / 9.48 MiB | 3.127s / 71.38 MiB | **52.3x faster / 7.5x less RAM** |
 | 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 370.0 ms | **Zero userspace CPU** |
-| Offline regex (100k lines, 10k matches) | 0.034s (2.99M lines/s) | 2.112s (47.4k lines/s) | **63.0x faster** |
+| Offline regex (100k lines, 10k matches) | 0.029s (3.44M lines/s) | 1.300s (76.9k lines/s) | **44.7x faster** |
 | Live 13-vector exploit suite | **13/13 protected** | **7/13 protected** | 5 vulnerable, 1 partial |
 
 ## Quick Start
 
 ### Debian / Ubuntu (APT)
 
-Install from the signed APT repository (`amd64` & `arm64`), or download a `.deb` directly from [Releases](https://github.com/rescue-cats/spritz/releases):
+Install from the GPG-signed APT repository (`amd64` & `arm64`), or download a `.deb` directly from [Releases](https://github.com/rescue-cats/spritz/releases):
 
 ```bash
 curl -fsSL https://rescue-cats.github.io/spritz/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/spritz.gpg
@@ -58,7 +71,7 @@ sudo systemctl enable --now spritz
 
 ### Static Binary (Any Linux + Systemd)
 
-Download a static `musl` binary from [Releases](https://github.com/rescue-cats/spritz/releases) (or build via `./scripts/build-docker.sh --extract`), then install with the hardened non-root unit ([`contrib/spritz.service`](contrib/spritz.service)):
+Download a static `musl` binary from [Releases](https://github.com/rescue-cats/spritz/releases) (or build via `./scripts/build-docker.sh --extract`), then install with the hardened non-root systemd unit ([`contrib/spritz.service`](contrib/spritz.service)):
 
 ```bash
 sudo install -m 0755 dist/spritz /usr/local/bin/spritz
@@ -69,17 +82,58 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now spritz
 ```
 
-## CLI
+## Configuration
+
+A single readable TOML file at `/etc/spritz/spritz.toml` (with optional `jails_dir = "/etc/spritz/jails.d"` drop-ins for per-service jails). See [`spritz.toml.example`](spritz.toml.example) for ready-to-use OpenSSH, Nginx, Caddy, and Postfix jails, and [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) for the full reference.
+
+```toml
+[global]
+ban_time = "1h"
+ban_time_multiplier = 2.0        # Progressive ban escalation (1h -> 2h -> 4h -> ...)
+ban_time_max = "24h"
+ignore_interfaces = ["wg0"]      # Optional trusted VPN / internal interfaces
+ignore_ips = ["10.0.0.0/8"]      # Loopback, link-local & host IPs are already ignored
+
+[jails.sshd]
+systemd_units = ["ssh.service", "sshd.service"]
+max_retries = 5
+find_time = "10m"
+fail_regexes = [
+    'Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
+    'Invalid user .* from <HOST> port \d+$',
+]
+```
+
+## Day-2 Operations & CLI
+
+Test regex changes offline against live logs, validate strict anti-spoofing rules, and reload without dropping active bans (`systemctl reload spritz` runs `spritz check` before signaling `SIGHUP`, so invalid configs fail safely):
 
 ```bash
-spritz check -c /etc/spritz/spritz.toml [--strict]                  # Validate config & regex safety
-spritz run -c /etc/spritz/spritz.toml [--dry-run] [--log-format json] # Run daemon (SIGHUP reloads)
-spritz status [--json | --prometheus]                                # Inspect bans & drop counters
-spritz ban 203.0.113.42 -t 1h -r manual                              # Manual IPv4 or IPv6 /64 ban
-spritz unban 203.0.113.42                                            # Remove a ban
-spritz flush                                                         # Clear active bans
-spritz teardown                                                      # Remove table inet spritz
-spritz test -c /etc/spritz/spritz.toml [--strict] [--unmatched] /var/log/auth.log  # Offline regex test (or '-' stdin)
+# Validate config and strict regex safety
+sudo spritz check -c /etc/spritz/spritz.toml --strict
+
+# Replay recent journald SSH logs offline and inspect unmatched lines
+sudo journalctl --since "2 hours ago" --output=cat -u ssh.service -u sshd.service \
+  | sudo spritz test -c /etc/spritz/spritz.toml -j sshd --strict --unmatched -
+
+# Reload live config without restarting or losing active bans
+sudo systemctl reload spritz
+
+# Inspect active bans, kernel TTLs, and dropped packet/byte counters
+sudo spritz status
+```
+
+All subcommands:
+
+```bash
+spritz check -c /etc/spritz/spritz.toml [--strict]                                   # Validate config & regex safety
+spritz test -c /etc/spritz/spritz.toml [--strict] [--unmatched] [-j <jail>] <file|-> # Offline regex & hit-count tester
+spritz run -c /etc/spritz/spritz.toml [--dry-run] [--log-format json]                # Run daemon (SIGHUP reloads)
+spritz status [--json | --prometheus]                                                # Inspect bans & drop counters
+spritz ban 203.0.113.42 -t 1h -r manual                                              # Manual IPv4 or IPv6 /64 ban
+spritz unban 203.0.113.42                                                            # Remove a ban
+spritz flush                                                                         # Clear active bans
+spritz teardown                                                                      # Remove table inet spritz
 ```
 
 ## Build & Test (Docker)
@@ -98,7 +152,8 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 
 ## Documentation & Stability
 
-- **Configuration & Operations**: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (full `spritz.toml` reference, IPv6 `/64`, `raw` prerouting, `SIGHUP`, Prometheus & JSON schemas)
+- **Configuration & Operations**: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (full `spritz.toml` reference, `jails_dir`, IPv6 `/64`, `raw` prerouting, `SIGHUP`, Prometheus & JSON schemas)
+- **Example Config**: [`spritz.toml.example`](spritz.toml.example) (every `[global]` and `[jails.<name>]` option documented inline)
 - **Changelog**: [`CHANGELOG.md`](CHANGELOG.md)
 - **Security Policy**: [`SECURITY.md`](SECURITY.md)
 - **Versioning**: `spritz` is distributed as a standalone binary. Starting with `v1.0.0`, SemVer covers the CLI, `spritz.toml` schema, and machine-readable outputs (`--json`, `--prometheus`, `--log-format json`); internal Rust modules in `src/lib.rs` are not a public library API.

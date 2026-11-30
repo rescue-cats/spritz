@@ -9,6 +9,15 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+### Fixed
+- Default `[jails.sshd]` regexes in `spritz.toml.example` now use greedy `.*` instead of `.+` for username captures so empty-username SSH probes (e.g. `Invalid user  from <HOST>`, `Connection closed by invalid user  <HOST>`) are caught without weakening log-injection spoofing protection.
+
+### Added
+- Default `[jails.sshd]` pattern in `spritz.toml.example` for `banner exchange: Connection from <HOST> port \d+: invalid format$` scanners.
+
+### Changed
+- Expanded `README.md` with live `spritz status` output preview, minimal TOML configuration example, Day-2 operations workflow, release badge, and updated `v1.0.0-rc.2` benchmark figures.
+
 ## [1.0.0-rc.2] - 2026-11-29
 
 ### Added
