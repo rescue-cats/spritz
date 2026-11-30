@@ -1,10 +1,13 @@
 [package]
 name = "spritz"
-version = "0.4.2"
+version = "1.0.0-rc.1"
 edition = "2021"
+rust-version = "1.91"
 description = "Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux nftables timeout sets — zero database, zero timers, lockout-proof."
 license = "MIT"
 readme = "README.md"
+homepage = "https://github.com/rescue-cats/spritz"
+documentation = "https://github.com/rescue-cats/spritz/blob/main/docs/CONFIGURATION.md"
 repository = "https://github.com/rescue-cats/spritz"
 keywords = ["fail2ban", "nftables", "firewall", "security", "intrusion-prevention"]
 categories = ["command-line-utilities", "network-programming"]

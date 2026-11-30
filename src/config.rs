@@ -1,12 +1,19 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::ip::IgnoreList;
+
+/// Safety cap for individual TOML configuration and `jails_dir` drop-in files (4 MiB).
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -18,14 +25,30 @@ pub enum LogFormat {
 
 pub const DEFAULT_NFT_BIN: &str = "/usr/sbin/nft";
 pub const DEFAULT_JOURNALCTL_BIN: &str = "/usr/bin/journalctl";
-pub const DEFAULT_TABLE_NAME: &str = "spritz";
+pub const DEFAULT_NFT_TABLE: &str = "spritz";
 pub const DEFAULT_FIND_TIME_SECS: u64 = 600;
 pub const DEFAULT_BAN_TIME_SECS: u64 = 3600;
 pub const DEFAULT_BAN_TIME_MAX_SECS: u64 = 86_400;
-pub const DEFAULT_BAN_TIME_WINDOW_SECS: u64 = 86_400;
+pub const DEFAULT_BAN_TIME_DECAY_SECS: u64 = 86_400;
 pub const DEFAULT_MAX_RETRIES: usize = 5;
 pub const DEFAULT_MAX_TRACKED_IPS: usize = 65_536;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 16_384;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,21 +59,29 @@ struct RawConfig {
     jails: BTreeMap<String, RawJail>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJailsDropIn {
+    #[serde(default)]
+    jails: BTreeMap<String, RawJail>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGlobal {
     nft_bin: Option<PathBuf>,
     journalctl_bin: Option<PathBuf>,
-    table_name: Option<String>,
+    nft_table: Option<String>,
+    jails_dir: Option<PathBuf>,
     find_time: Option<String>,
     ban_time: Option<String>,
     ban_time_multiplier: Option<f64>,
     ban_time_max: Option<String>,
-    ban_time_window: Option<String>,
+    ban_time_decay: Option<String>,
     max_retries: Option<usize>,
     max_tracked_ips: Option<usize>,
     max_line_bytes: Option<usize>,
-    include_default_ignores: Option<bool>,
+    ignore_defaults: Option<bool>,
     ignore_self: Option<bool>,
     ignore_self_refresh: Option<String>,
     log_format: Option<LogFormat>,
@@ -66,21 +97,19 @@ struct RawJail {
     #[serde(default = "default_true")]
     enabled: bool,
     log_path: Option<PathBuf>,
-    systemd_unit: Option<String>,
-    #[serde(default)]
-    systemd_units: Vec<String>,
+    systemd_units: Option<StringOrVec>,
     syslog_identifier: Option<String>,
     find_time: Option<String>,
     ban_time: Option<String>,
     ban_time_multiplier: Option<f64>,
     ban_time_max: Option<String>,
-    ban_time_window: Option<String>,
+    ban_time_decay: Option<String>,
     max_retries: Option<usize>,
     max_tracked_ips: Option<usize>,
     #[serde(default)]
-    fail_regex: Vec<String>,
+    fail_regexes: Vec<String>,
     #[serde(default)]
-    ignore_regex: Vec<String>,
+    ignore_regexes: Vec<String>,
     #[serde(default)]
     ignore_ips: Vec<String>,
 }
@@ -102,7 +131,7 @@ pub enum LogSourceKind {
 pub struct BanEscalation {
     pub multiplier: f64,
     pub max_ban_time: Duration,
-    pub window: Duration,
+    pub decay: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +143,8 @@ pub struct JailConfig {
     pub escalation: Option<BanEscalation>,
     pub max_retries: usize,
     pub max_tracked_ips: usize,
-    pub fail_regex: Vec<String>,
-    pub ignore_regex: Vec<String>,
+    pub fail_regexes: Vec<String>,
+    pub ignore_regexes: Vec<String>,
     pub raw_ignore_ips: Vec<String>,
     pub ignore_ips: IgnoreList,
 }
@@ -124,9 +153,10 @@ pub struct JailConfig {
 pub struct Config {
     pub nft_bin: PathBuf,
     pub journalctl_bin: PathBuf,
-    pub table_name: String,
+    pub nft_table: String,
+    pub jails_dir: Option<PathBuf>,
     pub max_line_bytes: usize,
-    pub include_default_ignores: bool,
+    pub ignore_defaults: bool,
     pub ignore_self: bool,
     pub ignore_self_refresh: Option<Duration>,
     pub log_format: LogFormat,
@@ -142,9 +172,10 @@ impl Config {
     }
 
     pub fn from_file_with_options(path: &Path, include_disabled: bool) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
-        Self::from_toml_str_with_options(&raw, include_disabled)
+        let raw = read_regular_toml_file(path, "config")?;
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let source_label = path.display().to_string();
+        Self::parse_toml_inner(&raw, base_dir, &source_label, include_disabled)
     }
 
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
@@ -152,6 +183,15 @@ impl Config {
     }
 
     pub fn from_toml_str_with_options(input: &str, include_disabled: bool) -> Result<Self, String> {
+        Self::parse_toml_inner(input, None, "main config", include_disabled)
+    }
+
+    fn parse_toml_inner(
+        input: &str,
+        base_dir: Option<&Path>,
+        main_source: &str,
+        include_disabled: bool,
+    ) -> Result<Self, String> {
         let parsed: RawConfig =
             toml::from_str(input).map_err(|e| format!("failed to parse TOML config: {e}"))?;
 
@@ -163,11 +203,29 @@ impl Config {
             .global
             .journalctl_bin
             .unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNALCTL_BIN));
-        let table_name = parsed
+        let nft_table = parsed
             .global
-            .table_name
-            .unwrap_or_else(|| DEFAULT_TABLE_NAME.to_string());
-        validate_nft_ident(&table_name, "global.table_name")?;
+            .nft_table
+            .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_string());
+        validate_nft_ident(&nft_table, "global.nft_table")?;
+
+        let jails_dir = match parsed.global.jails_dir {
+            Some(dir) => {
+                if dir.as_os_str().is_empty() {
+                    return Err("global.jails_dir cannot be empty".into());
+                }
+                let resolved = if dir.is_relative() {
+                    match base_dir {
+                        Some(base) => base.join(dir),
+                        None => dir,
+                    }
+                } else {
+                    dir
+                };
+                Some(resolved)
+            }
+            None => None,
+        };
 
         let default_find_time = parse_opt_duration(
             parsed.global.find_time.as_deref(),
@@ -187,8 +245,8 @@ impl Config {
             Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_max")?),
             None => None,
         };
-        let default_ban_window = match parsed.global.ban_time_window.as_deref() {
-            Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_window")?),
+        let default_ban_decay = match parsed.global.ban_time_decay.as_deref() {
+            Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_decay")?),
             None => None,
         };
         let default_max_retries = parsed.global.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
@@ -210,7 +268,7 @@ impl Config {
             return Err("global.max_line_bytes must be >= 64".into());
         }
 
-        let include_defaults = parsed.global.include_default_ignores.unwrap_or(true);
+        let ignore_defaults = parsed.global.ignore_defaults.unwrap_or(true);
         let ignore_self = parsed.global.ignore_self.unwrap_or(true);
         let ignore_self_refresh = match parsed.global.ignore_self_refresh.as_deref() {
             Some(s) => Some(parse_duration_nonzero(s, "global.ignore_self_refresh")?),
@@ -226,24 +284,29 @@ impl Config {
 
         let raw_global_ignore_ips = parsed.global.ignore_ips;
         let global_ignores =
-            IgnoreList::from_options(&raw_global_ignore_ips, include_defaults, ignore_self)?;
+            IgnoreList::from_options(&raw_global_ignore_ips, ignore_defaults, ignore_self)?;
+
+        let mut all_jails: BTreeMap<String, RawJail> = BTreeMap::new();
+        let mut jail_sources: BTreeMap<String, String> = BTreeMap::new();
+        for (name, raw_jail) in parsed.jails {
+            jail_sources.insert(name.clone(), main_source.to_string());
+            all_jails.insert(name, raw_jail);
+        }
+        if let Some(ref dir) = jails_dir {
+            load_jails_dir(dir, &mut all_jails, &mut jail_sources)?;
+        }
 
         let mut jails = Vec::new();
-        for (name, raw_jail) in parsed.jails {
+        for (name, raw_jail) in all_jails {
             if !include_disabled && !raw_jail.enabled {
                 continue;
             }
             validate_comment_safe(&name, "jail name")?;
 
-            if raw_jail.systemd_unit.is_some() && !raw_jail.systemd_units.is_empty() {
-                return Err(format!(
-                    "jail '{name}': specify either 'systemd_unit' or 'systemd_units', not both"
-                ));
-            }
-            let mut units = raw_jail.systemd_units;
-            if let Some(unit) = raw_jail.systemd_unit {
-                units.push(unit);
-            }
+            let mut units = raw_jail
+                .systemd_units
+                .map(StringOrVec::into_vec)
+                .unwrap_or_default();
             let has_journald = !units.is_empty() || raw_jail.syslog_identifier.is_some();
 
             let source = match (raw_jail.log_path, has_journald) {
@@ -264,19 +327,19 @@ impl Config {
                 }
                 (Some(_), true) => {
                     return Err(format!(
-                        "jail '{name}': specify either 'log_path' or journald selectors ('systemd_unit'/'systemd_units'/'syslog_identifier'), not both"
+                        "jail '{name}': specify either 'log_path' or journald selectors ('systemd_units'/'syslog_identifier'), not both"
                     ));
                 }
                 (None, false) => {
                     return Err(format!(
-                        "jail '{name}': must specify 'log_path' or a journald selector ('systemd_unit', 'systemd_units', or 'syslog_identifier')"
+                        "jail '{name}': must specify 'log_path' or a journald selector ('systemd_units' or 'syslog_identifier')"
                     ));
                 }
             };
 
-            if raw_jail.fail_regex.is_empty() {
+            if raw_jail.fail_regexes.is_empty() {
                 return Err(format!(
-                    "jail '{name}': must specify at least one pattern in 'fail_regex'"
+                    "jail '{name}': must specify at least one pattern in 'fail_regexes'"
                 ));
             }
 
@@ -304,12 +367,12 @@ impl Config {
                 )?),
                 None => default_ban_max,
             };
-            let jail_ban_window = match raw_jail.ban_time_window.as_deref() {
+            let jail_ban_decay = match raw_jail.ban_time_decay.as_deref() {
                 Some(s) => Some(parse_duration_nonzero(
                     s,
-                    &format!("jails.{name}.ban_time_window"),
+                    &format!("jails.{name}.ban_time_decay"),
                 )?),
-                None => default_ban_window,
+                None => default_ban_decay,
             };
             let escalation = match jail_multiplier {
                 Some(mult) if mult > 1.0 => {
@@ -323,12 +386,12 @@ impl Config {
                             ban_time.as_secs()
                         ));
                     }
-                    let window = jail_ban_window
-                        .unwrap_or_else(|| Duration::from_secs(DEFAULT_BAN_TIME_WINDOW_SECS));
+                    let decay = jail_ban_decay
+                        .unwrap_or_else(|| Duration::from_secs(DEFAULT_BAN_TIME_DECAY_SECS));
                     Some(BanEscalation {
                         multiplier: mult,
                         max_ban_time,
-                        window,
+                        decay,
                     })
                 }
                 _ => None,
@@ -356,8 +419,8 @@ impl Config {
                 escalation,
                 max_retries,
                 max_tracked_ips,
-                fail_regex: raw_jail.fail_regex,
-                ignore_regex: raw_jail.ignore_regex,
+                fail_regexes: raw_jail.fail_regexes,
+                ignore_regexes: raw_jail.ignore_regexes,
                 raw_ignore_ips: raw_jail.ignore_ips,
                 ignore_ips: jail_ignores,
             });
@@ -366,9 +429,10 @@ impl Config {
         Ok(Config {
             nft_bin,
             journalctl_bin,
-            table_name,
+            nft_table,
+            jails_dir,
             max_line_bytes,
-            include_default_ignores: include_defaults,
+            ignore_defaults,
             ignore_self,
             ignore_self_refresh,
             log_format,
@@ -378,6 +442,92 @@ impl Config {
             jails,
         })
     }
+}
+
+fn read_regular_toml_file(path: &Path, kind: &str) -> Result<String, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to read {kind} '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {kind} '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular {kind} '{}'",
+            path.display()
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {kind} '{}': {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "{kind} '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_CONFIG_FILE_BYTES
+        ));
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|e| format!("{kind} '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn load_jails_dir(
+    dir: &Path,
+    all_jails: &mut BTreeMap<String, RawJail>,
+    jail_sources: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let dir_meta = fs::metadata(dir)
+        .map_err(|e| format!("failed to read global.jails_dir '{}': {e}", dir.display()))?;
+    if !dir_meta.is_dir() {
+        return Err(format!(
+            "global.jails_dir '{}' is not a directory",
+            dir.display()
+        ));
+    }
+
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read global.jails_dir '{}': {e}", dir.display()))?;
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in '{}': {e}", dir.display()))?;
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !name_str.ends_with(".toml") {
+            continue;
+        }
+        files.push((name_str.to_string(), entry.path()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, path) in files {
+        let raw = read_regular_toml_file(&path, "jail drop-in")?;
+        let drop_in: RawJailsDropIn = toml::from_str(&raw)
+            .map_err(|e| format!("failed to parse jail drop-in '{}': {e}", path.display()))?;
+        let source_label = path.display().to_string();
+        for (jail_name, raw_jail) in drop_in.jails {
+            if let Some(prev_source) = jail_sources.get(&jail_name) {
+                return Err(format!(
+                    "duplicate jail '{jail_name}' defined in both '{prev_source}' and '{source_label}'"
+                ));
+            }
+            jail_sources.insert(jail_name.clone(), source_label.clone());
+            all_jails.insert(jail_name, raw_jail);
+        }
+    }
+
+    Ok(())
 }
 
 pub fn parse_duration_nonzero(s: &str, field: &str) -> Result<Duration, String> {
@@ -504,14 +654,16 @@ pub fn validate_interface_name(name: &str, field: &str) -> Result<(), String> {
 
 fn validate_unit_name(unit: &str, jail: &str) -> Result<(), String> {
     if unit.is_empty() || unit.len() > 128 || unit.starts_with('-') {
-        return Err(format!("jail '{jail}': invalid systemd_unit '{unit}'"));
+        return Err(format!(
+            "jail '{jail}': invalid systemd_units entry '{unit}'"
+        ));
     }
     if !unit
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
     {
         return Err(format!(
-            "jail '{jail}': invalid characters in systemd_unit '{unit}'"
+            "jail '{jail}': invalid characters in systemd_units entry '{unit}'"
         ));
     }
     Ok(())
@@ -546,18 +698,26 @@ ban_time = "30m"
 ignore_ips = ["10.0.0.0/8"]
 
 [jails.sshd]
-systemd_unit = "ssh.service"
-fail_regex = ['Failed password for .* from <HOST>']
+systemd_units = "ssh.service"
+fail_regexes = ['Failed password for .* from <HOST>']
 
 [jails.disabled_jail]
 enabled = false
 log_path = "/var/log/nope.log"
-fail_regex = ['bad <HOST>']
+fail_regexes = ['bad <HOST>']
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.table_name, "spritz");
+        assert_eq!(cfg.nft_table, "spritz");
+        assert!(cfg.ignore_defaults);
         assert_eq!(cfg.jails.len(), 1);
         assert_eq!(cfg.jails[0].name, "sshd");
+        assert_eq!(
+            cfg.jails[0].source,
+            LogSourceKind::Journald {
+                units: vec!["ssh.service".into()],
+                syslog_identifier: None,
+            }
+        );
         assert_eq!(cfg.jails[0].ban_time, Duration::from_secs(1800));
         assert_eq!(cfg.jails[0].find_time, Duration::from_secs(600));
         assert_eq!(cfg.jails[0].max_retries, 5);
@@ -568,8 +728,8 @@ fail_regex = ['bad <HOST>']
         let toml = r#"
 [jails.bad]
 log_path = "/var/log/a.log"
-systemd_unit = "ssh.service"
-fail_regex = ['from <HOST>']
+systemd_units = "ssh.service"
+fail_regexes = ['from <HOST>']
 "#;
         assert!(Config::from_toml_str(toml).is_err());
     }
@@ -580,12 +740,12 @@ fail_regex = ['from <HOST>']
 [jails.sshd]
 systemd_units = ["sshd.service", "ssh.service", "ssh.service"]
 syslog_identifier = "sshd"
-fail_regex = ['Failed password for .+ from <HOST> port \d+ ssh2$']
+fail_regexes = ['Failed password for .+ from <HOST> port \d+ ssh2$']
 
 [jails.ident_only]
 enabled = false
 syslog_identifier = "dropbear"
-fail_regex = ['Bad password attempt for .+ from <HOST>:\d+$']
+fail_regexes = ['Bad password attempt for .+ from <HOST>:\d+$']
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
         assert_eq!(cfg.jails.len(), 1);
@@ -610,25 +770,31 @@ fail_regex = ['Bad password attempt for .+ from <HOST>:\d+$']
 
     #[test]
     fn rejects_conflicting_or_malicious_journald_selectors() {
-        let both_units = r#"
+        let empty_unit = r#"
+[jails.bad]
+systemd_units = ""
+fail_regexes = ['from <HOST>$']
+"#;
+        assert!(Config::from_toml_str(empty_unit).is_err());
+
+        let legacy_key = r#"
 [jails.bad]
 systemd_unit = "ssh.service"
-systemd_units = ["sshd.service"]
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#;
-        assert!(Config::from_toml_str(both_units).is_err());
+        assert!(Config::from_toml_str(legacy_key).is_err());
 
         let file_and_ident = r#"
 [jails.bad]
 log_path = "/var/log/auth.log"
 syslog_identifier = "sshd"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#;
         assert!(Config::from_toml_str(file_and_ident).is_err());
 
         for bad_ident in ["--unit=foo", "sshd; id", "sshd $(whoami)", ""] {
             let toml = format!(
-                "[jails.bad]\nsyslog_identifier = \"{bad_ident}\"\nfail_regex = ['from <HOST>$']\n"
+                "[jails.bad]\nsyslog_identifier = \"{bad_ident}\"\nfail_regexes = ['from <HOST>$']\n"
             );
             assert!(
                 Config::from_toml_str(&toml).is_err(),
@@ -644,23 +810,23 @@ fail_regex = ['from <HOST>$']
 ban_time = "10m"
 ban_time_multiplier = 2.0
 ban_time_max = "2h"
-ban_time_window = "12h"
+ban_time_decay = "12h"
 
 [jails.inherits]
 log_path = "/tmp/a.log"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 
 [jails.disabled_escalation]
 log_path = "/tmp/b.log"
 ban_time_multiplier = 1.0
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 
 [jails.custom]
 log_path = "/tmp/c.log"
 ban_time = "5m"
 ban_time_multiplier = 3.0
 ban_time_max = "1h"
-fail_regex = ['from <HOST>$']
+fail_regexes = ['from <HOST>$']
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
         let by_name = |n: &str| cfg.jails.iter().find(|j| j.name == n).unwrap();
@@ -668,22 +834,372 @@ fail_regex = ['from <HOST>$']
         let inh = by_name("inherits").escalation.unwrap();
         assert_eq!(inh.multiplier, 2.0);
         assert_eq!(inh.max_ban_time, Duration::from_secs(7200));
-        assert_eq!(inh.window, Duration::from_secs(43200));
+        assert_eq!(inh.decay, Duration::from_secs(43200));
 
         assert!(by_name("disabled_escalation").escalation.is_none());
 
         let cust = by_name("custom").escalation.unwrap();
         assert_eq!(cust.multiplier, 3.0);
         assert_eq!(cust.max_ban_time, Duration::from_secs(3600));
-        assert_eq!(cust.window, Duration::from_secs(43200));
+        assert_eq!(cust.decay, Duration::from_secs(43200));
 
         // Rejects multiplier < 1.0 or ban_time_max < ban_time
         assert!(Config::from_toml_str(
-            "[global]\nban_time_multiplier = 0.5\n[jails.a]\nlog_path = \"/tmp/a\"\nfail_regex = ['from <HOST>$']\n"
+            "[global]\nban_time_multiplier = 0.5\n[jails.a]\nlog_path = \"/tmp/a\"\nfail_regexes = ['from <HOST>$']\n"
         )
         .is_err());
         assert!(Config::from_toml_str(
-            "[jails.a]\nlog_path = \"/tmp/a\"\nban_time = \"1h\"\nban_time_multiplier = 2.0\nban_time_max = \"10m\"\nfail_regex = ['from <HOST>$']\n"
+            "[jails.a]\nlog_path = \"/tmp/a\"\nban_time = \"1h\"\nban_time_multiplier = 2.0\nban_time_max = \"10m\"\nfail_regexes = ['from <HOST>$']\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_all_global_and_jail_options_and_false_toggles() {
+        let toml = r#"
+[global]
+nft_bin = "/opt/sbin/nft"
+journalctl_bin = "/opt/bin/journalctl"
+nft_table = "custom_spritz"
+find_time = "5m"
+ban_time = "15m"
+ban_time_multiplier = 2.5
+ban_time_max = "4h"
+ban_time_decay = "6h"
+max_retries = 4
+max_tracked_ips = 2048
+max_line_bytes = 8192
+ignore_defaults = false
+ignore_self = false
+ignore_self_refresh = "45s"
+log_format = "json"
+ignore_ips = ["198.51.100.10/32"]
+ignore_interfaces = ["wg0", "lo", "wg0"]
+
+[jails.alpha]
+enabled = true
+log_path = "/var/log/alpha.log"
+find_time = "2m"
+ban_time = "20m"
+ban_time_multiplier = 3.0
+ban_time_max = "8h"
+ban_time_decay = "10h"
+max_retries = 2
+max_tracked_ips = 512
+fail_regexes = ['^<HOST> FAIL$']
+ignore_regexes = ['healthcheck']
+ignore_ips = ["203.0.113.50/32"]
+
+[jails.beta]
+enabled = true
+systemd_units = "sshd.service"
+syslog_identifier = "sshd"
+fail_regexes = ['from <HOST>$']
+
+[jails.gamma]
+enabled = false
+log_path = "/var/log/gamma.log"
+fail_regexes = ['^<HOST> err$']
+"#;
+        let cfg = Config::from_toml_str(toml).unwrap();
+        assert_eq!(cfg.nft_bin, PathBuf::from("/opt/sbin/nft"));
+        assert_eq!(cfg.journalctl_bin, PathBuf::from("/opt/bin/journalctl"));
+        assert_eq!(cfg.nft_table, "custom_spritz");
+        assert_eq!(cfg.max_line_bytes, 8192);
+        assert!(!cfg.ignore_defaults);
+        assert!(!cfg.ignore_self);
+        assert_eq!(cfg.ignore_self_refresh, Some(Duration::from_secs(45)));
+        assert_eq!(cfg.log_format, LogFormat::Json);
+        assert_eq!(cfg.ignore_interfaces, vec!["lo", "wg0"]);
+
+        // With ignore_defaults = false and ignore_self = false, ONLY explicit ignore_ips are present
+        assert!(cfg
+            .global_ignores
+            .contains_ip("198.51.100.10".parse().unwrap()));
+        assert!(!cfg.global_ignores.contains_ip("127.0.0.1".parse().unwrap()));
+        assert!(!cfg.global_ignores.contains_ip("::1".parse().unwrap()));
+        assert!(!cfg
+            .global_ignores
+            .contains_ip("203.0.113.50".parse().unwrap()));
+
+        // Disabled jail gamma is omitted by default
+        assert_eq!(cfg.jails.len(), 2);
+
+        let alpha = cfg.jails.iter().find(|j| j.name == "alpha").unwrap();
+        assert_eq!(
+            alpha.source,
+            LogSourceKind::File("/var/log/alpha.log".into())
+        );
+        assert_eq!(alpha.find_time, Duration::from_secs(120));
+        assert_eq!(alpha.ban_time, Duration::from_secs(1200));
+        assert_eq!(alpha.max_retries, 2);
+        assert_eq!(alpha.max_tracked_ips, 512);
+        assert_eq!(alpha.fail_regexes, vec!["^<HOST> FAIL$"]);
+        assert_eq!(alpha.ignore_regexes, vec!["healthcheck"]);
+        let alpha_esc = alpha.escalation.unwrap();
+        assert_eq!(alpha_esc.multiplier, 3.0);
+        assert_eq!(alpha_esc.max_ban_time, Duration::from_secs(28_800));
+        assert_eq!(alpha_esc.decay, Duration::from_secs(36_000));
+        // Per-jail ignore_ips merged with global without polluting other jails
+        assert!(alpha
+            .ignore_ips
+            .contains_ip("198.51.100.10".parse().unwrap()));
+        assert!(alpha
+            .ignore_ips
+            .contains_ip("203.0.113.50".parse().unwrap()));
+
+        let beta = cfg.jails.iter().find(|j| j.name == "beta").unwrap();
+        assert_eq!(
+            beta.source,
+            LogSourceKind::Journald {
+                units: vec!["sshd.service".into()],
+                syslog_identifier: Some("sshd".into()),
+            }
+        );
+        assert_eq!(beta.find_time, Duration::from_secs(300));
+        assert_eq!(beta.ban_time, Duration::from_secs(900));
+        assert_eq!(beta.max_retries, 4);
+        assert_eq!(beta.max_tracked_ips, 2048);
+        assert!(!beta.ignore_ips.contains_ip("203.0.113.50".parse().unwrap()));
+        let beta_esc = beta.escalation.unwrap();
+        assert_eq!(beta_esc.multiplier, 2.5);
+        assert_eq!(beta_esc.max_ban_time, Duration::from_secs(14_400));
+        assert_eq!(beta_esc.decay, Duration::from_secs(21_600));
+
+        // include_disabled = true surfaces gamma as well
+        let all = Config::from_toml_str_with_options(toml, true).unwrap();
+        assert_eq!(all.jails.len(), 3);
+    }
+
+    #[test]
+    fn rejects_invalid_boundaries_and_unknown_fields() {
+        let base_jail = "[jails.a]\nlog_path = \"/tmp/a\"\nfail_regexes = ['^<HOST>$']\n";
+        let cases: &[(&str, String)] = &[
+            ("unknown top-level key", format!("mystery = 1\n{base_jail}")),
+            (
+                "unknown global key",
+                format!("[global]\ntable_name = \"spritz\"\n{base_jail}"),
+            ),
+            (
+                "unknown jail key",
+                "[jails.a]\nlog_path = \"/tmp/a\"\nfail_regex = ['^<HOST>$']\n".to_string(),
+            ),
+            (
+                "invalid log_format",
+                format!("[global]\nlog_format = \"yaml\"\n{base_jail}"),
+            ),
+            (
+                "global max_retries = 0",
+                format!("[global]\nmax_retries = 0\n{base_jail}"),
+            ),
+            (
+                "jail max_retries = 0",
+                "[jails.a]\nlog_path = \"/tmp/a\"\nmax_retries = 0\nfail_regexes = ['^<HOST>$']\n"
+                    .to_string(),
+            ),
+            (
+                "global max_tracked_ips = 0",
+                format!("[global]\nmax_tracked_ips = 0\n{base_jail}"),
+            ),
+            (
+                "jail max_tracked_ips = 0",
+                "[jails.a]\nlog_path = \"/tmp/a\"\nmax_tracked_ips = 0\nfail_regexes = ['^<HOST>$']\n"
+                    .to_string(),
+            ),
+            (
+                "max_line_bytes < 64",
+                format!("[global]\nmax_line_bytes = 63\n{base_jail}"),
+            ),
+            (
+                "zero find_time",
+                format!("[global]\nfind_time = \"0s\"\n{base_jail}"),
+            ),
+            (
+                "sub-second ban_time",
+                format!("[global]\nban_time = \"500ms\"\n{base_jail}"),
+            ),
+            (
+                "zero ban_time_max",
+                format!("[global]\nban_time_max = \"0s\"\n{base_jail}"),
+            ),
+            (
+                "zero ban_time_decay",
+                format!("[global]\nban_time_decay = \"0s\"\n{base_jail}"),
+            ),
+            (
+                "zero ignore_self_refresh",
+                format!("[global]\nignore_self_refresh = \"0s\"\n{base_jail}"),
+            ),
+            (
+                "infinite ban_time_multiplier",
+                format!("[global]\nban_time_multiplier = inf\n{base_jail}"),
+            ),
+            (
+                "NaN ban_time_multiplier",
+                format!("[global]\nban_time_multiplier = nan\n{base_jail}"),
+            ),
+            (
+                "empty fail_regexes",
+                "[jails.a]\nlog_path = \"/tmp/a\"\nfail_regexes = []\n".to_string(),
+            ),
+            (
+                "missing log source",
+                "[jails.a]\nfail_regexes = ['^<HOST>$']\n".to_string(),
+            ),
+            (
+                "reserved nft_table",
+                format!("[global]\nnft_table = \"table\"\n{base_jail}"),
+            ),
+            (
+                "digit-leading nft_table",
+                format!("[global]\nnft_table = \"9spritz\"\n{base_jail}"),
+            ),
+            (
+                "invalid ignore_ips entry",
+                format!("[global]\nignore_ips = [\"not-a-cidr\"]\n{base_jail}"),
+            ),
+            (
+                "wildcard ignore_interfaces",
+                format!("[global]\nignore_interfaces = [\"eth*\"]\n{base_jail}"),
+            ),
+            (
+                "too-long ignore_interfaces",
+                format!("[global]\nignore_interfaces = [\"abcdefghijklmnop\"]\n{base_jail}"),
+            ),
+            (
+                "unsafe jail name",
+                "[jails.\"bad;jail\"]\nlog_path = \"/tmp/a\"\nfail_regexes = ['^<HOST>$']\n"
+                    .to_string(),
+            ),
+        ];
+
+        for (label, toml) in cases {
+            assert!(
+                Config::from_toml_str(toml).is_err(),
+                "expected config rejection for case: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn loads_jails_dir_drop_ins_and_enforces_strict_rules() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let jails_d = dir.path().join("jails.d");
+        fs::create_dir(&jails_d).unwrap();
+
+        // Main config uses a relative `jails_dir = "jails.d"` resolved against spritz.toml's parent
+        let main_cfg = dir.path().join("spritz.toml");
+        fs::write(
+            &main_cfg,
+            r#"
+[global]
+ban_time = "20m"
+max_retries = 4
+jails_dir = "jails.d"
+
+[jails.inline-ssh]
+systemd_units = "ssh.service"
+fail_regexes = ['from <HOST>$']
+"#,
+        )
+        .unwrap();
+
+        // Drop-in with two jails (one enabled, one disabled)
+        fs::write(
+            jails_d.join("10-nginx.toml"),
+            r#"
+[jails.nginx-auth]
+log_path = "/var/log/nginx/error.log"
+fail_regexes = ['client: <HOST>$']
+
+[jails.nginx-disabled]
+enabled = false
+log_path = "/var/log/nginx/disabled.log"
+fail_regexes = ['^<HOST> bad$']
+"#,
+        )
+        .unwrap();
+
+        // Comment-only empty drop-in is allowed
+        fs::write(jails_d.join("20-empty.toml"), "# intentionally empty\n").unwrap();
+
+        // Non-.toml files and dotfiles must be ignored (even if invalid TOML)
+        fs::write(jails_d.join("README.md"), "not toml {{{{").unwrap();
+        fs::write(jails_d.join("99-disabled.toml.bak"), "not toml {{{{").unwrap();
+        fs::write(jails_d.join(".hidden.toml"), "not toml {{{{").unwrap();
+
+        // Symlink to a regular .toml file must work (NixOS / Stow / Ansible style)
+        #[cfg(unix)]
+        {
+            let external = dir.path().join("caddy-external.toml");
+            fs::write(
+                &external,
+                "[jails.caddy]\nlog_path = \"/var/log/caddy.log\"\nmax_retries = 2\nfail_regexes = ['^<HOST>$']\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&external, jails_d.join("30-caddy.toml")).unwrap();
+        }
+
+        let cfg = Config::from_file(&main_cfg).unwrap();
+        assert_eq!(cfg.jails_dir.as_deref(), Some(jails_d.as_path()));
+        let names: Vec<&str> = cfg.jails.iter().map(|j| j.name.as_str()).collect();
+        #[cfg(unix)]
+        assert_eq!(names, vec!["caddy", "inline-ssh", "nginx-auth"]);
+        #[cfg(not(unix))]
+        assert_eq!(names, vec!["inline-ssh", "nginx-auth"]);
+
+        // Inherited [global] defaults apply to drop-in jails
+        let nginx = cfg.jails.iter().find(|j| j.name == "nginx-auth").unwrap();
+        assert_eq!(nginx.ban_time, Duration::from_secs(1200));
+        assert_eq!(nginx.max_retries, 4);
+
+        // include_disabled surfaces disabled drop-in jails too
+        let all = Config::from_file_with_options(&main_cfg, true).unwrap();
+        assert!(all.jails.iter().any(|j| j.name == "nginx-disabled"));
+
+        // Reject [global] section inside a drop-in file
+        let bad_global = jails_d.join("90-global.toml");
+        fs::write(&bad_global, "[global]\nignore_self = false\n").unwrap();
+        assert!(
+            Config::from_file(&main_cfg).is_err(),
+            "drop-in defining [global] must be rejected"
+        );
+        fs::remove_file(&bad_global).unwrap();
+
+        // Reject duplicate jail name across main config and drop-in (even if disabled)
+        let dup_main = jails_d.join("91-dup.toml");
+        fs::write(
+            &dup_main,
+            "[jails.inline-ssh]\nenabled = false\nlog_path = \"/tmp/x\"\nfail_regexes = ['^<HOST>$']\n",
+        )
+        .unwrap();
+        let err = Config::from_file(&main_cfg).unwrap_err();
+        assert!(
+            err.contains("duplicate jail 'inline-ssh'"),
+            "unexpected duplicate error: {err}"
+        );
+        fs::remove_file(&dup_main).unwrap();
+
+        // Reject duplicate jail name across two drop-ins (even if disabled)
+        let dup_dropin = jails_d.join("92-dup-nginx.toml");
+        fs::write(
+            &dup_dropin,
+            "[jails.nginx-disabled]\nlog_path = \"/tmp/y\"\nfail_regexes = ['^<HOST>$']\n",
+        )
+        .unwrap();
+        let err2 = Config::from_file(&main_cfg).unwrap_err();
+        assert!(
+            err2.contains("duplicate jail 'nginx-disabled'"),
+            "unexpected drop-in duplicate error: {err2}"
+        );
+        fs::remove_file(&dup_dropin).unwrap();
+
+        // Reject missing jails_dir and empty jails_dir
+        assert!(Config::from_toml_str("[global]\njails_dir = \"\"\n").is_err());
+        assert!(Config::from_toml_str(
+            "[global]\njails_dir = \"/nonexistent/spritz/jails.d\"\n[jails.a]\nlog_path = \"/tmp/a\"\nfail_regexes = ['^<HOST>$']\n"
         )
         .is_err());
     }

@@ -248,7 +248,7 @@ pub fn parse_if_inet6(content: &str) -> Vec<Ipv6Addr> {
     result
 }
 
-/// Collection of whitelisted IPv4/IPv6 CIDR prefixes with O(log N) binary-search lookup.
+/// Collection of ignored IPv4/IPv6 CIDR prefixes with O(log N) binary-search lookup.
 #[derive(Debug, Clone, Default)]
 pub struct IgnoreList {
     v4: Vec<Ipv4Net>,
@@ -424,9 +424,9 @@ impl IgnoreList {
 
     /// Check whether an `IpKey` matches OR overlaps any ignored CIDR in O(log N) time.
     ///
-    /// For IPv6 `/64` keys, if *any* whitelisted CIDR (including a `/128` host/admin IP or `::1/128`)
+    /// For IPv6 `/64` keys, if *any* ignored CIDR (including a `/128` host/admin IP or `::1/128`)
     /// lies inside that `/64` prefix, we return `true` so banning the `/64` cannot bypass the
-    /// whitelist or cause collateral lockout of a whitelisted IPv6 host.
+    /// ignore list or cause collateral lockout of an ignored IPv6 host.
     #[inline]
     pub fn contains_key(&self, key: IpKey) -> bool {
         match key {

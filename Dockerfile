@@ -80,7 +80,7 @@ CMD ["run", "-c", "/etc/spritz/spritz.toml"]
 FROM debian:bookworm-slim AS e2e
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends nftables ca-certificates python3 \
+    && apt-get install -y --no-install-recommends nftables iproute2 ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/spritz /usr/local/bin/spritz

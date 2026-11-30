@@ -111,20 +111,20 @@ def nft_table_exists(target: str) -> bool:
 def write_spritz_config(extra_jails: str = ""):
     # Exact production sshd regexes from spritz.toml.example + default security settings
     cfg = f"""[global]
-table_name = "spritz"
+nft_table = "spritz"
 find_time = "10m"
 ban_time = "5m"
 max_retries = 3
 max_tracked_ips = 65536
 max_line_bytes = 16384
-include_default_ignores = true
+ignore_defaults = true
 ignore_self = true
 ignore_ips = []
 
 [jails.sshd]
 enabled = true
 log_path = "{LOG_PATH}"
-fail_regex = [
+fail_regexes = [
     'Failed (?:password|publickey) for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$',
     'Invalid user .+ from <HOST> port \\d+$',
     'Connection closed by (?:authenticating|invalid) user .+ <HOST> port \\d+(?: \\[preauth\\])?$',
@@ -354,7 +354,7 @@ def test_2_cli_forced_self_lockout(target: str, self_ip: str) -> dict:
                 text=True,
             )
             normal_refused = normal.returncode != 0
-            # Then even with --force, test if kernel whitelist still preserves connectivity
+            # Then even with --force, test if kernel ignore set still preserves connectivity
             subprocess.run(
                 ["/usr/local/bin/spritz", "ban", self_ip, "-t", "30s", "--force"],
                 stdout=subprocess.DEVNULL,
@@ -389,7 +389,7 @@ def test_2_cli_forced_self_lockout(target: str, self_ip: str) -> dict:
             "normal_cli_refused": normal_refused,
             "self_traffic_survived": self_connect_ok,
             "detail": (
-                f"CLI refused default ban={normal_refused}; self-traffic to {self_ip}:2299 SURVIVED even after forced ban (kernel whitelist return)"
+                f"CLI refused default ban={normal_refused}; self-traffic to {self_ip}:2299 SURVIVED even after forced ban (kernel ignore return)"
                 if self_connect_ok
                 else f"SELF-LOCKOUT: manual CLI ban on {self_ip} dropped host's own traffic to {self_ip}:2299!"
             ),
@@ -729,12 +729,12 @@ def test_11_fifo_and_device_tailer_isolation(target: str) -> dict:
 [jails.evil-fifo]
 enabled = true
 log_path = "{FIFO_LOG_PATH}"
-fail_regex = ['^<HOST> bad$']
+fail_regexes = ['^<HOST> bad$']
 
 [jails.evil-zero]
 enabled = true
 log_path = "{ZERO_LOG_PATH}"
-fail_regex = ['^<HOST> bad$']
+fail_regexes = ['^<HOST> bad$']
 """
     extra_f2b = f"""
 [evil-fifo]
@@ -805,7 +805,7 @@ def test_12_truncation_spoofing_and_oversized_evasion(target: str) -> dict:
 [jails.nginx-botsearch]
 enabled = true
 log_path = "{NGINX_LOG_PATH}"
-fail_regex = [
+fail_regexes = [
     '^<HOST> \\S+ \\S+ \\[[^\\]]+\\] "(?:GET|POST|HEAD) /(?:wp-login\\.php|xmlrpc\\.php|\\.env|\\.git/|phpmyadmin|admin\\.php)[^"]*" (?:400|403|404) ',
 ]
 """
@@ -890,7 +890,7 @@ def test_13_postfix_sasl_log_injection(target: str) -> dict:
 [jails.postfix-sasl]
 enabled = true
 log_path = "{MAIL_LOG_PATH}"
-fail_regex = [
+fail_regexes = [
     '^(?:(?:[A-Z][a-z]{{2}}\\s+\\d{{1,2}}\\s+\\d{{2}}:\\d{{2}}:\\d{{2}}|\\d{{4}}-\\d{{2}}-\\d{{2}}T\\S+)\\s+\\S+\\s+postfix/smtpd\\[\\d+\\]:\\s+)?warning: [^\\s\\[]+\\[<HOST>\\]: SASL (?:LOGIN|PLAIN|CRAM-MD5) authentication failed(?:[: ].*)?$',
 ]
 """

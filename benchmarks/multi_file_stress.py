@@ -190,7 +190,7 @@ def proc_open_fds(pid: int) -> set[str]:
 def write_config():
     lines = [
         "[global]",
-        'table_name = "spritz"',
+        'nft_table = "spritz"',
         'ignore_ips = ["127.0.0.0/8", "::1", "198.51.100.0/24"]',
         "ignore_self = true",
         'ban_time = "300s"',
@@ -207,7 +207,7 @@ def write_config():
                 f"[jails.{name}]",
                 "enabled = true",
                 f'log_path = "{log_path(i)}"',
-                f"fail_regex = [{rendered}]",
+                f"fail_regexes = [{rendered}]",
                 "",
             ]
         )

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# End-to-end Docker test for Debian .deb packaging and GPG-signed APT repository installation:
+# 1. Builds static musl release binary via Docker
+# 2. Packages .deb via scripts/package-deb.sh inside debian:bookworm-slim
+# 3. Generates an ephemeral GPG key + signed APT repo via scripts/build-apt-repo.sh
+# 4. Installs spritz via `apt-get update && apt-get install -y spritz` with `[signed-by=...]`
+# 5. Verifies binary, systemd unit path, conffile preservation on upgrade, and clean purge
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILDER_IMAGE="spritz-builder:deb-test"
+HOST_ARCH="$(uname -m)"
+case "${HOST_ARCH}" in
+  x86_64)  DEB_ARCH="amd64" ;;
+  aarch64) DEB_ARCH="arm64" ;;
+  *)
+    echo "ERROR: unsupported host architecture '${HOST_ARCH}'" >&2
+    exit 1
+    ;;
+esac
+
+CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n1)"
+
+echo "==> [1/2] Building static musl spritz binary via Docker..."
+docker build --target builder -t "${BUILDER_IMAGE}" "${ROOT_DIR}"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+CID="$(docker create "${BUILDER_IMAGE}")"
+docker cp "${CID}:/usr/local/bin/spritz" "${TMP_DIR}/spritz"
+docker rm -f "${CID}" >/dev/null
+
+echo "==> [2/2] Testing dpkg-deb packaging, GPG-signed APT repo, apt-get install, conffile preservation, and purge inside Debian..."
+docker run --rm \
+  -v "${ROOT_DIR}:/src:ro" \
+  -v "${TMP_DIR}:/work" \
+  -e "DEB_ARCH=${DEB_ARCH}" \
+  -e "CARGO_VER=${CARGO_VER}" \
+  debian:bookworm-slim /bin/bash -euo pipefail -c '
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends apt-utils gnupg ca-certificates >/dev/null
+
+    # Copy repo scripts & packaging files into writable workspace
+    mkdir -p /tmp/pkg-src /tmp/debs /tmp/apt-repo
+    cp -a /src/scripts /src/packaging /src/contrib /src/docs /src/spritz.toml.example /src/README.md /src/CHANGELOG.md /tmp/pkg-src/
+
+    # Build v1 package
+    /tmp/pkg-src/scripts/package-deb.sh \
+      --version "${CARGO_VER}" \
+      --arch "${DEB_ARCH}" \
+      --binary /work/spritz \
+      --out-dir /tmp/debs
+
+    DEB_VER="${CARGO_VER/-/\~}"
+    DEB_FILE="/tmp/debs/spritz_${DEB_VER}_${DEB_ARCH}.deb"
+    DEB_INFO="$(dpkg-deb -I "${DEB_FILE}")"
+    DEB_FILES="$(dpkg-deb -c "${DEB_FILE}")"
+    grep -Fq "Package: spritz" <<< "${DEB_INFO}"
+    grep -Fq "Depends: nftables" <<< "${DEB_INFO}"
+    grep -Fq "./usr/bin/spritz" <<< "${DEB_FILES}"
+    grep -Fq "./etc/spritz/spritz.toml" <<< "${DEB_FILES}"
+    grep -Fq "./etc/spritz/jails.d/" <<< "${DEB_FILES}"
+    grep -Fq "./lib/systemd/system/spritz.service" <<< "${DEB_FILES}"
+
+    # Generate ephemeral GPG signing key and build a signed APT repo
+    export GNUPGHOME="$(mktemp -d)"
+    chmod 700 "${GNUPGHOME}"
+    gpg --batch --passphrase "" --quick-generate-key "spritz test signing <test@example.com>" default default never >/dev/null 2>&1
+    KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: "/^fpr:/ {print \$10; exit}")"
+
+    /tmp/pkg-src/scripts/build-apt-repo.sh \
+      --repo-dir /tmp/apt-repo \
+      --debs-dir /tmp/debs \
+      --gpg-key-id "${KEY_FPR}" \
+      --repo-url "file:///tmp/apt-repo"
+
+    # Configure APT using the exact production signed-by pattern
+    gpg --dearmor -o /usr/share/keyrings/spritz.gpg < /tmp/apt-repo/gpg.key
+    echo "deb [signed-by=/usr/share/keyrings/spritz.gpg] file:///tmp/apt-repo stable main" \
+      > /etc/apt/sources.list.d/spritz.list
+
+    apt-get update -qq
+    apt-get install -y -qq spritz >/dev/null
+
+    # Verify installed binary, dependency, systemd unit path, and config validation
+    /usr/bin/spritz --version | grep -Fq "spritz ${CARGO_VER}"
+    test -x /usr/sbin/nft
+    grep -Fq "ExecStart=/usr/bin/spritz run -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
+    ! grep -Fq "/usr/local/bin/spritz" /lib/systemd/system/spritz.service
+    test -d /etc/spritz/jails.d
+    /usr/bin/spritz check -c /etc/spritz/spritz.toml --include-disabled >/dev/null
+
+    # Verify conffile preservation on upgrade to a newer version
+    echo "# user-custom-marker" >> /etc/spritz/spritz.toml
+    UPGRADE_VER="${CARGO_VER}+upgrade1"
+    /tmp/pkg-src/scripts/package-deb.sh \
+      --version "${UPGRADE_VER}" \
+      --arch "${DEB_ARCH}" \
+      --binary /work/spritz \
+      --out-dir /tmp/debs
+    /tmp/pkg-src/scripts/build-apt-repo.sh \
+      --repo-dir /tmp/apt-repo \
+      --debs-dir /tmp/debs \
+      --gpg-key-id "${KEY_FPR}" \
+      --repo-url "file:///tmp/apt-repo"
+
+    apt-get update -qq
+    apt-get install -y -qq -o Dpkg::Options::="--force-confold" spritz >/dev/null
+    grep -Fq "# user-custom-marker" /etc/spritz/spritz.toml
+
+    # Verify clean purge removes binary, unit, and config
+    apt-get purge -y -qq spritz >/dev/null
+    test ! -e /usr/bin/spritz
+    test ! -e /lib/systemd/system/spritz.service
+    test ! -e /etc/spritz/spritz.toml
+    test ! -d /etc/spritz
+
+    echo "    Verified .deb build, signed APT repo, apt-get install, upgrade conffile preservation, and clean purge!"
+  '
+
+echo "DEB & APT REPO E2E TEST PASSED!"

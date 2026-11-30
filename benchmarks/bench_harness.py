@@ -183,19 +183,19 @@ def wait_for_zero_in_nft(target: str, timeout: float = 60.0, poll_s: float = 0.0
 
 def write_spritz_config(ban_time: str = "300s", find_time: str = "600s", max_retries: int = 3):
     cfg = f"""[global]
-table_name = "spritz"
+nft_table = "spritz"
 find_time = "{find_time}"
 ban_time = "{ban_time}"
 max_retries = {max_retries}
 max_tracked_ips = 131072
-include_default_ignores = true
+ignore_defaults = true
 ignore_self = true
 ignore_ips = []
 
 [jails.sshd]
 enabled = true
 log_path = "{LOG_PATH}"
-fail_regex = [
+fail_regexes = [
   '{SPRITZ_REGEX}'
 ]
 """
