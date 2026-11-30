@@ -9,13 +9,18 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-11-29
+
 ### Added
 - Debian/Ubuntu `.deb` packaging (`amd64` & `arm64`, built with `dpkg-deb` via `scripts/package-deb.sh`) attached to GitHub Releases, plus automated GPG-signed APT repository publishing to GitHub Pages (`gh-pages`, `scripts/build-apt-repo.sh`) and end-to-end Docker verification (`scripts/test-deb-docker.sh`).
 - Optional `[global].jails_dir` drop-in directory support for loading per-service `*.toml` jail files (`[jails.<name>]` only, rejecting `[global]` tampering, duplicate jail names, and non-regular files like FIFOs/devices; live-reloaded on `SIGHUP`).
 - Configuration and operations guide in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md), including full `spritz.toml` reference, IPv6 `/64` semantics, `raw` prerouting behavior, `SIGHUP` reload semantics, Prometheus textfile collector setup, and SemVer stability contract.
+- Full inline documentation and examples for all `[global]` and `[jails.<name>]` options in `spritz.toml.example`, plus an `Examples:` section in `spritz --help`.
+- Adaptive light/dark SVG logo in `README.md`.
+- Complete unit, security, targeted performance, and 9-stage live Docker E2E test coverage across all configuration options.
 - Declared MSRV (`rust-version = "1.91"`) and package links in `Cargo.toml`.
 - Explicit crate stability policy and `#[doc(hidden)]` internal module markers in `src/lib.rs`.
-- `cargo audit` and the 13-vector live security gate in `.github/workflows/ci.yml`.
+- `cargo audit`, live 13-vector security gate, and Debian `.deb`/APT E2E checks in `.github/workflows/ci.yml`.
 
 ### Changed
 - **Breaking (pre-`1.0.0` config & output schema unification):**
@@ -79,7 +84,8 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.1...HEAD
+[1.0.0-rc.1]: https://github.com/rescue-cats/spritz/compare/v0.4.2...v1.0.0-rc.1
 [0.4.2]: https://github.com/rescue-cats/spritz/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/rescue-cats/spritz/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/rescue-cats/spritz/compare/v0.3.0...v0.4.0
