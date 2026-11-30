@@ -9,6 +9,8 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [1.0.0-rc.2] - 2026-11-29
+
 ### Added
 - `spritz test --unmatched` flag to stream input lines that did not match any selected jail, plus per-IP hit counts sorted by frequency descending and a `>= max_retries` threshold indicator.
 - Default `[jails.sshd]` patterns in `spritz.toml.example` for OpenSSH `Unable to negotiate ... [preauth]` and `Timeout before authentication for connection from ...` abuse.
