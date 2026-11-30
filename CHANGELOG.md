@@ -9,6 +9,8 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-11-29
+
 ### Fixed
 - Default `[jails.sshd]` regexes in `spritz.toml.example` now use greedy `.*` instead of `.+` for username captures so empty-username SSH probes (e.g. `Invalid user  from <HOST>`, `Connection closed by invalid user  <HOST>`) are caught without weakening log-injection spoofing protection.
 
