@@ -1,0 +1,51 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Mon, 30 Nov 2026 00:33:29 +0000
+Description: Official spritz APT repository
+Label: spritz
+Origin: spritz
+Suite: stable
+MD5Sum:
+ ce1d75cd3f43549a1f7888241d5b6dcb              186 Release
+ 9c9a1b3307de114c459e9577247481b3              921 main/binary-amd64/Packages
+ 3bc92c95d1014571c6d7ded25722772b              618 main/binary-amd64/Packages.gz
+ 0af9f7523587d16d2afd179dae7936ae              921 main/binary-arm64/Packages
+ ebb10d3af35db98c70dbd0c4557cc4a6              617 main/binary-arm64/Packages.gz
+SHA1:
+ c23c1aa497d4b43d14ac61a200cc9691845af6ac              186 Release
+ 4dfbc731cfd5d36691b75d2a10c7217ee8260025              921 main/binary-amd64/Packages
+ d7934adcb0dde150bcec4457015d87fa312c7fdb              618 main/binary-amd64/Packages.gz
+ 5fb75c6102e48d00e7cbd61080d7e39083e6ebfb              921 main/binary-arm64/Packages
+ bcc5bd9171aedbec374bcb303931c1cef9cd2f00              617 main/binary-arm64/Packages.gz
+SHA256:
+ 25a90d6343abf6617f5b18fa18f9a740dff806e57e258395979182f539cb56cf              186 Release
+ 681305804dd85dd3c20b068fcf5aabf79f3990d0032f5aeb26f684a7a5de6413              921 main/binary-amd64/Packages
+ bc910e2de59003cc9078db5cf4f8b2dcca56dfada2fe2251ecb18506723cf779              618 main/binary-amd64/Packages.gz
+ 5f87d81e02e10559a7d60008ddf43218f0a2abf7a055494dcada1d54b0ada2ed              921 main/binary-arm64/Packages
+ 6e2f09706ad5084f9242343b2830be6620ad60431f67e2164cbec4c9d20b407d              617 main/binary-arm64/Packages.gz
+SHA512:
+ adbf867892e9b933c2863eb913bd43a696ee947122f49d939e2a531fb988c7187058e2b3d2bc590a1775e12c516ca338d8b11be0e20d6beb663cbfc9c61025a0              186 Release
+ 255ba5fc545101fb9f69fb8b8ed2116502e74fb88f6ff9659f191611315cb0595a26c3ea75ff480fdd31f0d08fa89bc779862a3d55d4a72e71f6a7bd5499a070              921 main/binary-amd64/Packages
+ 62d4a5d5d2a36d572105b21088927857975744aed13ff2c92343af35e1e8722c2bc419d994e9be16703c4992c7e76235f1e1a8edfcf85f888c8f53d9668faea5              618 main/binary-amd64/Packages.gz
+ f47b20ec7407b30cfdd9319d22e22f8eb239569d6be1c8333c70c697e134b230a2b85da256da26c125483fad9530197ca529f81a73f90c3b5cdd1b2b2a2ad1b3              921 main/binary-arm64/Packages
+ 45dc8ca6662ca7534e7eaaa3274a78df05fba43e8e1a8833ac6810d78b5df8a10891e293af89ba85ba5d645b13bc60ed8b43ac19ebe546618f8dac9503f16a04              617 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCAAdFiEEPiN7bzbiLANo4kM/hlNE2OGE2kAFAmsMxFkACgkQhlNE2OGE
+2kBd3Q//aXig0IK8D9KBF7hF+A1IdJrAvxFrEcukHSEer/ircKC+++dwrNBp6FyD
+U7AxUE+udvW9Ij4aL/vX/9F8PCxNYHbCcE8TZhXFox8+U/7JZquZTMM1KZHN6shp
+ghPs+Bh66Q/Xb0NVuiePlG5u7jGvFBBGW9y9z0w+K19MPD87OAFL//gOVH0Mj1pg
+gJyySW2t5vaJ4Yo4N95alxYmhlHbk1uGQRcyDHd2TjXd7hUM5ve8WO5E2MR3ulUL
+JcmOdfrjPxL4yxDyb0KYsjG3Lot15qWAdHgnI4JiT6wsji0w/T0xSFGsUJFgE4KW
+rPmwJjX4tiHriouU9WZDvZk/HQ3fCdE1l/vRPKZJbes4mOc8KEAz5zBTcHqn628k
+LNaiLdLccuvOOqBixb0ZvLE1Ibjlk2a0YHNqEWzyr1RVRE0jggAT2BpdUwmgb2ow
+HcGLYoLpZZ0dBTJK0sYyYGTUWt8+XQmijwCDY5hiAxGUDEGhApnMDc7pJC9SYwBY
+/nITGt+QFGeKWq4WRe1rHFOC7v2w22Azp508eFiRbEbY9FuQ7crdcXcxr3wEqwsS
+t14YHGoqigWTGdFOjWSX35snDUDOuMash3Taq43q9NyygMIHWDchL6Rq9bVywXwC
+X75wHu2UBO6hRrdINHYSMD/1wrmUqX3zmB/IiexhnE2LzaOMciY=
+=/QYP
+-----END PGP SIGNATURE-----

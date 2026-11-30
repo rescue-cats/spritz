@@ -1,5 +1,21 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8" /><title>spritz APT Repository</title></head>
-<body><h1>spritz APT Repository</h1><p>Packages will be published on the next release.</p></body>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>spritz APT Repository</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; color: #151c2c; }
+    pre { background: #151c2c; color: #ebfbfc; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+    a { color: #0b7ea4; }
+  </style>
+</head>
+<body>
+  <h1>spritz APT Repository</h1>
+  <p>Official Debian &amp; Ubuntu repository for <a href="https://github.com/rescue-cats/spritz">spritz</a> (<code>amd64</code> and <code>arm64</code>).</p>
+  <pre><code>curl -fsSL https://rescue-cats.github.io/spritz/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/spritz.gpg
+echo "deb [signed-by=/usr/share/keyrings/spritz.gpg] https://rescue-cats.github.io/spritz stable main" | sudo tee /etc/apt/sources.list.d/spritz.list
+sudo apt-get update &amp;&amp; sudo apt-get install -y spritz
+sudo systemctl enable --now spritz</code></pre>
+</body>
 </html>
