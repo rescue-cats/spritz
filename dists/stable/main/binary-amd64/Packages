@@ -19,3 +19,24 @@ Description: Lightweight Fail2Ban replacement using Linux nftables timeout sets
  and offloads ban expiration to kernel nftables timeout sets. Zero database,
  zero userspace unban timers, and lockout-proof by default.
 
+Package: spritz
+Architecture: amd64
+Version: 1.0.0~rc.2
+Priority: optional
+Section: net
+Maintainer: rescue-cats <https://github.com/rescue-cats/spritz>
+Installed-Size: 3520
+Depends: nftables
+Recommends: systemd
+Filename: pool/main/s/spritz/spritz_1.0.0~rc.2_amd64.deb
+Size: 1158832
+MD5sum: 22dd44ef2c1f4258d7747575d923bd15
+SHA1: 3550cee546fdf70b244fd08fa0bdb3243478269e
+SHA256: 241d0bfce05b33ccb43f23767b9832b007451c225614e035cbb6ca98eb00cce9
+SHA512: 101e5c87db59e671b05446a1573c72615dcad9ed58ae0d4e2bf96b33250acd65be798e9f88d45b9b7b0df6f01266fdfa8553fa138f1604bc31e297dc88f0023e
+Homepage: https://github.com/rescue-cats/spritz
+Description: Lightweight Fail2Ban replacement using Linux nftables timeout sets
+ spritz tails log files and systemd-journald with linear-time Rust regexes
+ and offloads ban expiration to kernel nftables timeout sets. Zero database,
+ zero userspace unban timers, and lockout-proof by default.
+
