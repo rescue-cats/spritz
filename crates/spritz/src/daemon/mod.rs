@@ -45,6 +45,7 @@ enum SourceKey {
     Journald {
         units: Vec<String>,
         syslog_identifier: Option<String>,
+        matches: Vec<String>,
     },
 }
 
@@ -123,9 +124,11 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
             LogSourceKind::Journald {
                 units,
                 syslog_identifier,
+                matches,
             } => SourceKey::Journald {
                 units: units.clone(),
                 syslog_identifier: syslog_identifier.clone(),
+                matches: matches.clone(),
             },
         };
         let source_id = match source_map.get(&source_key) {
@@ -172,6 +175,7 @@ fn spawn_tailers(config: &Config, sources: Vec<SourceKey>, log_format: LogFormat
             SourceKey::Journald {
                 units,
                 syslog_identifier,
+                matches,
             } => {
                 journal_handles.push(spawn_journald_tailer(
                     JournaldSourceSpec {
@@ -179,6 +183,7 @@ fn spawn_tailers(config: &Config, sources: Vec<SourceKey>, log_format: LogFormat
                         journalctl_bin: config.journalctl_bin.clone(),
                         units,
                         syslog_identifier,
+                        matches,
                         log_format,
                     },
                     tx.clone(),
@@ -507,7 +512,7 @@ pub fn run_daemon(
 
     let nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.nft_table, dry_run)?
         .with_log_format(log_format);
-    let enable_feeds = !active_cfg.feeds.is_empty();
+    let enable_feeds = active_cfg.has_block_feeds();
     nft.init_with_options(
         &active_cfg.global_ignores,
         &active_cfg.ignore_interfaces,

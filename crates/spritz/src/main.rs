@@ -640,13 +640,14 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
         if let LogSourceKind::Journald {
             units,
             syslog_identifier,
+            matches,
         } = &jail.source
         {
             uses_journald = true;
-            if units.is_empty() {
+            if units.is_empty() && matches.is_empty() {
                 if let Some(ident) = syslog_identifier {
                     warnings.push(format!(
-                        "jail '{}' uses syslog_identifier '{}' without systemd_units — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units to bind to a trusted systemd unit)",
+                        "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
                         jail.name, ident
                     ));
                 }
@@ -740,11 +741,12 @@ fn run_test(
         if let LogSourceKind::Journald {
             units,
             syslog_identifier: Some(ident),
+            matches,
         } = &j.source
         {
-            if units.is_empty() {
+            if units.is_empty() && matches.is_empty() {
                 warnings.push(format!(
-                    "jail '{}' uses syslog_identifier '{}' without systemd_units — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units to bind to a trusted systemd unit)",
+                    "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
                     j.name, ident
                 ));
             }

@@ -37,8 +37,8 @@ IP / PREFIX                            REASON           EXPIRES      TIMEOUT
 - **Flood-resilient kernel sets**: Four-layer defense against kernel slab exhaustion — `policy memory;` with zero per-element counters, automatic IPv6 `/64` -> `/48` prefix coalescing (and opt-in IPv4 `/24`) with strict ignore-overlap refusal, high-watermark pressure shedding (comment drop + first-strike TTL scaling while preserving repeat-offender escalations), and fail-closed soonest-to-expire eviction at `max_active_bans`.
 - **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop traffic before `conntrack` (immediately severing established TCP sessions and protecting Docker/Podman/LXC containers), while enforcing loopback, link-local (`169.254.0.0/16`, `fe80::/10`), `ignore_self` host interface IPs, `ignore_ips`, and `ignore_interfaces` in both userspace and kernel `return` rules.
 - **Resilient & stateless**: Active bans survive daemon restarts, package upgrades, and `SIGHUP` reloads without interruption; external `nft flush ruleset` is auto-recovered; opt-in zero-DB progressive ban escalation (`ban_time_multiplier`) scales repeat offenders automatically.
-- **Fast, safe log ingestion & curated jails**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, 16 CI-audited drop-in jail profiles (`spritz init`, `spritz jail list|enable|disable`), and optional `jails_dir` drop-ins ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
-- **Privilege-separated threat feeds (`[feeds]` + optional `spritz-cloud`)**: Load public or Ed25519-signed CIDR blocklists into dedicated kernel `feed_v4` / `feed_v6` interval sets (`policy memory;`, evaluated after `ignore_*` allowlists) with hard prefix floors, staleness expiry, and live inotify reload — while keeping `spritz` core 100% network-free and running HTTPS fetching inside the optional zero-capability `spritz-cloud` companion ([`cloud.toml.example`](cloud.toml.example)).
+- **Fast, safe log ingestion & curated jails**: Tails files (rotation & `copytruncate`) and `systemd-journald` (including Docker/Podman `journald_matches` container selectors) with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, 16 CI-audited drop-in jail profiles (`spritz init`, `spritz jail list|enable|disable`), and optional `jails_dir` drop-ins ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
+- **Privilege-separated feeds & webhooks (`[feeds]` + optional `spritz-cloud`)**: Load public or Ed25519-signed CIDR blocklists (`mode = "block"`) into dedicated kernel `feed_v4` / `feed_v6` interval sets and dynamic CDN/edge allowlists (`mode = "allow"`) into `ignore_v4` / `ignore_v6` with hard prefix floors, staleness expiry, and live inotify reload — while keeping `spritz` core 100% network-free and running HTTPS feed syncing and Slack/Discord/JSON ban webhooks inside the optional zero-capability `spritz-cloud` companion ([`cloud.toml.example`](cloud.toml.example)).
 
 ## Benchmarks (`spritz` vs `fail2ban` vs `CrowdSec`)
 
@@ -73,6 +73,24 @@ echo "deb [signed-by=/usr/share/keyrings/spritz.gpg] https://rescue-cats.github.
 sudo apt-get update && sudo apt-get install -y spritz
 sudo systemctl enable --now spritz
 ```
+
+### RHEL / Fedora / AlmaLinux / Rocky (RPM)
+
+Download the `.rpm` package (`x86_64` & `aarch64`) from [Releases](https://github.com/rescue-cats/spritz/releases) and install with `dnf`:
+
+```bash
+sudo dnf install -y ./spritz-*.rpm
+# Optional zero-capability HTTPS feed sync & webhook companion:
+# sudo dnf install -y ./spritz-cloud-*.rpm
+sudo systemctl enable --now spritz
+```
+
+### Containers (GHCR, `linux/amd64` & `linux/arm64`)
+
+Pre-built minimal Alpine images are published to GitHub Container Registry for each release:
+
+- `ghcr.io/rescue-cats/spritz:latest` (`CAP_NET_ADMIN` + `nftables`, standalone offline core)
+- `ghcr.io/rescue-cats/spritz-cloud:latest` (non-root, zero-capability HTTPS feed sync & webhook sidecar)
 
 ### Static Binary (Any Linux + Systemd)
 
@@ -153,6 +171,7 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/build-docker.sh [--extract | --all-targets]  # Build static musl release & Alpine image
 ./scripts/test-docker.sh                               # Release unit, exploit & live nftables E2E tests
 ./scripts/test-deb-docker.sh                           # Build .deb & test signed APT install/upgrade/purge
+./scripts/test-rpm-docker.sh                           # Build .rpm & test dnf install/upgrade/remove in AlmaLinux 9
 ./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban & CrowdSec
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
 ./scripts/security-check-docker.sh                     # Live 19-vector security gate (19/19 protected)

@@ -15,6 +15,8 @@ pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
 pub const DEFAULT_FEEDS_DIR: &str = "/var/lib/spritz/feeds";
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 3600;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_WEBHOOK_MAX_PER_MINUTE: u32 = 30;
+const MAX_WEBHOOK_PER_MINUTE: u32 = 600;
 const MAX_CLOUD_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
@@ -25,6 +27,22 @@ pub enum LogFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookFormat {
+    #[default]
+    Json,
+    Slack,
+    Discord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookEventKind {
+    Ban,
+    Status,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCloudConfig {
@@ -32,6 +50,25 @@ struct RawCloudConfig {
     global: RawGlobal,
     #[serde(default)]
     feeds: BTreeMap<String, RawFeedSource>,
+    #[serde(default)]
+    webhooks: BTreeMap<String, RawWebhook>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWebhook {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    url: String,
+    #[serde(default)]
+    format: WebhookFormat,
+    #[serde(default)]
+    events: Vec<WebhookEventKind>,
+    #[serde(default)]
+    jails: Vec<String>,
+    min_strike: Option<u32>,
+    max_per_minute: Option<u32>,
+    bearer_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -81,6 +118,18 @@ pub struct FeedSourceConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct WebhookConfig {
+    pub name: String,
+    pub url: String,
+    pub format: WebhookFormat,
+    pub events: Vec<WebhookEventKind>,
+    pub jails: Vec<String>,
+    pub min_strike: u32,
+    pub max_per_minute: u32,
+    pub bearer_token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CloudConfig {
     pub output_dir: PathBuf,
     pub request_timeout: Duration,
@@ -88,6 +137,7 @@ pub struct CloudConfig {
     pub log_format: LogFormat,
     pub signal_socket: Option<PathBuf>,
     pub feeds: Vec<FeedSourceConfig>,
+    pub webhooks: Vec<WebhookConfig>,
 }
 
 impl CloudConfig {
@@ -239,6 +289,54 @@ impl CloudConfig {
             });
         }
 
+        let mut webhooks = Vec::new();
+        for (name, raw) in parsed.webhooks {
+            if !raw.enabled {
+                continue;
+            }
+            validate_feed_id(&name).map_err(|e| format!("invalid webhook name '{name}': {e}"))?;
+            validate_https_url(&raw.url, &format!("webhooks.{name}.url"))?;
+            if let Some(ref token) = raw.bearer_token {
+                if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(format!(
+                        "webhooks.{name}.bearer_token must be non-empty without control characters"
+                    ));
+                }
+            }
+            let events = if raw.events.is_empty() {
+                vec![WebhookEventKind::Ban]
+            } else {
+                raw.events
+            };
+            let min_strike = raw.min_strike.unwrap_or(1);
+            if min_strike == 0 {
+                return Err(format!("webhooks.{name}.min_strike must be >= 1"));
+            }
+            let max_per_minute = raw.max_per_minute.unwrap_or(DEFAULT_WEBHOOK_MAX_PER_MINUTE);
+            if !(1..=MAX_WEBHOOK_PER_MINUTE).contains(&max_per_minute) {
+                return Err(format!(
+                    "webhooks.{name}.max_per_minute must be in 1..={MAX_WEBHOOK_PER_MINUTE}"
+                ));
+            }
+            webhooks.push(WebhookConfig {
+                name,
+                url: raw.url,
+                format: raw.format,
+                events,
+                jails: raw.jails,
+                min_strike,
+                max_per_minute,
+                bearer_token: raw.bearer_token,
+            });
+        }
+
+        if !webhooks.is_empty() && signal_socket.is_none() {
+            return Err(
+                "enabled [webhooks.*] require global.signal_socket to receive IPC events from spritz"
+                    .into(),
+            );
+        }
+
         Ok(CloudConfig {
             output_dir,
             request_timeout,
@@ -246,6 +344,7 @@ impl CloudConfig {
             log_format,
             signal_socket,
             feeds,
+            webhooks,
         })
     }
 }

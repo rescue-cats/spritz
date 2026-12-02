@@ -103,8 +103,11 @@ jobs:
               /usr/local/bin/spritz-cloud check -c /etc/spritz/cloud.toml
             '
 
-      - name: Package release archives, .deb packages & checksums
+      - name: Package release archives, .deb/.rpm packages & checksums
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends rpm
+
           TAG="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
           PKG_VER="${RELEASE_TAG#v}"
           if [[ -z "${PKG_VER}" ]]; then
@@ -160,9 +163,33 @@ jobs:
             dpkg-deb -c "${deb}"
           done
 
+          # Build RHEL/Fedora/AlmaLinux/Rocky .rpm packages (spritz + spritz-cloud) for x86_64 and aarch64
+          for arch_pair in "x86_64:x86_64-unknown-linux-musl" "aarch64:aarch64-unknown-linux-musl"; do
+            RPM_ARCH="${arch_pair%%:*}"
+            MUSL_TARGET="${arch_pair##*:}"
+            ./scripts/package-rpm.sh \
+              --package spritz \
+              --version "${PKG_VER}" \
+              --arch "${RPM_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz" \
+              --out-dir "${STAGE}"
+            ./scripts/package-rpm.sh \
+              --package spritz-cloud \
+              --version "${PKG_VER}" \
+              --arch "${RPM_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz-cloud" \
+              --out-dir "${STAGE}"
+          done
+
+          for rpm_file in "${STAGE}"/*.rpm; do
+            echo "==> Inspecting ${rpm_file}"
+            rpm -qpi "${rpm_file}"
+            rpm -qpl "${rpm_file}"
+          done
+
           (
             cd "${STAGE}"
-            sha256sum spritz-"${TAG}"-* spritz-cloud-"${TAG}"-* spritz_*.deb spritz-cloud_*.deb > SHA256SUMS.txt
+            sha256sum spritz-"${TAG}"-* spritz-cloud-"${TAG}"-* spritz_*.deb spritz-cloud_*.deb spritz-*.rpm spritz-cloud-*.rpm > SHA256SUMS.txt
           )
           ls -la "${STAGE}"
 
@@ -435,3 +462,90 @@ jobs:
             git -C _gh_pages commit -m "chore(apt): publish spritz ${RELEASE_TAG}"
             git -C _gh_pages push origin gh-pages
           fi
+
+  publish-docker:
+    name: Publish Multi-Arch Container Images (GHCR)
+    runs-on: ubuntu-latest
+    needs: [security-check, build-binary, publish]
+    permissions:
+      contents: read
+      packages: write
+    if: github.event.release.tag_name != '' || inputs.release_tag != ''
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Download release binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-binary
+          path: _artifacts/binary
+
+      - name: Prepare multi-arch Docker context and tags
+        id: docker_meta
+        run: |
+          mkdir -p _docker_ctx/binaries/amd64 _docker_ctx/binaries/arm64 _docker_ctx/jails
+          cp "_artifacts/binary/spritz-${RELEASE_TAG}-x86_64-unknown-linux-musl" _docker_ctx/binaries/amd64/spritz
+          cp "_artifacts/binary/spritz-cloud-${RELEASE_TAG}-x86_64-unknown-linux-musl" _docker_ctx/binaries/amd64/spritz-cloud
+          cp "_artifacts/binary/spritz-${RELEASE_TAG}-aarch64-unknown-linux-musl" _docker_ctx/binaries/arm64/spritz
+          cp "_artifacts/binary/spritz-cloud-${RELEASE_TAG}-aarch64-unknown-linux-musl" _docker_ctx/binaries/arm64/spritz-cloud
+          chmod 0755 _docker_ctx/binaries/amd64/* _docker_ctx/binaries/arm64/*
+          cp spritz.toml.example cloud.toml.example _docker_ctx/
+          cp jails/*.toml _docker_ctx/jails/
+
+          IMAGE_BASE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          CLEAN_VER="${RELEASE_TAG#v}"
+          SPRITZ_TAGS="${IMAGE_BASE}:${RELEASE_TAG},${IMAGE_BASE}:${CLEAN_VER}"
+          CLOUD_TAGS="${IMAGE_BASE}-cloud:${RELEASE_TAG},${IMAGE_BASE}-cloud:${CLEAN_VER}"
+
+          # Tag major.minor, major, and latest only for stable SemVer releases (no pre-release '-')
+          if [[ "${CLEAN_VER}" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            SPRITZ_TAGS="${SPRITZ_TAGS},${IMAGE_BASE}:v${MAJOR}.${MINOR},${IMAGE_BASE}:v${MAJOR},${IMAGE_BASE}:latest"
+            CLOUD_TAGS="${CLOUD_TAGS},${IMAGE_BASE}-cloud:v${MAJOR}.${MINOR},${IMAGE_BASE}-cloud:v${MAJOR},${IMAGE_BASE}-cloud:latest"
+          fi
+
+          echo "clean_ver=${CLEAN_VER}" >> "${GITHUB_OUTPUT}"
+          echo "spritz_tags=${SPRITZ_TAGS}" >> "${GITHUB_OUTPUT}"
+          echo "cloud_tags=${CLOUD_TAGS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch spritz image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: _docker_ctx
+          file: packaging/docker/Dockerfile.release
+          target: spritz
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.spritz_tags }}
+          build-args: |
+            SPRITZ_VERSION=${{ steps.docker_meta.outputs.clean_ver }}
+
+      - name: Build and push multi-arch spritz-cloud image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: _docker_ctx
+          file: packaging/docker/Dockerfile.release
+          target: spritz-cloud
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.cloud_tags }}
+          build-args: |
+            SPRITZ_VERSION=${{ steps.docker_meta.outputs.clean_ver }}

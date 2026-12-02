@@ -70,11 +70,21 @@ struct RawConfig {
     feeds: BTreeMap<String, RawFeed>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeedMode {
+    #[default]
+    Block,
+    Allow,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFeed {
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default)]
+    mode: FeedMode,
     path: PathBuf,
     feed_id: Option<String>,
     min_v4_prefix: Option<u8>,
@@ -133,6 +143,8 @@ struct RawJail {
     log_path: Option<PathBuf>,
     systemd_units: Option<StringOrVec>,
     syslog_identifier: Option<String>,
+    #[serde(default)]
+    journald_matches: Vec<String>,
     find_time: Option<String>,
     ban_time: Option<String>,
     ban_time_multiplier: Option<f64>,
@@ -158,6 +170,7 @@ pub enum LogSourceKind {
     Journald {
         units: Vec<String>,
         syslog_identifier: Option<String>,
+        matches: Vec<String>,
     },
 }
 
@@ -212,6 +225,7 @@ impl Default for BanSetPolicy {
 #[derive(Debug, Clone)]
 pub struct FeedConfig {
     pub name: String,
+    pub mode: FeedMode,
     pub path: PathBuf,
     pub policy: FeedPolicy,
 }
@@ -237,6 +251,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn has_block_feeds(&self) -> bool {
+        self.feeds.iter().any(|f| f.mode == FeedMode::Block)
+    }
+
     pub fn from_file(path: &Path) -> Result<Self, String> {
         Self::from_file_with_options(path, false)
     }
@@ -376,6 +394,7 @@ fn parse_feed(name: String, raw: RawFeed, base_dir: Option<&Path>) -> Result<Fee
 
     Ok(FeedConfig {
         name,
+        mode: raw.mode,
         path,
         policy: FeedPolicy {
             feed_id: Some(feed_id),
@@ -577,7 +596,9 @@ fn parse_jail(
         .systemd_units
         .map(StringOrVec::into_vec)
         .unwrap_or_default();
-    let has_journald = !units.is_empty() || raw_jail.syslog_identifier.is_some();
+    let mut matches = raw_jail.journald_matches;
+    let has_journald =
+        !units.is_empty() || raw_jail.syslog_identifier.is_some() || !matches.is_empty();
 
     let source = match (raw_jail.log_path, has_journald) {
         (Some(path), false) => LogSourceKind::File(path),
@@ -590,19 +611,25 @@ fn parse_jail(
             if let Some(ref ident) = raw_jail.syslog_identifier {
                 validate_syslog_identifier(ident, &name)?;
             }
+            for m in &matches {
+                validate_journald_match(m, &name)?;
+            }
+            matches.sort();
+            matches.dedup();
             LogSourceKind::Journald {
                 units,
                 syslog_identifier: raw_jail.syslog_identifier,
+                matches,
             }
         }
         (Some(_), true) => {
             return Err(format!(
-                "jail '{name}': specify either 'log_path' or journald selectors ('systemd_units'/'syslog_identifier'), not both"
+                "jail '{name}': specify either 'log_path' or journald selectors ('systemd_units'/'syslog_identifier'/'journald_matches'), not both"
             ));
         }
         (None, false) => {
             return Err(format!(
-                "jail '{name}': must specify 'log_path' or a journald selector ('systemd_units' or 'syslog_identifier')"
+                "jail '{name}': must specify 'log_path' or a journald selector ('systemd_units', 'syslog_identifier', or 'journald_matches')"
             ));
         }
     };
@@ -899,6 +926,39 @@ fn validate_syslog_identifier(ident: &str, jail: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_journald_match(entry: &str, jail: &str) -> Result<(), String> {
+    let Some((field, value)) = entry.split_once('=') else {
+        return Err(format!(
+            "jail '{jail}': invalid journald_matches entry '{entry}' (expected KEY=VALUE)"
+        ));
+    };
+    if field.is_empty()
+        || field.len() > 64
+        || !field
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+        || !field
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(format!(
+            "jail '{jail}': invalid field name '{field}' in journald_matches entry '{entry}'"
+        ));
+    }
+    if value.is_empty()
+        || value.len() > 128
+        || !value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/')
+        })
+    {
+        return Err(format!(
+            "jail '{jail}': invalid value '{value}' in journald_matches entry '{entry}'"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,6 +989,7 @@ fail_regexes = ['bad <HOST>']
             LogSourceKind::Journald {
                 units: vec!["ssh.service".into()],
                 syslog_identifier: None,
+                matches: vec![],
             }
         );
         assert_eq!(cfg.jails[0].ban_time, Duration::from_secs(1800));
@@ -967,6 +1028,7 @@ fail_regexes = ['Bad password attempt for .+ from <HOST>:\d+$']
             LogSourceKind::Journald {
                 units: vec!["ssh.service".into(), "sshd.service".into()],
                 syslog_identifier: Some("sshd".into()),
+                matches: vec![],
             }
         );
 
@@ -977,8 +1039,35 @@ fail_regexes = ['Bad password attempt for .+ from <HOST>:\d+$']
             LogSourceKind::Journald {
                 units: vec![],
                 syslog_identifier: Some("dropbear".into()),
+                matches: vec![],
             }
         );
+
+        let container_toml = r#"
+[jails.docker_nginx]
+journald_matches = ["CONTAINER_NAME=nginx-proxy", "CONTAINER_TAG=edge"]
+fail_regexes = ['^<HOST> ']
+"#;
+        let container_cfg = Config::from_toml_str(container_toml).unwrap();
+        assert_eq!(
+            container_cfg.jails[0].source,
+            LogSourceKind::Journald {
+                units: vec![],
+                syslog_identifier: None,
+                matches: vec![
+                    "CONTAINER_NAME=nginx-proxy".into(),
+                    "CONTAINER_TAG=edge".into()
+                ],
+            }
+        );
+        assert!(Config::from_toml_str(
+            "[jails.bad]\njournald_matches = [\"--unit=evil\"]\nfail_regexes = ['<HOST>']\n"
+        )
+        .is_err());
+        assert!(Config::from_toml_str(
+            "[jails.bad]\njournald_matches = [\"CONTAINER_NAME=a;rm -rf /\"]\nfail_regexes = ['<HOST>']\n"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1167,6 +1256,7 @@ fail_regexes = ['^<HOST> err$']
             LogSourceKind::Journald {
                 units: vec!["sshd.service".into()],
                 syslog_identifier: Some("sshd".into()),
+                matches: vec![],
             }
         );
         assert_eq!(beta.find_time, Duration::from_secs(300));

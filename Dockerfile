@@ -93,13 +93,29 @@ RUN mkdir -p /out && \
 # Minimal Alpine runtime image with nftables (runs the standalone static musl spritz core binary)
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
 
-RUN apk add --no-cache nftables ca-certificates
+RUN apk add --no-cache nftables
 
 COPY --from=builder /usr/local/bin/spritz /usr/local/bin/spritz
 COPY spritz.toml.example /etc/spritz/spritz.toml.example
+COPY jails/ /usr/share/spritz/jails/
 
 ENTRYPOINT ["/usr/local/bin/spritz"]
 CMD ["run", "-c", "/etc/spritz/spritz.toml"]
+
+# Zero-capability Alpine runtime image for spritz-cloud (unprivileged HTTPS feed sync & webhooks)
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime-cloud
+
+RUN apk add --no-cache ca-certificates \
+    && addgroup -S -g 10001 spritz \
+    && adduser -S -u 10001 -G spritz -H -s /sbin/nologin spritz-cloud \
+    && install -d -m 0750 -o spritz-cloud -g spritz /var/lib/spritz/feeds /run/spritz
+
+COPY --from=builder /usr/local/bin/spritz-cloud /usr/local/bin/spritz-cloud
+COPY cloud.toml.example /etc/spritz/cloud.toml.example
+
+USER spritz-cloud:spritz
+ENTRYPOINT ["/usr/local/bin/spritz-cloud"]
+CMD ["run", "-c", "/etc/spritz/cloud.toml"]
 
 # E2E & benchmark harness image: stays on debian:bookworm-slim for apples-to-apples nftables comparisons against fail2ban & CrowdSec
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS e2e
