@@ -10,8 +10,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use clap::ValueEnum;
 use serde::Deserialize;
 use spritz_proto::feed::{
-    parse_ed25519_public_key, FeedPolicy, DEFAULT_MAX_FEED_BYTES, DEFAULT_MAX_FEED_ENTRIES,
-    DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX, HARD_MIN_V6_PREFIX,
+    parse_ed25519_public_key, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
+    DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
+    HARD_MIN_V6_PREFIX,
 };
 
 use crate::ip::IgnoreList;
@@ -80,6 +81,7 @@ struct RawFeed {
     #[serde(default = "default_true")]
     enabled: bool,
     path: PathBuf,
+    feed_id: Option<String>,
     min_v4_prefix: Option<u8>,
     min_v6_prefix: Option<u8>,
     max_entries: Option<usize>,
@@ -361,11 +363,14 @@ fn parse_feed(name: String, raw: RawFeed, base_dir: Option<&Path>) -> Result<Fee
         }
         None => None,
     };
+    let feed_id = raw.feed_id.unwrap_or_else(|| name.clone());
+    validate_feed_id(&feed_id).map_err(|e| format!("feeds.{name}.feed_id: {e}"))?;
 
     Ok(FeedConfig {
         name,
         path,
         policy: FeedPolicy {
+            feed_id: Some(feed_id),
             min_v4_prefix,
             min_v6_prefix,
             max_entries,

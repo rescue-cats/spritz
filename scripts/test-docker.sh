@@ -1016,42 +1016,73 @@ def enc(P):
     x, y, z, _ = P; zi = pow(z, q - 2, q)
     return ((y*zi%q) | (((x*zi%q) & 1) << 255)).to_bytes(32, "little")
 SEED = bytes.fromhex("11" * 32)
-def sign_bytes(data: bytes, expires_at: int):
+def sign_bytes(data: bytes, feed_id: str, serial: int, expires_at: int):
     h = hashlib.sha512(SEED).digest()
     a = (int.from_bytes(h[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
     pk = enc(mul(B, a))
-    msg = f"spritz-feed-v1\nexpires_at:{expires_at}\n".encode() + data
+    msg = f"spritz-feed-v1\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n".encode() + data
     r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), "little") % l
     R = enc(mul(B, r))
     k = int.from_bytes(hashlib.sha512(R + pk + msg).digest(), "little") % l
     sig = R + ((r + k * a) % l).to_bytes(32, "little")
-    return pk.hex(), f"# spritz-feed-sig v1\nexpires_at: {expires_at}\nsig: {sig.hex()}\n"
+    return pk.hex(), f"# spritz-feed-sig v1\nfeed: {feed_id}\nserial: {serial}\nexpires_at: {expires_at}\nsig: {sig.hex()}\n"
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "pubkey":
-        pk, _ = sign_bytes(b"", 0)
+        pk, _ = sign_bytes(b"", "init", 0, 0)
         print(pk)
     elif mode == "write":
-        path, expires_offset = sys.argv[2], int(sys.argv[3])
+        path, feed_id, serial, expires_offset = sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
         body = sys.stdin.buffer.read()
         exp = int(time.time()) + expires_offset
-        _, sig_text = sign_bytes(body, exp)
-        with open(path, "wb") as f: f.write(body)
+        _, sig_text = sign_bytes(body, feed_id, serial, exp)
         with open(path + ".sig", "w") as f: f.write(sig_text)
+        with open(path, "wb") as f: f.write(body)
 PY
 
   PUBKEY="$(python3 /tmp/feed-e2e/sign_feed.py pubkey)"
   SELF_IP="$(ip -4 -o addr show eth0 | awk "{print \$4}" | cut -d/ -f1 | head -n1)"
   GW_IP="$(ip route show default | awk "{print \$3; exit}")"
 
-  # Initial signed feed blocks host gateway GW_IP, lists SELF_IP (must be overridden by @ignore_v4!),
+  # Generate ephemeral CA + TLS server certificate for HTTPS feed mirror on SELF_IP:18443
+  # (Using non-loopback SELF_IP exercises production SafeResolver with zero loopback bypass!)
+  mkdir -p /tmp/feed-e2e/tls
+  cat > /tmp/feed-e2e/tls/ca.cnf << "EOF"
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+EOF
+  cat > /tmp/feed-e2e/tls/srv.cnf << EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:${SELF_IP}
+EOF
+  openssl ecparam -name prime256v1 -genkey -noout -out /tmp/feed-e2e/tls/ca.key 2>/dev/null
+  openssl req -new -key /tmp/feed-e2e/tls/ca.key -subj "/CN=spritz-e2e-ca" -out /tmp/feed-e2e/tls/ca.csr 2>/dev/null
+  openssl x509 -req -in /tmp/feed-e2e/tls/ca.csr -signkey /tmp/feed-e2e/tls/ca.key -days 2 \
+    -extfile /tmp/feed-e2e/tls/ca.cnf -out /tmp/feed-e2e/tls/ca.pem 2>/dev/null
+  openssl ecparam -name prime256v1 -genkey -noout -out /tmp/feed-e2e/tls/srv.key 2>/dev/null
+  openssl req -new -key /tmp/feed-e2e/tls/srv.key -subj "/CN=${SELF_IP}" -out /tmp/feed-e2e/tls/srv.csr 2>/dev/null
+  openssl x509 -req -in /tmp/feed-e2e/tls/srv.csr -CA /tmp/feed-e2e/tls/ca.pem -CAkey /tmp/feed-e2e/tls/ca.key \
+    -CAcreateserial -days 2 -extfile /tmp/feed-e2e/tls/srv.cnf -out /tmp/feed-e2e/tls/srv.pem 2>/dev/null
+  chmod 0644 /tmp/feed-e2e/tls/ca.pem
+
+  # Initial signed feed (serial=10) blocks host gateway GW_IP, lists SELF_IP (must be overridden by @ignore_v4!),
   # adds IPv6 CIDR, and includes loopback 127.0.0.1 (must be stripped).
   printf "; Signed live test feed\n%s/32 ; host gateway\n%s/32 ; self IP must survive\n2001:db8:feed::/48\n127.0.0.1 ; stripped\n" \
     "${GW_IP}" "${SELF_IP}" \
-    | python3 /tmp/feed-e2e/sign_feed.py write /tmp/feed-e2e/srv/signed-drop.list 3600
+    | python3 /tmp/feed-e2e/sign_feed.py write /tmp/feed-e2e/srv/signed-drop.list signed-drop 10 3600
 
-  # Start HTTP feed server + TCP 8088 / UDP 5354 responders
-  python3 -m http.server 18888 --bind 127.0.0.1 --directory /tmp/feed-e2e/srv >/tmp/feed-e2e/http.log 2>&1 &
+  # Start real HTTPS feed server on SELF_IP:18443 + TCP 8088 / UDP 5354 responders
+  python3 -u -c "
+import functools, http.server, ssl
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=\"/tmp/feed-e2e/srv\")
+httpd = http.server.ThreadingHTTPServer((\"${SELF_IP}\", 18443), handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(\"/tmp/feed-e2e/tls/srv.pem\", \"/tmp/feed-e2e/tls/srv.key\")
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd.serve_forever()
+" >/tmp/feed-e2e/https.log 2>&1 &
   python3 -u -c "
 import socket, threading
 def serve_tcp():
@@ -1076,12 +1107,12 @@ threading.Event().wait()
 [global]
 output_dir = "/var/lib/spritz/feeds"
 request_timeout = "5s"
+ca_cert = "/tmp/feed-e2e/tls/ca.pem"
 
 [feeds.signed-drop]
-url = "http://127.0.0.1:18888/signed-drop.list"
-signature_url = "http://127.0.0.1:18888/signed-drop.list.sig"
+url = "https://${SELF_IP}:18443/signed-drop.list"
+signature_url = "https://${SELF_IP}:18443/signed-drop.list.sig"
 public_key = "${PUBKEY}"
-allow_insecure_http = true
 interval = "10m"
 EOF
   chown spritz-cloud:root /etc/spritz/cloud.toml
@@ -1200,15 +1231,33 @@ s.close()
 """)
 assert self_ok.returncode == 0, f"self-IP traffic was blocked by feed despite @ignore_v4: {self_ok.stderr}"
 
-# 4. Serve a validly-signed poisoned `0.0.0.0/0` feed and send SIGHUP to `spritz-cloud run`
-#    -> spritz-cloud MUST reject it and preserve the healthy on-disk feed
-r = dexec("python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "3600", input_data="0.0.0.0/0\n")
+# 4. Serve a validly-signed poisoned `0.0.0.0/0` feed (serial=11) and send SIGHUP to `spritz-cloud run`
+#    -> spritz-cloud MUST reject it and preserve the healthy on-disk feed (and serial watermark 10)
+r = dexec("python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "signed-drop", "11", "3600", input_data="0.0.0.0/0\n")
 assert r.returncode == 0, r.stderr
 dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
 time.sleep(0.8)
 assert not probe_tcp(), "poisoned /0 update must NOT wipe previously active healthy feed"
 nft_feed = dexec("nft", "list", "set", "inet", "spritz_feeds", "feed_v4").stdout
 assert "0.0.0.0/0" not in nft_feed
+
+# 4b. Cross-feed substitution (valid signature for feed='other-feed', serial=12) MUST be rejected
+r = dexec("python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "other-feed", "12", "3600", input_data="198.51.100.0/24\n")
+assert r.returncode == 0, r.stderr
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
+time.sleep(0.8)
+cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
+assert "feed_id mismatch" in cloud_log, f"expected cross-feed rejection in cloud.log: {cloud_log}"
+assert not probe_tcp(), "cross-feed substitution must NOT replace active feed"
+
+# 4c. Rollback replay (valid unexpired signature with serial=9 < 10) MUST be rejected across SIGHUP
+r = dexec("python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "signed-drop", "9", "3600", input_data="198.51.100.0/24\n")
+assert r.returncode == 0, r.stderr
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
+time.sleep(0.8)
+cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
+assert "rollback detected" in cloud_log, f"expected rollback rejection in cloud.log: {cloud_log}"
+assert not probe_tcp(), "rollback replay must NOT replace active feed"
 
 # 5. Simulate compromised spritz-cloud tampering /var/lib/spritz/feeds/signed-drop.list directly
 #    -> spritz core Ed25519 verifier MUST reject the forged CIDR (198.18.99.99)
@@ -1231,10 +1280,10 @@ while time.monotonic() < deadline:
 else:
     raise AssertionError(f"nft flush ruleset did not restore feed_v4/feed_v6: {st}")
 
-# 7. Publish a new valid signed feed removing host gateway IP and send SIGHUP to `spritz-cloud run`
+# 7. Publish a new valid signed feed (serial=20) removing host gateway IP and send SIGHUP to `spritz-cloud run`
 #    -> host TCP 8088 & UDP 5354 connectivity MUST recover automatically!
 r = dexec(
-    "python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "3600",
+    "python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "signed-drop", "20", "3600",
     input_data="198.51.100.0/24\n203.0.113.0/24\n2001:db8:feed::/48\n"
 )
 assert r.returncode == 0, r.stderr
@@ -1249,6 +1298,19 @@ else:
 
 st = get_status()
 assert st["feed_v4_count"] == 2 and st["feed_v6_count"] == 1, f"expected updated feed counts (2, 1): {st}"
+
+# 7b. Simulate compromised spritz-cloud replaying an older valid serial (serial=15 < 20) directly to disk
+#     -> spritz core MUST reject the rollback and keep host connectivity open!
+gw_ip = dexec("sh", "-c", "ip route show default | awk '{print $3; exit}'").stdout.strip()
+r = dexec(
+    "python3", "/tmp/feed-e2e/sign_feed.py", "write", "/var/lib/spritz/feeds/signed-drop.list", "signed-drop", "15", "3600",
+    input_data=f"{gw_ip}/32\n"
+)
+assert r.returncode == 0, r.stderr
+time.sleep(0.6)
+assert probe_tcp(), "spritz core accepted rollback serial=15 < 20!"
+spritz_log = dexec("cat", "/tmp/feed-e2e/spritz.log").stdout
+assert "rollback detected" in spritz_log, f"expected core rollback rejection log: {spritz_log}"
 
 # 8. Backdate feed file mtime past max_age (1h) and SIGHUP spritz -> MUST fail open (0 feed entries)
 assert dexec("touch", "-d", "2 hours ago", "/var/lib/spritz/feeds/signed-drop.list").returncode == 0

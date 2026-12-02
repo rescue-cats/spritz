@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ipnet::{Ipv4Net, Ipv6Net};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
-use spritz_proto::feed::{load_feed_file, signature_path_for, FeedError};
+use spritz_proto::feed::{load_feed_file_with_min_serial, signature_path_for, FeedError};
 
 use crate::config::{FeedConfig, LogFormat};
 use crate::logging::emit_log;
@@ -17,6 +17,7 @@ struct LoadedFeed {
     v4: Vec<Ipv4Net>,
     v6: Vec<Ipv6Net>,
     loaded_at: Option<SystemTime>,
+    last_serial: Option<u64>,
     signature_expires_at: Option<u64>,
 }
 
@@ -54,6 +55,38 @@ impl FeedManager {
         self.dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Preserve monotonic anti-rollback serial watermarks across SIGHUP config reloads
+    /// for feeds whose name, feed_id, and Ed25519 public key did not change.
+    pub(super) fn carry_over_serials(&mut self, previous: &FeedManager) {
+        let prev_serials: HashMap<(&str, Option<&str>, Option<&str>), u64> = previous
+            .configs
+            .iter()
+            .zip(previous.loaded.iter())
+            .filter_map(|(cfg, slot)| {
+                slot.last_serial.map(|s| {
+                    (
+                        (
+                            cfg.name.as_str(),
+                            cfg.policy.feed_id.as_deref(),
+                            cfg.policy.public_key_hex.as_deref(),
+                        ),
+                        s,
+                    )
+                })
+            })
+            .collect();
+        for (cfg, slot) in self.configs.iter().zip(self.loaded.iter_mut()) {
+            let key = (
+                cfg.name.as_str(),
+                cfg.policy.feed_id.as_deref(),
+                cfg.policy.public_key_hex.as_deref(),
+            );
+            if let Some(&serial) = prev_serials.get(&key) {
+                slot.last_serial = Some(serial);
+            }
+        }
+    }
+
     /// Load all configured feeds from disk, apply guardrails/Ed25519 verification,
     /// aggregate CIDRs across feeds, and return `Some((v4, v6))` if the active set changed
     /// (or if `force_return` is true, e.g. at startup/reload).
@@ -69,7 +102,7 @@ impl FeedManager {
         let now_unix = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
         for (cfg, slot) in self.configs.iter().zip(self.loaded.iter_mut()) {
-            match load_feed_file(&cfg.path, &cfg.policy, now) {
+            match load_feed_file_with_min_serial(&cfg.path, &cfg.policy, slot.last_serial, now) {
                 Ok(parsed) => {
                     let v4_len = parsed.v4.len();
                     let v6_len = parsed.v6.len();
@@ -78,6 +111,9 @@ impl FeedManager {
                     slot.v4 = parsed.v4;
                     slot.v6 = parsed.v6;
                     slot.loaded_at = Some(now);
+                    if let Some(serial) = parsed.signature_serial {
+                        slot.last_serial = Some(serial);
+                    }
                     slot.signature_expires_at = parsed.signature_expires_at;
                     if changed || force_return {
                         emit_log(
@@ -98,6 +134,7 @@ impl FeedManager {
                                     "v4_cidrs": v4_len,
                                     "v6_cidrs": v6_len,
                                     "skipped_special": skipped,
+                                    "signature_serial": slot.last_serial,
                                     "signature_expires_at": slot.signature_expires_at,
                                 })
                             },

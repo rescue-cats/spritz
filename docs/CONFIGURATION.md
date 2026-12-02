@@ -198,9 +198,10 @@ Emits one NDJSON object per line to `stderr` with UTC RFC 3339 `ts`, `level`, `e
 | `max_entries` | `100000` | Maximum parsed entries per feed. |
 | `max_file_bytes` | `8388608` | Maximum feed file size in bytes (8 MiB, enforced with `O_NONBLOCK` regular-file check). |
 | `max_age` | *(none)* | Optional staleness TTL (e.g. `"48h"`); expired feeds fail open cleanly. |
-| `public_key` | *(none)* | Optional 64-char hex Ed25519 public key. When set, requires a valid, unexpired detached `<path>.sig` signature verified inside `spritz` core. |
+| `public_key` | *(none)* | Optional 64-char hex Ed25519 public key. When set, requires a valid, unexpired detached `<path>.sig` signature verified inside `spritz` core, cryptographically bound to `feed_id` and monotonic `serial` (anti-rollback). |
+| `feed_id` | `<section name>` | Optional expected feed identifier bound into the Ed25519 `.sig` envelope (`feed:` field) to prevent cross-feed substitution under a shared signing key. |
 
-To automatically sync public or signed HTTPS feeds with strict privilege separation, install the optional zero-capability companion **`spritz-cloud`** (`/etc/spritz/cloud.toml`, mode `0600` owned by `spritz-cloud:spritz-cloud`; see [`cloud.toml.example`](../cloud.toml.example)). `spritz-cloud` fetches feeds over HTTPS (`ETag`/`If-Modified-Since`), pre-validates syntax/prefix floors/signatures, and writes atomically into `/var/lib/spritz/feeds/`, where `spritz` reloads them live via inotify.
+To automatically sync public or signed HTTPS feeds with strict privilege separation, install the optional zero-capability companion **`spritz-cloud`** (`/etc/spritz/cloud.toml`, mode `0600` owned by `spritz-cloud:root`; see [`cloud.toml.example`](../cloud.toml.example)). `spritz-cloud` strictly enforces HTTPS-only (plain `http://` URLs and HTTPS-to-HTTP redirect downgrades are never allowed), blocks SSRF connections to loopback/link-local/cloud-metadata ranges (supporting optional `global.ca_cert` for internal enterprise HTTPS mirrors), pre-validates syntax/prefix floors/signatures/serials, and writes atomically into `/var/lib/spritz/feeds/`, where `spritz` reloads them live via inotify.
 
 ---
 
