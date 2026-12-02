@@ -121,7 +121,7 @@ ignore_ips = [
 # Each `[jails.<name>]` defines an independent detection rule set.
 # - Jail names allow [A-Za-z0-9_.:/ -]{1,64} and appear in nftables ban comments.
 # - Every jail must specify EITHER `log_path` OR journald selectors
-#   (`systemd_units` and/or `syslog_identifier`), never both.
+#   (`systemd_units`, `syslog_identifier`, and/or `journald_matches`), never both.
 # - All timing, threshold, and escalation fields inherit `[global]` if omitted.
 # - Per-jail `ignore_ips` merges with `[global].ignore_ips` (userspace check for that jail).
 
@@ -132,8 +132,9 @@ enabled = true
 # Matches both Debian/Ubuntu (ssh.service) and RHEL/Fedora/Arch/openSUSE (sshd.service).
 systemd_units = ["ssh.service", "sshd.service"]
 # Alternatively, filter by syslog identifier (`journalctl --identifier=...`),
-# or tail a plain log file instead of journald:
+# raw journald FIELD=VALUE matches (e.g. Docker/Podman containers), or tail a plain log file:
 # syslog_identifier = "sshd"
+# journald_matches = ["CONTAINER_NAME=my-nginx"]
 # log_path = "/var/log/auth.log"
 
 # Thresholds & timing (all optional; inherit `[global]` when omitted):
@@ -222,18 +223,23 @@ fail_regexes = [
 ]
 
 # =============================================================================
-# Optional External Threat Feeds (`feed_v4` / `feed_v6` nftables interval sets)
+# Optional External Feeds (`mode = "block"` or `mode = "allow"`)
 # =============================================================================
 # `spritz` core stays 100% network-free and watches local CIDR files via inotify.
 # Use the optional unprivileged `spritz-cloud` companion (`cloud.toml.example`)
 # or any external script to write atomic CIDR lists into `/var/lib/spritz/feeds/`.
-# All feeds are evaluated AFTER `ignore_interfaces` / `ignore_v4` / `ignore_v6`
-# and enforce hard prefix floors (refusing /0-/7 v4 & /0-/15 v6), special-range
-# stripping, entry caps, optional `max_age` staleness expiry, and optional Ed25519
-# detached `.sig` signature verification.
+# - `mode = "block"` (default): populates `feed_v4` / `feed_v6` nftables interval
+#   sets evaluated AFTER `ignore_interfaces` / `ignore_v4` / `ignore_v6`.
+# - `mode = "allow"`: populates kernel `ignore_v4` / `ignore_v6` `return` sets
+#   AND userspace ignore protection (ideal for Cloudflare, Fastly, CDN, or office
+#   CIDR lists that must override both reactive jails and block feeds).
+# Both modes enforce hard prefix floors (refusing /0-/7 v4 & /0-/15 v6),
+# special-range stripping, entry caps, optional `max_age` staleness expiry,
+# and optional Ed25519 detached `.sig` signature verification.
 #
 # [feeds.spamhaus-drop]
 # enabled = false
+# mode = "block"
 # path = "/var/lib/spritz/feeds/spamhaus-drop.list"
 # min_v4_prefix = 8
 # min_v6_prefix = 16
@@ -242,3 +248,11 @@ fail_regexes = [
 # # Single key or rotation list (mutually exclusive; supports zero-downtime key rotation):
 # # public_key = "<64-char-hex-ed25519-public-key>" # requires <path>.sig
 # # public_keys = ["<old-64-char-hex-key>", "<new-64-char-hex-key>"]
+#
+# [feeds.cloudflare-allow]
+# enabled = false
+# mode = "allow"
+# path = "/var/lib/spritz/feeds/cloudflare-v4.list"
+# min_v4_prefix = 12
+# max_entries = 1000
+# max_age = "7d"

@@ -50,7 +50,8 @@ Jail names must match `[A-Za-z0-9_.:/ -]{1,64}` and are stored in the nftables e
 | `enabled` | bool | `true` | Set `false` to skip the jail (still inspectable with `--include-disabled` in `check` / `test`). |
 | `log_path` | path | — | Plain log file to tail (supports rotation, `copytruncate`, and missing parent directories). Mutually exclusive with journald selectors. |
 | `systemd_units` | string \| list of strings | `[]` | One or more systemd units passed to `journalctl -u` (e.g. `"postfix.service"` or `["ssh.service", "sshd.service"]`). Mutually exclusive with `log_path`. |
-| `syslog_identifier` | string | — | Optional `journalctl -t` syslog identifier. Always pair with `systemd_units` on multi-user hosts (`SYSLOG_IDENTIFIER` alone is forgeable by unprivileged local users and triggers a `--strict` warning). |
+| `syslog_identifier` | string | — | Optional `journalctl -t` syslog identifier. Always pair with `systemd_units` or `journald_matches` on multi-user hosts (`SYSLOG_IDENTIFIER` alone is forgeable by unprivileged local users and triggers a `--strict` warning). |
+| `journald_matches` | list of strings | `[]` | Optional raw `journalctl` `FIELD=VALUE` match filters (e.g. `["CONTAINER_NAME=my-nginx"]` or `["CONTAINER_TAG=edge-proxy"]` for Docker/Podman journald logging drivers). Keys must match `[A-Z_][A-Z0-9_]{0,63}` and values `[A-Za-z0-9._:@/-]{1,128}`. Mutually exclusive with `log_path`. |
 | `fail_regexes` | list of strings | **required** | Linear-time Rust regex patterns. Each must contain `<HOST>` or a named `(?P<ip>...)` capture group. |
 | `ignore_regexes` | list of strings | `[]` | Optional linear-time Rust regex patterns; matching lines are ignored for this jail. |
 | `find_time` | duration | inherits `[global]` | Jail-specific failure window. |
@@ -186,15 +187,18 @@ Emits one NDJSON object per line to `stderr` with UTC RFC 3339 `ts`, `level`, `e
 
 ---
 
-## External Threat Feeds (`[feeds.<name>]`) & `spritz-cloud`
+## External Feeds (`[feeds.<name>]`), `spritz-cloud` & Webhooks
 
-`spritz` core stays strictly offline (`RestrictAddressFamilies=AF_UNIX AF_NETLINK`) and enforces local IP/CIDR blocklist files in dedicated `feed_v4` / `feed_v6` `nftables` interval sets (`flags interval; auto-merge; policy memory;`), evaluated **after** `ignore_interfaces` / `ignore_v4` / `ignore_v6` `return` rules and **before** reactive `banned_*` rules. When no feeds are configured, zero feed sets or chain rules are emitted.
+`spritz` core stays strictly offline (`RestrictAddressFamilies=AF_UNIX AF_NETLINK`) and enforces local IP/CIDR files via inotify in two modes:
+- **`mode = "block"` (default)**: populates dedicated `feed_v4` / `feed_v6` `nftables` interval sets (`flags interval; auto-merge; policy memory;`), evaluated **after** `ignore_interfaces` / `ignore_v4` / `ignore_v6` `return` rules and **before** reactive `banned_*` rules. When no block feeds are configured, zero feed sets or chain rules are emitted.
+- **`mode = "allow"`**: merges verified CIDRs into kernel `ignore_v4` / `ignore_v6` `return` sets **and** userspace ignore protection (preventing reactive bans, prefix coalescing, and block-feed drops against dynamic CDN/edge/office IP lists such as Cloudflare or Fastly).
 
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Toggle feed without deleting config. |
-| `path` | *(required)* | Local CIDR file path (newline-delimited IPs/CIDRs; `#` and `;` inline comments supported, e.g. Spamhaus DROP). Relative paths resolve against `spritz.toml`'s directory. |
-| `min_v4_prefix` | `8` | Minimum allowed IPv4 CIDR prefix length (`8..=32`). Broader prefixes (e.g. `0.0.0.0/0`) reject the entire feed atomically. |
+| `mode` | `"block"` | `"block"` (drop via `feed_v4`/`feed_v6`) or `"allow"` (allowlist via `ignore_v4`/`ignore_v6` and userspace ban protection). |
+| `path` | *(required)* | Local CIDR file path (newline-delimited IPs/CIDRs; `#` and `;` inline comments supported, e.g. Spamhaus DROP or Cloudflare IP lists). Relative paths resolve against `spritz.toml`'s directory. |
+| `min_v4_prefix` | `8` | Minimum allowed IPv4 CIDR prefix length (`8..=32`). Broader prefixes (e.g. `0.0.0.0/0`) reject the entire feed atomically in both `block` and `allow` modes. |
 | `min_v6_prefix` | `16` | Minimum allowed IPv6 CIDR prefix length (`16..=128`). |
 | `max_entries` | `100000` | Maximum parsed entries per feed. |
 | `max_file_bytes` | `8388608` | Maximum feed file size in bytes (8 MiB, enforced with `O_NONBLOCK` regular-file check). |
@@ -211,7 +215,22 @@ spritz-cloud sign --key /root/feed-signing.seed --feed-id my-feed --serial 1 --e
 spritz-cloud verify --public-key <hex> --feed-id my-feed --min-serial 1 my-feed.list
 ```
 
-To automatically sync public or signed HTTPS feeds (and optionally receive local `AF_UNIX` ban & status events over `signal_socket = "/run/spritz/signals.sock"`) with strict privilege separation, install the optional zero-capability companion **`spritz-cloud`** (`/etc/spritz/cloud.toml`, mode `0600` owned by `spritz-cloud:root`; see [`cloud.toml.example`](../cloud.toml.example)). The `spritz-cloud` Debian package automatically provisions the `spritz-cloud` user, `spritz` group, `/var/lib/spritz/feeds` (`0750 spritz-cloud:spritz`), `/run/spritz` (`RuntimeDirectory=spritz`, mode `0750`), and a systemd drop-in (`/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf` from [`contrib/spritz-cloud-dropin.conf`](../contrib/spritz-cloud-dropin.conf)) granting `spritz.service` `SupplementaryGroups=spritz` and `ReadWritePaths=-/run/spritz`; static-binary installs should install that drop-in manually under `/etc/systemd/system/spritz.service.d/`. `spritz-cloud` strictly enforces HTTPS-only (plain `http://` URLs and HTTPS-to-HTTP redirect downgrades are never allowed), blocks SSRF connections to loopback/link-local/cloud-metadata ranges (supporting optional `global.ca_cert` for internal enterprise HTTPS mirrors), pre-validates syntax/prefix floors/signatures/serials (seeding anti-rollback serials from existing verified on-disk `.sig` files across restarts), and writes atomically into `/var/lib/spritz/feeds/`, where `spritz` reloads them live via inotify.
+To automatically sync public or signed HTTPS feeds and optionally forward local `AF_UNIX` ban & status events (`signal_socket = "/run/spritz/signals.sock"`) to Slack, Discord, or custom HTTPS webhooks with strict privilege separation, install the optional zero-capability companion **`spritz-cloud`** (`/etc/spritz/cloud.toml`, mode `0600` owned by `spritz-cloud:root`; see [`cloud.toml.example`](../cloud.toml.example)). Both the Debian (`.deb`) and RHEL/Fedora/AlmaLinux (`.rpm`) `spritz-cloud` packages automatically provision the `spritz-cloud` user, `spritz` group, `/var/lib/spritz/feeds` (`0750 spritz-cloud:spritz`), `/run/spritz` (`RuntimeDirectory=spritz`, mode `0750`), and the `spritz.service.d/10-spritz-cloud.conf` systemd drop-in ([`contrib/spritz-cloud-dropin.conf`](../contrib/spritz-cloud-dropin.conf)) granting `spritz.service` `SupplementaryGroups=spritz` and `ReadWritePaths=-/run/spritz`; static-binary installs should install that drop-in manually under `/etc/systemd/system/spritz.service.d/`. `spritz-cloud` strictly enforces HTTPS-only (plain `http://` URLs and HTTPS-to-HTTP redirect downgrades are never allowed), blocks SSRF connections to loopback/link-local/cloud-metadata ranges (supporting optional `global.ca_cert` for internal enterprise HTTPS mirrors), pre-validates syntax/prefix floors/signatures/serials (seeding anti-rollback serials from existing verified on-disk `.sig` files across restarts), and writes atomically into `/var/lib/spritz/feeds/`, where `spritz` reloads them live via inotify.
+
+### Alert Webhooks (`[webhooks.<name>]` in `cloud.toml`)
+
+Enabled `[webhooks.<name>]` targets require `[global].signal_socket` to be configured in both `spritz.toml` and `cloud.toml`. Deliveries run asynchronously from a bounded in-memory queue (never blocking feed syncs or `spritz` core) using the same HTTPS-only + SSRF-blocking HTTP client.
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `true` | Toggle webhook without deleting config. |
+| `url` | *(required)* | Strict `https://` destination URL (`http://` and SSRF destinations are rejected). |
+| `format` | `"json"` | Payload format: `"json"` (versioned `spritz-proto::ipc` JSON), `"slack"` (`{"text": ...}`), or `"discord"` (`{"content": ...}`). |
+| `events` | `["ban"]` | Non-empty list of event types to deliver (`"ban"`, `"status"`). |
+| `jails` | `[]` | Optional jail name filter for `ban` events (empty matches all jails). |
+| `min_strike` | `1` | Minimum escalation strike count required to fire a `ban` webhook (`>= 1`). |
+| `max_per_minute` | `30` | Per-webhook 60-second sliding-window rate limit (`1..=600`). |
+| `bearer_token` | *(none)* | Optional `Authorization: Bearer <token>` header. |
 
 ---
 

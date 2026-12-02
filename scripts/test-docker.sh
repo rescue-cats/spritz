@@ -1073,10 +1073,30 @@ EOF
     "${GW_IP}" "${SELF_IP}" \
     | python3 /tmp/feed-e2e/sign_feed.py write /tmp/feed-e2e/srv/signed-drop.list signed-drop 10 3600
 
-  # Start real HTTPS feed server on SELF_IP:18443 + TCP 8088 / UDP 5354 responders
+  # Initial allowlist feed protecting 198.51.100.55/32
+  printf "# Trusted edge allowlist\n198.51.100.55/32\n" > /var/lib/spritz/feeds/trusted-edge.list
+  chown spritz-cloud:spritz /var/lib/spritz/feeds/trusted-edge.list
+  chmod 0640 /var/lib/spritz/feeds/trusted-edge.list
+
+  # Start real HTTPS feed + webhook receiver server on SELF_IP:18443 + TCP 8088 / UDP 5354 responders
   python3 -u -c "
-import functools, http.server, ssl
-handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=\"/tmp/feed-e2e/srv\")
+import functools, http.server, json, ssl
+class FeedAndWebhookHandler(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get(\"Content-Length\", \"0\"))
+        raw = self.rfile.read(length).decode(\"utf-8\", errors=\"replace\")
+        rec = {
+            \"path\": self.path,
+            \"auth\": self.headers.get(\"Authorization\", \"\"),
+            \"body\": json.loads(raw) if raw else {},
+        }
+        with open(\"/tmp/feed-e2e/webhooks.jsonl\", \"a\") as f:
+            f.write(json.dumps(rec) + \"\\n\")
+        self.send_response(200)
+        self.send_header(\"Content-Type\", \"application/json\")
+        self.end_headers()
+        self.wfile.write(b\"{\\\"ok\\\":true}\")
+handler = functools.partial(FeedAndWebhookHandler, directory=\"/tmp/feed-e2e/srv\")
 httpd = http.server.ThreadingHTTPServer((\"${SELF_IP}\", 18443), handler)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(\"/tmp/feed-e2e/tls/srv.pem\", \"/tmp/feed-e2e/tls/srv.key\")
@@ -1119,6 +1139,15 @@ url = "https://${SELF_IP}:18443/signed-drop.list"
 signature_url = "https://${SELF_IP}:18443/signed-drop.list.sig"
 public_key = "${PUBKEY}"
 interval = "10m"
+
+[webhooks.ops-slack]
+url = "https://${SELF_IP}:18443/webhook"
+format = "slack"
+events = ["ban"]
+jails = ["dummy"]
+min_strike = 1
+max_per_minute = 30
+bearer_token = "e2e-webhook-token"
 EOF
   chown spritz-cloud:root /etc/spritz/cloud.toml
   chmod 0600 /etc/spritz/cloud.toml
@@ -1141,6 +1170,11 @@ fail_regexes = ["^FAIL <HOST>$"]
 [feeds.signed-drop]
 path = "/var/lib/spritz/feeds/signed-drop.list"
 public_key = "${PUBKEY}"
+max_age = "1h"
+
+[feeds.trusted-edge]
+mode = "allow"
+path = "/var/lib/spritz/feeds/trusted-edge.list"
 max_age = "1h"
 EOF
 
@@ -1287,6 +1321,36 @@ while time.monotonic() < deadline:
 else:
     raise AssertionError(f"nft flush ruleset did not restore feed_v4/feed_v6: {st}")
 
+# 6b. Verify live `mode = "allow"` feed:
+#     (a) protects 198.51.100.55 in ignore_v4 AND prevents reactive jail bans even with max_retries=1
+#     (b) dynamically adding GW_IP to trusted-edge.list immediately overrides @feed_v4 drop (TCP recovers),
+#         and reverting trusted-edge.list re-blocks GW_IP!
+st = get_status()
+assert any(x in ("198.51.100.55", "198.51.100.55/32") for x in st.get("ignore_v4", [])), f"allowlist feed missing from ignore_v4: {st}"
+dexec("bash", "-c", 'echo "FAIL 198.51.100.55" >> /tmp/feed-e2e/auth.log')
+time.sleep(0.4)
+st = get_status()
+assert "198.51.100.55" not in [b["ip"] for b in st.get("bans", [])], f"allowlist feed IP was reactively banned: {st}"
+
+gw_ip = dexec("sh", "-c", "ip route show default | awk '{print $3; exit}'").stdout.strip()
+dexec("bash", "-c", f'printf "198.51.100.55/32\\n{gw_ip}/32\\n" > /var/lib/spritz/feeds/trusted-edge.list.tmp && mv /var/lib/spritz/feeds/trusted-edge.list.tmp /var/lib/spritz/feeds/trusted-edge.list')
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if probe_tcp():
+        break
+    time.sleep(0.15)
+else:
+    raise AssertionError("allowlist feed adding GW_IP did not override @feed_v4 drop in time")
+
+dexec("bash", "-c", 'printf "198.51.100.55/32\\n" > /var/lib/spritz/feeds/trusted-edge.list.tmp && mv /var/lib/spritz/feeds/trusted-edge.list.tmp /var/lib/spritz/feeds/trusted-edge.list')
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if not probe_tcp():
+        break
+    time.sleep(0.15)
+else:
+    raise AssertionError("removing GW_IP from allowlist feed did not restore @feed_v4 drop in time")
+
 # 7. Publish a new valid signed feed (serial=20) removing host gateway IP and send SIGHUP to `spritz-cloud run`
 #    -> host TCP 8088 & UDP 5354 connectivity MUST recover automatically!
 r = dexec(
@@ -1331,12 +1395,28 @@ while time.monotonic() < deadline:
 else:
     raise AssertionError(f"stale feed past max_age did not fail open: {st}")
 
-# 9. Verify live AF_UNIX SOCK_DGRAM IPC ban & status snapshot delivery to zero-cap spritz-cloud
+# 9. Verify live AF_UNIX SOCK_DGRAM IPC ban & status snapshot delivery AND live HTTPS webhook POST
 sock_mode = dexec("stat", "-c", "%a", "/run/spritz/signals.sock").stdout.strip()
 assert sock_mode == "620", f"expected signal_socket mode 620, got {sock_mode}"
 cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
 assert "IPC BAN jail=dummy target=198.51.100.77" in cloud_log, f"missing IPC BAN in cloud.log: {cloud_log}"
 assert "IPC STATUS table=spritz_feeds" in cloud_log, f"missing IPC STATUS in cloud.log: {cloud_log}"
+
+deadline = time.monotonic() + 5.0
+webhook_records = []
+while time.monotonic() < deadline:
+    r = dexec("cat", "/tmp/feed-e2e/webhooks.jsonl")
+    if r.returncode == 0 and r.stdout.strip():
+        webhook_records = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        if any("198.51.100.77" in rec.get("body", {}).get("text", "") for rec in webhook_records):
+            break
+    time.sleep(0.15)
+else:
+    raise AssertionError(f"expected live HTTPS Slack webhook for 198.51.100.77, got records={webhook_records} cloud_log={cloud_log}")
+matched_wh = [rec for rec in webhook_records if "198.51.100.77" in rec.get("body", {}).get("text", "")][0]
+assert matched_wh["path"] == "/webhook", f"unexpected webhook path: {matched_wh}"
+assert matched_wh["auth"] == "Bearer e2e-webhook-token", f"missing bearer auth on webhook: {matched_wh}"
+assert "dummy" in matched_wh["body"]["text"], f"missing jail name in Slack webhook text: {matched_wh}"
 
 # 10. Verify `spritz-cloud keygen`, `sign`, and multi-key `verify` CLI workflow end-to-end
 r1 = dexec("/usr/local/bin/spritz-cloud", "keygen", "--out", "/tmp/feed-e2e/rot1.seed")
