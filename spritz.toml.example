@@ -59,6 +59,23 @@ max_tracked_ips = 65536
 # Longer lines are safely truncated and skip `$`-anchored patterns to block spoofing.
 max_line_bytes = 16384
 
+# Kernel nftables ban-set flood protection (4-layer defense against slab exhaustion):
+# - Layer 1 (always on): `policy memory;` on all ban sets, zero per-element counters.
+# - Layer 2 (prefix coalescing): promote dense child bans into O(1) `/48` or `/24` sets
+#   while refusing to coalesce any prefix overlapping `ignore_ips`/`ignore_self`/special ranges.
+#   Set to 0 to disable. IPv4 `/24` coalescing is opt-in (0 by default) for CGNAT safety.
+coalesce_v6_48_threshold = 16
+coalesce_v4_24_threshold = 0
+# - Layer 3 (pressure shedding): once active bans reach `ban_pressure_watermark`, shed
+#   element comments and scale first-strike TTLs linearly down toward `ban_pressure_min_time`
+#   (repeat offenders with escalation strike > 1 keep their full escalated TTL). Set 0 to disable.
+ban_pressure_watermark = 8192
+ban_pressure_min_time = "5m"
+# - Layer 4 (fail-closed eviction cap): hard ceiling on active kernel ban entries; when exceeded,
+#   prunes expired entries and atomically evicts the soonest-to-expire entries so new attackers
+#   are always banned. Set 0 to disable.
+max_active_bans = 65536
+
 # Daemon log format written to stderr: "text" (default) or "json" (NDJSON).
 # Can be overridden on the CLI via `spritz run --log-format json`.
 # log_format = "text"

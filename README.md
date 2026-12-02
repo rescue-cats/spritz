@@ -23,17 +23,19 @@
 $ sudo spritz status
 Table: inet spritz
 Ignored CIDRs: 6 IPv4, 3 IPv6
+Total dropped: 965 IPv4 pkts (66884 B), 63 IPv6 pkts (4536 B)
 Active bans: 3
-IP / PREFIX                            REASON           EXPIRES      TIMEOUT      DROPPED PKTS DROPPED BYTES
-198.51.100.77                          sshd             57m38s       1h0m0s                 14           840
-2001:db8:cafe:1234::/64                sshd             23h41m12s    1d                     63          4536
-203.0.113.42                           nginx-botsearch  29d23h1m4s   30d                   951         66044
+IP / PREFIX                            REASON           EXPIRES      TIMEOUT
+198.51.100.77                          sshd             57m38s       1h0m0s
+2001:db8:cafe:1234::/64                sshd             23h41m12s    1d
+203.0.113.42                           nginx-botsearch  29d23h1m4s   30d
 ```
 
 ## Why `spritz`?
 
-- **Kernel-owned bans**: Active bans live directly in `nftables` O(1) timeout sets (`banned_v4` `/32`, `banned_v6` `/64`) with per-element and per-rule drop counters. Expiration happens inside the Linux kernel at **0 ms userspace CPU** — no SQLite, no unban timers, no `tokio`, no C FFI.
-- **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop traffic before `conntrack` (immediately severing established TCP sessions and protecting Docker/Podman/LXC containers), while enforcing loopback, link-local, `ignore_self` host interface IPs, `ignore_ips`, and `ignore_interfaces` in both userspace and kernel `return` rules.
+- **Kernel-owned bans**: Active bans live directly in `nftables` O(1) memory-optimized timeout sets (`banned_v4` `/32`, `banned_v4_24` `/24`, `banned_v6` `/64`, `banned_v6_48` `/48`) with zero per-element counter overhead and monotonic `prerouting` rule drop counters. Expiration happens inside the Linux kernel at **0 ms userspace CPU** — no SQLite, no unban timers, no `tokio`, no C FFI.
+- **Flood-resilient kernel sets**: Four-layer defense against kernel slab exhaustion — `policy memory;` with zero per-element counters, automatic IPv6 `/64` -> `/48` prefix coalescing (and opt-in IPv4 `/24`) with strict ignore-overlap refusal, high-watermark pressure shedding (comment drop + first-strike TTL scaling while preserving repeat-offender escalations), and fail-closed soonest-to-expire eviction at `max_active_bans`.
+- **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop traffic before `conntrack` (immediately severing established TCP sessions and protecting Docker/Podman/LXC containers), while enforcing loopback, link-local (`169.254.0.0/16`, `fe80::/10`), `ignore_self` host interface IPs, `ignore_ips`, and `ignore_interfaces` in both userspace and kernel `return` rules.
 - **Resilient & stateless**: Active bans survive daemon restarts, package upgrades, and `SIGHUP` reloads without interruption; external `nft flush ruleset` is auto-recovered; opt-in zero-DB progressive ban escalation (`ban_time_multiplier`) scales repeat offenders automatically.
 - **Fast, safe log ingestion**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, and optional `jails_dir` drop-in files ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 
@@ -43,17 +45,19 @@ Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` +
 
 | Workload | `spritz` | `fail2ban` | Difference |
 |---|---:|---:|---|
-| Binary / package footprint | 3.33 MiB | 22.84 MiB | **6.9x smaller** |
-| Minimal runtime Docker image | 6.30 MiB | 43.37 MiB | **6.9x smaller** |
-| Cold startup (median) | 15.32 ms | 190.66 ms | **12.4x faster** |
-| Idle RAM (`VmRSS`) | 3.26 MiB | 17.68 MiB | **5.4x less RAM** |
-| Single-IP ban latency (p50) | 11.84 ms | 154.12 ms | **13.0x faster** |
-| 100k noise log ingestion | 3.99M lines/s | 85.9k lines/s | **46.4x faster** |
-| 200-ban attack burst (wall / CPU) | 0.023s / 10 ms | 1.078s / 1,140 ms | **47.7x faster / 114x less CPU** |
-| 50k spoofed-IP flood (wall / peak RSS) | 0.060s / 9.48 MiB | 3.127s / 71.38 MiB | **52.3x faster / 7.5x less RAM** |
-| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 370.0 ms | **Zero userspace CPU** |
-| Offline regex (100k lines, 10k matches) | 0.029s (3.44M lines/s) | 1.300s (76.9k lines/s) | **44.7x faster** |
-| Live 13-vector exploit suite | **13/13 protected** | **7/13 protected** | 5 vulnerable, 1 partial |
+| Binary / package footprint | 3.39 MiB | 22.84 MiB | **6.7x smaller** |
+| Minimal runtime Docker image | 14.07 MiB | 118.81 MiB | **8.4x smaller** |
+| Cold startup (median) | 22.35 ms | 435.94 ms | **19.5x faster** |
+| Idle RAM (`VmRSS`) | 3.19 MiB | 17.44 MiB | **5.5x less RAM** |
+| Single-IP ban latency (p50) | 15.30 ms | 157.70 ms | **10.3x faster** |
+| 100k noise log ingestion | 1.94M lines/s | 28.5k lines/s | **68.1x faster** |
+| 200-ban attack burst (wall / CPU) | 0.036s / 20 ms | 2.525s / 2,800 ms | **70.7x faster / 140x less CPU** |
+| 50k spoofed-IP flood (wall / peak RSS) | 0.143s / 9.44 MiB | 5.818s / 69.16 MiB | **40.6x faster / 7.3x less RAM** |
+| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 780.0 ms | **Zero userspace CPU** |
+| Offline regex (100k lines, 10k matches) | 0.072s (1.40M lines/s) | 5.114s (19.6k lines/s) | **71.4x faster** |
+| 2k high-cardinality bans (wall / CPU) | 0.159s / 70 ms | 17.830s / 21,970 ms | **112.1x faster / 314x less CPU** |
+| IPv6 `/48` rotation flood (256 `/64`s) | 0.020s / **1 kernel elem** | 2.362s / 256 elems | **119x faster / 256x fewer elems** |
+| Live 17-vector exploit suite | **17/17 protected** | **7/17 protected** | 7 vulnerable, 3 partial |
 
 ## Quick Start
 
@@ -146,8 +150,8 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/test-deb-docker.sh                           # Build .deb & test signed APT install/upgrade/purge
 ./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
-./scripts/security-check-docker.sh                     # Live 13-vector security gate (13/13 protected)
-./scripts/security-compare-docker.sh                   # Live 13-vector comparison vs fail2ban
+./scripts/security-check-docker.sh                     # Live 17-vector security gate (17/17 protected)
+./scripts/security-compare-docker.sh                   # Live 17-vector comparison vs fail2ban
 ```
 
 ## Documentation & Stability

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::config::{BanEscalation, Config, JailConfig, LogFormat, LogSourceKind};
+use crate::config::{BanEscalation, BanSetPolicy, Config, JailConfig, LogFormat, LogSourceKind};
 use crate::ip::{discover_local_interface_ips, IgnoreList, IpKey};
 use crate::logging::emit_json_log;
 pub use crate::logging::format_utc_rfc3339;
@@ -26,7 +26,8 @@ const MAX_BANS_PER_BATCH: usize = 256;
 const NFT_RECOVER_COOLDOWN: Duration = Duration::from_secs(5);
 const RECENT_BAN_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_RECENT_BANS: usize = 16_384;
-const MAX_ACTIVE_BANS: usize = 65_536;
+/// Fallback memory ceiling for `ActiveBanState` when `max_active_bans = 0` (eviction disabled).
+const UNBOUNDED_TRACKING_CAP: usize = 131_072;
 
 struct CompiledJail {
     config: JailConfig,
@@ -62,7 +63,195 @@ struct PendingWriterBan {
     strike: u32,
     jail_idx: usize,
     jail_name: Arc<str>,
+    shed_comment: bool,
     now: Instant,
+}
+
+/// Tracks active kernel ban deadlines and parent-prefix child counts inside `nft-writer` to
+/// power all 4 kernel-memory protection layers:
+/// 1. Cross-jail / delayed-log ban-downgrade guard (F-07)
+/// 2. Adaptive prefix coalescing (IPv6 `/64 -> /48`, optional IPv4 `/32 -> /24`)
+/// 3. Pressure-scaled first-strike TTL & comment shedding
+/// 4. Fail-closed soonest-to-expire eviction
+#[derive(Default)]
+struct ActiveBanState {
+    bans: HashMap<IpKey, Instant>,
+    v6_48_children: HashMap<IpKey, HashSet<IpKey>>,
+    v4_24_children: HashMap<IpKey, HashSet<IpKey>>,
+}
+
+impl ActiveBanState {
+    fn len(&self) -> usize {
+        self.bans.len()
+    }
+
+    fn clear(&mut self) {
+        self.bans.clear();
+        self.v6_48_children.clear();
+        self.v4_24_children.clear();
+    }
+
+    fn is_covered(&self, key: IpKey, now: Instant, ban_time: Duration) -> bool {
+        let new_until = now.checked_add(ban_time);
+        if let Some(&existing_until) = self.bans.get(&key) {
+            if existing_until > now && new_until.map(|u| u <= existing_until).unwrap_or(true) {
+                return true;
+            }
+        }
+        let parent = key.parent_v6_48().or_else(|| key.parent_v4_24());
+        if let Some(p) = parent {
+            if let Some(&parent_until) = self.bans.get(&p) {
+                if parent_until > now && new_until.map(|u| u <= parent_until).unwrap_or(true) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Compute effective ban duration and whether to shed the element comment under flood pressure.
+    fn apply_pressure(
+        effective_active: usize,
+        ban_time: Duration,
+        strike: u32,
+        policy: BanSetPolicy,
+    ) -> (Duration, bool) {
+        if policy.ban_pressure_watermark == 0 || effective_active < policy.ban_pressure_watermark {
+            return (ban_time, false);
+        }
+        // Under flood pressure, always shed element comments to reduce slab + JSON footprint.
+        // Repeat offenders (strike > 1) keep their full escalated duration; first-strike noise
+        // scales smoothly down toward `ban_pressure_min_time`.
+        if strike > 1 {
+            return (ban_time, true);
+        }
+        let min_time = policy.ban_pressure_min_time.min(ban_time);
+        if min_time >= ban_time {
+            return (ban_time, true);
+        }
+        let wm = policy.ban_pressure_watermark;
+        let ceiling = if policy.max_active_bans > wm {
+            policy.max_active_bans
+        } else {
+            wm.saturating_mul(2).max(wm + 1)
+        };
+        let span = ceiling.saturating_sub(wm).max(1);
+        let over = effective_active.saturating_sub(wm).min(span);
+        // Scale strictly below `ban_time` as soon as we cross the watermark so pressure relief
+        // begins immediately and reaches `min_time` at `ceiling`.
+        let frac = ((over + 1).min(span)) as f64 / span as f64;
+        let base_s = ban_time.as_secs().max(1) as f64;
+        let min_s = min_time.as_secs().max(1) as f64;
+        let scaled = (base_s - (base_s - min_s) * frac).round().max(min_s) as u64;
+        (Duration::from_secs(scaled.max(1)), true)
+    }
+
+    fn record(&mut self, key: IpKey, until: Instant, now: Instant, max_cap: usize) {
+        let cap = if max_cap > 0 {
+            max_cap.saturating_mul(2).max(4096)
+        } else {
+            UNBOUNDED_TRACKING_CAP
+        };
+        if self.bans.len() >= cap {
+            self.prune(now);
+            if self.bans.len() >= cap {
+                self.clear();
+            }
+        }
+        let inserted = match self.bans.get_mut(&key) {
+            Some(prev) => {
+                if until > *prev {
+                    *prev = until;
+                }
+                false
+            }
+            None => {
+                self.bans.insert(key, until);
+                true
+            }
+        };
+        if inserted {
+            if let Some(p) = key.parent_v6_48() {
+                self.v6_48_children.entry(p).or_default().insert(key);
+            } else if let Some(p) = key.parent_v4_24() {
+                self.v4_24_children.entry(p).or_default().insert(key);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: IpKey) {
+        if self.bans.remove(&key).is_some() {
+            if let Some(p) = key.parent_v6_48() {
+                if let Some(set) = self.v6_48_children.get_mut(&p) {
+                    set.remove(&key);
+                    if set.is_empty() {
+                        self.v6_48_children.remove(&p);
+                    }
+                }
+            } else if let Some(p) = key.parent_v4_24() {
+                if let Some(set) = self.v4_24_children.get_mut(&p) {
+                    set.remove(&key);
+                    if set.is_empty() {
+                        self.v4_24_children.remove(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let mut expired = Vec::new();
+        for (&k, &until) in &self.bans {
+            if until <= now {
+                expired.push(k);
+            }
+        }
+        for k in expired {
+            self.remove(k);
+        }
+        if self.bans.capacity() > 4096 && self.bans.len().saturating_mul(4) < self.bans.capacity() {
+            self.bans.shrink_to(self.bans.len().max(1024));
+        }
+        if self.v6_48_children.capacity() > 1024
+            && self.v6_48_children.len().saturating_mul(4) < self.v6_48_children.capacity()
+        {
+            self.v6_48_children
+                .shrink_to(self.v6_48_children.len().max(256));
+        }
+        if self.v4_24_children.capacity() > 1024
+            && self.v4_24_children.len().saturating_mul(4) < self.v4_24_children.capacity()
+        {
+            self.v4_24_children
+                .shrink_to(self.v4_24_children.len().max(256));
+        }
+    }
+
+    /// Select up to `count` soonest-to-expire entries not in `excluded` for fail-closed eviction.
+    fn pick_soonest_evictions(
+        &self,
+        count: usize,
+        excluded: &HashSet<IpKey>,
+        out: &mut Vec<IpKey>,
+    ) {
+        if count == 0 || self.bans.is_empty() {
+            return;
+        }
+        let mut candidates: Vec<(Instant, IpKey)> = self
+            .bans
+            .iter()
+            .filter(|(k, _)| !excluded.contains(k))
+            .map(|(&k, &until)| (until, k))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let take = count.min(candidates.len());
+        if take < candidates.len() {
+            candidates.select_nth_unstable_by_key(take, |&(until, _)| until);
+            candidates.truncate(take);
+        }
+        out.extend(candidates.into_iter().map(|(_, k)| k));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -111,6 +300,7 @@ enum NftCommand {
         nft: NftClient,
         ignores: IgnoreList,
         ignore_interfaces: Vec<String>,
+        ban_set_policy: BanSetPolicy,
         log_format: LogFormat,
         full_init: bool,
         new_jails: Vec<WriterJailSpec>,
@@ -129,6 +319,7 @@ impl NftWriterHandle {
         nft: NftClient,
         global_ignores: IgnoreList,
         ignore_interfaces: Vec<String>,
+        ban_set_policy: BanSetPolicy,
         log_format: LogFormat,
         jail_specs: Vec<WriterJailSpec>,
     ) -> Self {
@@ -141,6 +332,7 @@ impl NftWriterHandle {
                     nft,
                     global_ignores,
                     ignore_interfaces,
+                    ban_set_policy,
                     log_format,
                     jail_specs,
                 );
@@ -185,6 +377,7 @@ impl NftWriterHandle {
         nft: NftClient,
         ignores: IgnoreList,
         ignore_interfaces: Vec<String>,
+        ban_set_policy: BanSetPolicy,
         log_format: LogFormat,
         full_init: bool,
         new_jails: Vec<WriterJailSpec>,
@@ -198,6 +391,7 @@ impl NftWriterHandle {
             nft,
             ignores,
             ignore_interfaces,
+            ban_set_policy,
             log_format,
             full_init,
             new_jails,
@@ -268,6 +462,7 @@ fn run_nft_writer(
     mut nft: NftClient,
     mut global_ignores: IgnoreList,
     mut ignore_interfaces: Vec<String>,
+    mut ban_set_policy: BanSetPolicy,
     mut log_format: LogFormat,
     initial_specs: Vec<WriterJailSpec>,
 ) {
@@ -277,10 +472,11 @@ fn run_nft_writer(
     let mut deferred_cmd: Option<NftCommand> = None;
     let mut triggers: Vec<BanTrigger> = Vec::new();
     let mut pending_bans: Vec<PendingWriterBan> = Vec::new();
-    let mut nft_batch: Vec<(IpKey, Duration, Arc<str>)> = Vec::new();
+    let mut nft_batch: Vec<(IpKey, Duration, Option<Arc<str>>)> = Vec::new();
+    let mut nft_evictions: Vec<IpKey> = Vec::new();
     let mut seen_in_batch: HashSet<(usize, IpKey)> = HashSet::new();
     let mut recent_bans: HashMap<(usize, IpKey), Instant> = HashMap::new();
-    let mut active_bans: HashMap<IpKey, Instant> = HashMap::new();
+    let mut active_bans = ActiveBanState::default();
 
     loop {
         let cmd = match deferred_cmd.take() {
@@ -316,10 +512,12 @@ fn run_nft_writer(
                     &nft,
                     &global_ignores,
                     &ignore_interfaces,
+                    ban_set_policy,
                     log_format,
                     &mut last_nft_recover,
                     &mut pending_bans,
                     &mut nft_batch,
+                    &mut nft_evictions,
                     &mut seen_in_batch,
                     &mut recent_bans,
                     &mut active_bans,
@@ -332,7 +530,7 @@ fn run_nft_writer(
                     }
                 }
                 prune_recent_bans(&mut recent_bans, now);
-                prune_active_bans(&mut active_bans, now);
+                active_bans.prune(now);
             }
             NftCommand::RefreshIgnores { ignores, ack } => {
                 let res = match nft.refresh_ignores(&ignores) {
@@ -358,6 +556,7 @@ fn run_nft_writer(
                 nft: new_nft,
                 ignores: new_ignores,
                 ignore_interfaces: new_ifaces,
+                ban_set_policy: new_policy,
                 log_format: new_log_format,
                 full_init,
                 new_jails,
@@ -384,13 +583,14 @@ fn run_nft_writer(
                         nft = new_nft;
                         global_ignores = new_ignores;
                         ignore_interfaces = new_ifaces;
+                        ban_set_policy = new_policy;
                         log_format = new_log_format;
                         jails = build_writer_jails(new_jails, &mut jails, now);
                         recent_bans.clear();
                         if table_recreated {
                             active_bans.clear();
                         } else {
-                            prune_active_bans(&mut active_bans, now);
+                            active_bans.prune(now);
                         }
                         let _ = ack.send(Ok(()));
                     }
@@ -411,12 +611,98 @@ fn prune_recent_bans(recent_bans: &mut HashMap<(usize, IpKey), Instant>, now: In
     }
 }
 
-fn prune_active_bans(active_bans: &mut HashMap<IpKey, Instant>, now: Instant) {
-    active_bans.retain(|_, &mut until| until > now);
-    if active_bans.capacity() > 4096 && active_bans.len().saturating_mul(4) < active_bans.capacity()
-    {
-        active_bans.shrink_to(active_bans.len().max(1024));
+/// Layer 2: Promote IPv6 `/48` (or opt-in IPv4 `/24`) prefixes when enough distinct active +
+/// pending child bans accumulate inside a non-ignored parent prefix.
+fn coalesce_pending_prefixes(
+    pending_bans: &mut Vec<PendingWriterBan>,
+    active_bans: &ActiveBanState,
+    global_ignores: &IgnoreList,
+    policy: BanSetPolicy,
+    evictions: &mut Vec<IpKey>,
+) {
+    let v6_thresh = policy.coalesce_v6_48_threshold;
+    let v4_thresh = policy.coalesce_v4_24_threshold;
+    if v6_thresh < 2 && v4_thresh < 2 {
+        return;
     }
+
+    // Group pending children by candidate parent prefix.
+    let mut pending_by_parent: HashMap<IpKey, Vec<usize>> = HashMap::new();
+    for (idx, pb) in pending_bans.iter().enumerate() {
+        let parent = if v6_thresh >= 2 {
+            pb.key.parent_v6_48()
+        } else {
+            None
+        }
+        .or_else(|| {
+            if v4_thresh >= 2 {
+                pb.key.parent_v4_24()
+            } else {
+                None
+            }
+        });
+        if let Some(p) = parent {
+            pending_by_parent.entry(p).or_default().push(idx);
+        }
+    }
+
+    let mut promoted_parents: HashMap<IpKey, PendingWriterBan> = HashMap::new();
+    for (parent, indices) in pending_by_parent {
+        if parent.is_unbannable_special() || global_ignores.contains_key(parent) {
+            continue;
+        }
+        let (thresh, existing_children) = match parent {
+            IpKey::V6Prefix48(_) => (v6_thresh, active_bans.v6_48_children.get(&parent)),
+            IpKey::V4Prefix24(_) => (v4_thresh, active_bans.v4_24_children.get(&parent)),
+            _ => continue,
+        };
+        let mut distinct_count = existing_children.map_or(0, HashSet::len);
+        for &idx in &indices {
+            let k = pending_bans[idx].key;
+            if !existing_children.is_some_and(|s| s.contains(&k)) {
+                distinct_count += 1;
+            }
+        }
+        if distinct_count < thresh {
+            continue;
+        }
+
+        // Evict all currently active child bans under this parent atomically.
+        if let Some(children) = existing_children {
+            evictions.extend(children.iter().copied());
+        }
+
+        // Collapse all pending children into a single parent prefix ban (longest ban_time wins).
+        let mut best_idx = indices[0];
+        for &idx in &indices[1..] {
+            if pending_bans[idx].ban_time > pending_bans[best_idx].ban_time {
+                best_idx = idx;
+            }
+        }
+        let rep = &pending_bans[best_idx];
+        promoted_parents.insert(
+            parent,
+            PendingWriterBan {
+                key: parent,
+                ban_time: rep.ban_time,
+                strike: rep.strike,
+                jail_idx: rep.jail_idx,
+                jail_name: Arc::clone(&rep.jail_name),
+                shed_comment: rep.shed_comment,
+                now: rep.now,
+            },
+        );
+    }
+
+    if promoted_parents.is_empty() {
+        return;
+    }
+
+    pending_bans.retain(|pb| {
+        let p = pb.key.parent_v6_48().or_else(|| pb.key.parent_v4_24());
+        !p.is_some_and(|parent| promoted_parents.contains_key(&parent))
+    });
+    pending_bans.extend(promoted_parents.into_values());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,17 +712,23 @@ fn apply_ban_triggers(
     nft: &NftClient,
     global_ignores: &IgnoreList,
     ignore_interfaces: &[String],
+    ban_set_policy: BanSetPolicy,
     log_format: LogFormat,
     last_nft_recover: &mut Option<Instant>,
     pending_bans: &mut Vec<PendingWriterBan>,
-    nft_batch: &mut Vec<(IpKey, Duration, Arc<str>)>,
+    nft_batch: &mut Vec<(IpKey, Duration, Option<Arc<str>>)>,
+    nft_evictions: &mut Vec<IpKey>,
     seen_in_batch: &mut HashSet<(usize, IpKey)>,
     recent_bans: &mut HashMap<(usize, IpKey), Instant>,
-    active_bans: &mut HashMap<IpKey, Instant>,
+    active_bans: &mut ActiveBanState,
 ) {
     pending_bans.clear();
+    nft_evictions.clear();
     seen_in_batch.clear();
+
+    let mut latest_now: Option<Instant> = None;
     for trig in triggers {
+        latest_now = Some(latest_now.map_or(trig.now, |prev| prev.max(trig.now)));
         let Some(jail) = jails.get(trig.jail_idx) else {
             continue;
         };
@@ -453,17 +745,20 @@ fn apply_ban_triggers(
                 continue;
             }
         }
-        let (ban_time, strike) = match jail.escalation.as_ref() {
+        let (base_ban_time, strike) = match jail.escalation.as_ref() {
             Some(esc) => esc.preview_ban(trig.key, trig.now, 0),
             None => (jail.ban_time, 1),
         };
-        // Never allow a shorter jail ban (or delayed log such as sshd LoginGraceTime timeout)
+        // Layer 3: Under flood pressure, shorten first-strike TTLs and shed element comments.
+        // Include pending bans in this batch so even an instantaneous single-burst flood engages
+        // pressure relief immediately.
+        let effective_active = active_bans.len().saturating_add(pending_bans.len());
+        let (ban_time, shed_comment) =
+            ActiveBanState::apply_pressure(effective_active, base_ban_time, strike, ban_set_policy);
+        // Never allow a shorter jail ban (or a child inside an already-promoted `/48` or `/24`)
         // to overwrite and downgrade an active longer ban in nftables.
-        if let Some(&existing_until) = active_bans.get(&trig.key) {
-            let new_until = trig.now.checked_add(ban_time).unwrap_or(existing_until);
-            if existing_until > trig.now && new_until <= existing_until {
-                continue;
-            }
+        if active_bans.is_covered(trig.key, trig.now, ban_time) {
+            continue;
         }
         pending_bans.push(PendingWriterBan {
             key: trig.key,
@@ -471,6 +766,7 @@ fn apply_ban_triggers(
             strike,
             jail_idx: trig.jail_idx,
             jail_name: Arc::clone(&jail.name),
+            shed_comment,
             now: trig.now,
         });
     }
@@ -479,14 +775,77 @@ fn apply_ban_triggers(
         return;
     }
 
-    nft_batch.clear();
-    nft_batch.extend(
-        pending_bans
-            .iter()
-            .map(|pb| (pb.key, pb.ban_time, Arc::clone(&pb.jail_name))),
+    // Layer 2: Coalesce high-density IPv6 `/64`s into `/48` (and optional IPv4 `/32`s into `/24`).
+    coalesce_pending_prefixes(
+        pending_bans,
+        active_bans,
+        global_ignores,
+        ban_set_policy,
+        nft_evictions,
     );
 
-    let mut batch_res = nft.ban_batch(nft_batch);
+    // Layer 4: If inserting this batch would exceed `max_active_bans`, prune expired entries first
+    // and then atomically evict the soonest-to-expire entries so new attackers are always banned.
+    if ban_set_policy.max_active_bans > 0 {
+        // If even this single batch alone exceeds `max_active_bans`, keep the most recent entries
+        // (and all promoted `/48`/`/24` prefixes) so kernel cardinality never spikes above the cap.
+        if pending_bans.len() > ban_set_policy.max_active_bans {
+            let excess = pending_bans.len() - ban_set_policy.max_active_bans;
+            let mut drop_budget = excess;
+            pending_bans.retain(|pb| {
+                if drop_budget > 0 && !matches!(pb.key, IpKey::V6Prefix48(_) | IpKey::V4Prefix24(_))
+                {
+                    drop_budget -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if pending_bans.len() > ban_set_policy.max_active_bans {
+                let extra = pending_bans.len() - ban_set_policy.max_active_bans;
+                pending_bans.drain(..extra);
+            }
+        }
+        let now = latest_now.unwrap_or_else(Instant::now);
+        let mut pending_keys: HashSet<IpKey> = HashSet::with_capacity(pending_bans.len());
+        let mut new_unique = 0usize;
+        for pb in pending_bans.iter() {
+            if pending_keys.insert(pb.key) && !active_bans.bans.contains_key(&pb.key) {
+                new_unique += 1;
+            }
+        }
+        let coalesced_removed = nft_evictions.len();
+        let projected = active_bans
+            .len()
+            .saturating_sub(coalesced_removed)
+            .saturating_add(new_unique);
+        if projected > ban_set_policy.max_active_bans {
+            active_bans.prune(now);
+            nft_evictions.retain(|k| active_bans.bans.contains_key(k));
+            let new_unique_after = pending_keys
+                .iter()
+                .filter(|k| !active_bans.bans.contains_key(k))
+                .count();
+            let projected_after = active_bans
+                .len()
+                .saturating_sub(nft_evictions.len())
+                .saturating_add(new_unique_after);
+            if projected_after > ban_set_policy.max_active_bans {
+                let excess = projected_after - ban_set_policy.max_active_bans;
+                let mut excluded = pending_keys;
+                excluded.extend(nft_evictions.iter().copied());
+                active_bans.pick_soonest_evictions(excess, &excluded, nft_evictions);
+            }
+        }
+    }
+
+    nft_batch.clear();
+    nft_batch.extend(pending_bans.iter().map(|pb| {
+        let comment = (!pb.shed_comment).then(|| Arc::clone(&pb.jail_name));
+        (pb.key, pb.ban_time, comment)
+    }));
+
+    let mut batch_res = nft.ban_batch_with_evictions(nft_batch, nft_evictions);
 
     // Self-healing recovery: if an external tool (e.g. `systemctl restart nftables`, `ufw`,
     // `firewalld`, or `spritz teardown`) removed `table inet <name>`, rebuild the table/sets/rules
@@ -512,6 +871,7 @@ fn apply_ban_triggers(
             match nft.init_with_interfaces(global_ignores, ignore_interfaces) {
                 Ok(()) => {
                     active_bans.clear();
+                    nft_evictions.clear();
                     match log_format {
                         LogFormat::Text => eprintln!(
                             "[spritz] recovered nftables table 'inet {}'",
@@ -523,7 +883,7 @@ fn apply_ban_triggers(
                             json!({ "table": nft.table_name() }),
                         ),
                     }
-                    batch_res = nft.ban_batch(nft_batch);
+                    batch_res = nft.ban_batch_with_evictions(nft_batch, &[]);
                 }
                 Err(re) => match log_format {
                     LogFormat::Text => eprintln!(
@@ -542,8 +902,18 @@ fn apply_ban_triggers(
 
     match batch_res {
         Ok(()) => {
+            for &evicted in nft_evictions.iter() {
+                active_bans.remove(evicted);
+            }
             for pb in pending_bans.iter() {
-                commit_and_log_ban(pb, jails, recent_bans, active_bans, log_format);
+                commit_and_log_ban(
+                    pb,
+                    jails,
+                    recent_bans,
+                    active_bans,
+                    ban_set_policy.max_active_bans,
+                    log_format,
+                );
             }
         }
         Err(e) => {
@@ -562,10 +932,16 @@ fn apply_ban_triggers(
             // spawn failure, set capacity full) so we don't spawn up to 256+ doomed subprocesses.
             if pending_bans.len() > 1 && !NftClient::is_systemic_error(&e) {
                 for pb in pending_bans.iter() {
-                    match nft.ban(pb.key, pb.ban_time, &pb.jail_name) {
-                        Ok(()) => {
-                            commit_and_log_ban(pb, jails, recent_bans, active_bans, log_format)
-                        }
+                    let comment = (!pb.shed_comment).then_some(pb.jail_name.as_ref());
+                    match nft.ban_optional_comment(pb.key, pb.ban_time, comment) {
+                        Ok(()) => commit_and_log_ban(
+                            pb,
+                            jails,
+                            recent_bans,
+                            active_bans,
+                            ban_set_policy.max_active_bans,
+                            log_format,
+                        ),
                         Err(ie) => {
                             let systemic = NftClient::is_systemic_error(&ie);
                             match log_format {
@@ -598,7 +974,8 @@ fn commit_and_log_ban(
     pb: &PendingWriterBan,
     jails: &mut [WriterJailState],
     recent_bans: &mut HashMap<(usize, IpKey), Instant>,
-    active_bans: &mut HashMap<IpKey, Instant>,
+    active_bans: &mut ActiveBanState,
+    max_active_bans: usize,
     log_format: LogFormat,
 ) {
     if recent_bans.len() >= MAX_RECENT_BANS {
@@ -609,29 +986,17 @@ fn commit_and_log_ban(
     }
     recent_bans.insert((pb.jail_idx, pb.key), pb.now);
 
-    let (ban_time, strike) = match jails
+    let (_, strike) = match jails
         .get_mut(pb.jail_idx)
         .and_then(|j| j.escalation.as_mut())
     {
         Some(esc) => esc.record_ban(pb.key, pb.now),
         None => (pb.ban_time, pb.strike),
     };
+    let ban_time = pb.ban_time;
 
     if let Some(until) = pb.now.checked_add(ban_time) {
-        if active_bans.len() >= MAX_ACTIVE_BANS {
-            prune_active_bans(active_bans, pb.now);
-            if active_bans.len() >= MAX_ACTIVE_BANS {
-                active_bans.clear();
-            }
-        }
-        active_bans
-            .entry(pb.key)
-            .and_modify(|prev| {
-                if until > *prev {
-                    *prev = until;
-                }
-            })
-            .or_insert(until);
+        active_bans.record(pb.key, until, pb.now, max_active_bans);
     }
     match log_format {
         LogFormat::Text => {
@@ -895,6 +1260,7 @@ fn run_daemon_inner(
         nft,
         active_cfg.global_ignores.clone(),
         active_cfg.ignore_interfaces.clone(),
+        active_cfg.ban_set_policy,
         log_format,
         initial_writer_jails,
     );
@@ -933,6 +1299,7 @@ fn run_daemon_inner(
                         new_nft,
                         new_cfg.global_ignores.clone(),
                         new_cfg.ignore_interfaces.clone(),
+                        new_cfg.ban_set_policy,
                         new_log_format,
                         full_init,
                         new_writer_jails,
@@ -1293,12 +1660,14 @@ fail_regexes = ['from <HOST>$']
         let mut jails = build_writer_jails(rt.writer_jails, &mut empty, t0);
         let nft = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
         let ignores = IgnoreList::from_strings(&[], true).unwrap();
+        let policy = BanSetPolicy::default();
         let mut last_recover = None;
         let mut pending_bans = Vec::new();
         let mut nft_batch = Vec::new();
+        let mut nft_evictions = Vec::new();
         let mut seen_in_batch = HashSet::new();
         let mut recent_bans = HashMap::new();
-        let mut active_bans = HashMap::new();
+        let mut active_bans = ActiveBanState::default();
 
         let ip = IpKey::V4("203.0.113.77".parse().unwrap());
         // 5 duplicate triggers in a single unbanned burst must commit ONLY strike 1.
@@ -1316,10 +1685,12 @@ fail_regexes = ['from <HOST>$']
             &nft,
             &ignores,
             &[],
+            policy,
             LogFormat::Text,
             &mut last_recover,
             &mut pending_bans,
             &mut nft_batch,
+            &mut nft_evictions,
             &mut seen_in_batch,
             &mut recent_bans,
             &mut active_bans,
@@ -1341,10 +1712,12 @@ fail_regexes = ['from <HOST>$']
             &nft,
             &ignores,
             &[],
+            policy,
             LogFormat::Text,
             &mut last_recover,
             &mut pending_bans,
             &mut nft_batch,
+            &mut nft_evictions,
             &mut seen_in_batch,
             &mut recent_bans,
             &mut active_bans,
@@ -1370,10 +1743,12 @@ fail_regexes = ['from <HOST>$']
             &nft,
             &ignores,
             &[],
+            policy,
             LogFormat::Text,
             &mut last_recover,
             &mut pending_bans,
             &mut nft_batch,
+            &mut nft_evictions,
             &mut seen_in_batch,
             &mut recent_bans,
             &mut active_bans,
@@ -1408,12 +1783,14 @@ fail_regexes = ['^from <HOST>$']
 
         let nft = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
         let ignores = IgnoreList::from_strings(&[], true).unwrap();
+        let policy = BanSetPolicy::default();
         let mut last_recover = None;
         let mut pending_bans = Vec::new();
         let mut nft_batch = Vec::new();
+        let mut nft_evictions = Vec::new();
         let mut seen_in_batch = HashSet::new();
         let mut recent_bans = HashMap::new();
-        let mut active_bans = HashMap::new();
+        let mut active_bans = ActiveBanState::default();
 
         let ip = IpKey::V4("203.0.113.88".parse().unwrap());
 
@@ -1428,10 +1805,12 @@ fail_regexes = ['^from <HOST>$']
             &nft,
             &ignores,
             &[],
+            policy,
             LogFormat::Text,
             &mut last_recover,
             &mut pending_bans,
             &mut nft_batch,
+            &mut nft_evictions,
             &mut seen_in_batch,
             &mut recent_bans,
             &mut active_bans,
@@ -1451,10 +1830,12 @@ fail_regexes = ['^from <HOST>$']
             &nft,
             &ignores,
             &[],
+            policy,
             LogFormat::Text,
             &mut last_recover,
             &mut pending_bans,
             &mut nft_batch,
+            &mut nft_evictions,
             &mut seen_in_batch,
             &mut recent_bans,
             &mut active_bans,
@@ -1476,10 +1857,12 @@ fail_regexes = ['^from <HOST>$']
             &nft,
             &ignores,
             &[],
+            policy,
             LogFormat::Text,
             &mut last_recover,
             &mut pending_bans,
             &mut nft_batch,
+            &mut nft_evictions,
             &mut seen_in_batch,
             &mut recent_bans,
             &mut active_bans,
@@ -1520,12 +1903,14 @@ fail_regexes = ['from <HOST>$']
         let mut jails = build_writer_jails(rt.writer_jails, &mut empty, t0);
         let nft = NftClient::new(&fake_nft, "spritz", false).unwrap();
         let ignores = IgnoreList::from_strings(&[], true).unwrap();
+        let policy = BanSetPolicy::default();
         let mut last_recover = None;
         let mut pending_bans = Vec::new();
         let mut nft_batch = Vec::new();
+        let mut nft_evictions = Vec::new();
         let mut seen_in_batch = HashSet::new();
         let mut recent_bans = HashMap::new();
-        let mut active_bans = HashMap::new();
+        let mut active_bans = ActiveBanState::default();
 
         let triggers: Vec<BanTrigger> = (1..=20u8)
             .map(|n| BanTrigger {
@@ -1541,10 +1926,12 @@ fail_regexes = ['from <HOST>$']
             &nft,
             &ignores,
             &[],
+            policy,
             LogFormat::Text,
             &mut last_recover,
             &mut pending_bans,
             &mut nft_batch,
+            &mut nft_evictions,
             &mut seen_in_batch,
             &mut recent_bans,
             &mut active_bans,
@@ -1558,5 +1945,358 @@ fail_regexes = ['from <HOST>$']
             calls, 1,
             "expected systemic EPERM to abort per-entry fallback (got {calls} nft spawns)"
         );
+    }
+
+    #[test]
+    fn coalesces_ipv6_48_and_ipv4_24_while_respecting_ignore_overlaps() {
+        let cfg = Config::from_toml_str(
+            r#"
+[global]
+ban_time = "10m"
+coalesce_v6_48_threshold = 4
+coalesce_v4_24_threshold = 4
+
+[jails.sshd]
+log_path = "/tmp/sshd.log"
+fail_regexes = ['from <HOST>$']
+"#,
+        )
+        .unwrap();
+        let rt = compile_jails_and_sources(&cfg).unwrap();
+        let t0 = Instant::now();
+        let mut empty = Vec::new();
+        let mut jails = build_writer_jails(rt.writer_jails, &mut empty, t0);
+        let nft = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
+        // Protect an admin IP inside 2001:db8:beef::/48 so that /48 MUST NOT coalesce!
+        let ignores = IgnoreList::from_strings(
+            &["2001:db8:beef:ffff::1".into(), "198.51.100.250".into()],
+            true,
+        )
+        .unwrap();
+        let policy = cfg.ban_set_policy;
+        let mut last_recover = None;
+        let mut pending_bans = Vec::new();
+        let mut nft_batch = Vec::new();
+        let mut nft_evictions = Vec::new();
+        let mut seen_in_batch = HashSet::new();
+        let mut recent_bans = HashMap::new();
+        let mut active_bans = ActiveBanState::default();
+
+        // 1. First 3 /64s in 2001:db8:aaaa::/48 remain individual /64s.
+        let batch1: Vec<BanTrigger> = (1..=3u16)
+            .map(|n| BanTrigger {
+                key: IpKey::from_ip(format!("2001:db8:aaaa:{n:x}::1").parse().unwrap()),
+                jail_idx: 0,
+                now: t0,
+            })
+            .collect();
+        apply_ban_triggers(
+            &batch1,
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert_eq!(active_bans.len(), 3);
+        assert!(nft_evictions.is_empty());
+
+        // 2. 4th /64 in 2001:db8:aaaa::/48 promotes to /48 and evicts the 3 prior /64s!
+        apply_ban_triggers(
+            &[BanTrigger {
+                key: IpKey::from_ip("2001:db8:aaaa:4::1".parse().unwrap()),
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(1),
+            }],
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        let parent_48 = IpKey::from_v6_prefix48("2001:db8:aaaa::".parse().unwrap());
+        assert_eq!(nft_evictions.len(), 3);
+        assert_eq!(active_bans.len(), 1);
+        assert!(active_bans.bans.contains_key(&parent_48));
+
+        // 3. Subsequent /64 inside the promoted /48 with <= remaining TTL is skipped (covered).
+        apply_ban_triggers(
+            &[BanTrigger {
+                key: IpKey::from_ip("2001:db8:aaaa:99::1".parse().unwrap()),
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(1),
+            }],
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert!(pending_bans.is_empty());
+
+        // 4. 4 /64s inside 2001:db8:beef::/48 MUST NOT coalesce because 2001:db8:beef:ffff::1 is ignored.
+        let ignored_parent_batch: Vec<BanTrigger> = (1..=4u16)
+            .map(|n| BanTrigger {
+                key: IpKey::from_ip(format!("2001:db8:beef:{n:x}::1").parse().unwrap()),
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(2),
+            })
+            .collect();
+        apply_ban_triggers(
+            &ignored_parent_batch,
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert!(!active_bans
+            .bans
+            .contains_key(&IpKey::from_v6_prefix48("2001:db8:beef::".parse().unwrap())));
+        assert_eq!(active_bans.len(), 5);
+
+        // 5. Opt-in IPv4 /24 coalescing works on non-ignored 203.0.113.0/24, refuses on 198.51.100.0/24.
+        let v4_ok: Vec<BanTrigger> = (1..=4u8)
+            .map(|n| BanTrigger {
+                key: IpKey::V4(std::net::Ipv4Addr::new(203, 0, 113, n)),
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(3),
+            })
+            .collect();
+        apply_ban_triggers(
+            &v4_ok,
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert!(active_bans
+            .bans
+            .contains_key(&IpKey::from_v4_prefix24("203.0.113.0".parse().unwrap())));
+        assert_eq!(active_bans.len(), 6);
+
+        let v4_blocked: Vec<BanTrigger> = (1..=4u8)
+            .map(|n| BanTrigger {
+                key: IpKey::V4(std::net::Ipv4Addr::new(198, 51, 100, n)),
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(4),
+            })
+            .collect();
+        apply_ban_triggers(
+            &v4_blocked,
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert!(!active_bans
+            .bans
+            .contains_key(&IpKey::from_v4_prefix24("198.51.100.0".parse().unwrap())));
+        assert_eq!(active_bans.len(), 10);
+    }
+
+    #[test]
+    fn pressure_sheds_comments_shortens_first_strike_and_evicts_soonest_to_expire() {
+        let cfg = Config::from_toml_str(
+            r#"
+[global]
+ban_time = "300s"
+ban_time_multiplier = 2.0
+ban_time_max = "1200s"
+ban_pressure_watermark = 10
+ban_pressure_min_time = "30s"
+max_active_bans = 20
+
+[jails.sshd]
+log_path = "/tmp/sshd.log"
+fail_regexes = ['from <HOST>$']
+"#,
+        )
+        .unwrap();
+        let rt = compile_jails_and_sources(&cfg).unwrap();
+        let t0 = Instant::now();
+        let mut empty = Vec::new();
+        let mut jails = build_writer_jails(rt.writer_jails, &mut empty, t0);
+        let nft = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
+        let ignores = IgnoreList::from_strings(&[], true).unwrap();
+        let policy = cfg.ban_set_policy;
+        let mut last_recover = None;
+        let mut pending_bans = Vec::new();
+        let mut nft_batch = Vec::new();
+        let mut nft_evictions = Vec::new();
+        let mut seen_in_batch = HashSet::new();
+        let mut recent_bans = HashMap::new();
+        let mut active_bans = ActiveBanState::default();
+
+        // Insert 10 IPs below watermark (comments retained, full 300s TTL).
+        let below: Vec<BanTrigger> = (1..=10u8)
+            .map(|n| BanTrigger {
+                key: IpKey::V4(std::net::Ipv4Addr::new(198, 51, 100, n)),
+                jail_idx: 0,
+                now: t0,
+            })
+            .collect();
+        apply_ban_triggers(
+            &below,
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert_eq!(active_bans.len(), 10);
+        assert!(nft_batch
+            .iter()
+            .all(|(_, d, c)| *d == Duration::from_secs(300) && c.is_some()));
+
+        // Insert 10 more IPs above watermark (10..20): comments shed, first-strike TTL < 300s.
+        let pressure: Vec<BanTrigger> = (11..=20u8)
+            .map(|n| BanTrigger {
+                key: IpKey::V4(std::net::Ipv4Addr::new(198, 51, 100, n)),
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(5),
+            })
+            .collect();
+        apply_ban_triggers(
+            &pressure,
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert_eq!(active_bans.len(), 20);
+        assert!(nft_batch
+            .iter()
+            .all(|(_, d, c)| *d < Duration::from_secs(300) && c.is_none()));
+        // Last entry at ceiling should hit min_time (30s).
+        assert_eq!(nft_batch.last().unwrap().1, Duration::from_secs(30));
+
+        // Repeat offender (strike 2 on 198.51.100.1) under pressure must KEEP full 600s escalated TTL!
+        let repeat_ip = IpKey::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
+        apply_ban_triggers(
+            &[BanTrigger {
+                key: repeat_ip,
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(10),
+            }],
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert_eq!(pending_bans.len(), 1);
+        assert_eq!(pending_bans[0].strike, 2);
+        assert_eq!(pending_bans[0].ban_time, Duration::from_secs(600));
+        assert!(pending_bans[0].shed_comment);
+
+        // Now add 5 brand-new attackers above max_active_bans (20): soonest-to-expire entries must be evicted!
+        let overflow: Vec<BanTrigger> = (1..=5u8)
+            .map(|n| BanTrigger {
+                key: IpKey::V4(std::net::Ipv4Addr::new(203, 0, 113, n)),
+                jail_idx: 0,
+                now: t0 + Duration::from_secs(12),
+            })
+            .collect();
+        apply_ban_triggers(
+            &overflow,
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            policy,
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut nft_evictions,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert_eq!(nft_evictions.len(), 5);
+        assert_eq!(active_bans.len(), 20);
+        // The repeat offender with 600s TTL must survive eviction, and all 5 new attackers must be present.
+        assert!(active_bans.bans.contains_key(&repeat_ip));
+        for n in 1..=5u8 {
+            assert!(active_bans
+                .bans
+                .contains_key(&IpKey::V4(std::net::Ipv4Addr::new(203, 0, 113, n))));
+        }
     }
 }

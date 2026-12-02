@@ -152,6 +152,57 @@ def nft_get_v4_elements(target: str) -> set[str]:
     return ips
 
 
+def nft_get_table_stats(target: str) -> dict:
+    """Inspect kernel nftables table JSON dump size, element counts across all ban sets, and per-element counter usage."""
+    tbl = "spritz" if target == "spritz" else "f2b-table"
+    res = subprocess.run(
+        ["/usr/sbin/nft", "-j", "list", "table", "inet", tbl],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if res.returncode != 0:
+        return {"json_bytes": 0, "v4_elements": 0, "v6_elements": 0, "has_elem_counters": False}
+    raw = res.stdout
+    json_bytes = len(raw.encode("utf-8"))
+    v4_count = 0
+    v6_count = 0
+    has_elem_counters = False
+    try:
+        data = json.loads(raw)
+        for item in data.get("nftables", []):
+            st = item.get("set")
+            if not st:
+                continue
+            name = st.get("name", "")
+            elems = st.get("elem", [])
+            if target == "spritz":
+                if name in ("banned_v4", "banned_v4_24"):
+                    v4_count += len(elems)
+                elif name in ("banned_v6", "banned_v6_48"):
+                    v6_count += len(elems)
+                else:
+                    continue
+            else:
+                if name.startswith("addr-set-"):
+                    v4_count += len(elems)
+                elif name.startswith("addr6-set-"):
+                    v6_count += len(elems)
+                else:
+                    continue
+            for el in elems:
+                if isinstance(el, dict) and "elem" in el and "counter" in el["elem"]:
+                    has_elem_counters = True
+    except json.JSONDecodeError:
+        pass
+    return {
+        "json_bytes": json_bytes,
+        "v4_elements": v4_count,
+        "v6_elements": v6_count,
+        "has_elem_counters": has_elem_counters,
+    }
+
+
 def wait_for_ip_in_nft(target: str, ip: str, timeout: float = 60.0, poll_s: float = 0.002) -> float:
     deadline = time.perf_counter() + timeout
     while time.perf_counter() < deadline:
@@ -667,6 +718,116 @@ def bench_offline_regex(target: str, total_lines: int = 100_000, match_lines: in
     }
 
 
+def bench_high_cardinality_bans(target: str, num_bans: int = 2000) -> dict:
+    """Measure 2,000 live IPv4 bans across distinct /24s: wall time, CPU, RSS, nft JSON size, and CLI status latency."""
+    d = DaemonRunner(target, ban_time_secs=300)
+    d.start()
+    try:
+        d.warmup_ban("198.51.100.250")
+        time.sleep(0.2)
+
+        ts = syslog_ts()
+        lines = []
+        # Spread across distinct /24s (10 hosts per /24) so all 2,000 live concurrently in banned_v4.
+        for i in range(num_bans):
+            octet2 = (i // 10) % 250
+            octet3 = (i % 10) + 1
+            ip = f"198.18.{octet2}.{octet3}"
+            lines.append(fail_line(ip, 48000, ts))
+            lines.append(fail_line(ip, 48001, ts))
+            lines.append(fail_line(ip, 48002, ts))
+        payload = "".join(lines)
+
+        cpu_before = read_proc_cpu_ms(d.pid)
+        t0 = time.perf_counter()
+        with open(LOG_PATH, "a") as f:
+            f.write(payload)
+            f.flush()
+        t1 = wait_for_count_in_nft(target, 1 + num_bans, timeout=240.0, poll_s=0.01)
+        cpu_after = read_proc_cpu_ms(d.pid)
+        mem = read_proc_mem(d.pid)
+        wall_s = t1 - t0
+
+        nft_stats = nft_get_table_stats(target)
+
+        status_cmd = (
+            ["/usr/local/bin/spritz", "status"]
+            if target == "spritz"
+            else ["/usr/bin/fail2ban-client", "status", "sshd"]
+        )
+        cli_times = []
+        for _ in range(5):
+            ct0 = time.perf_counter()
+            run_cmd(status_cmd)
+            cli_times.append(round((time.perf_counter() - ct0) * 1000.0, 2))
+
+        return {
+            "bans_triggered": num_bans,
+            "wall_secs": round(wall_s, 4),
+            "bans_per_sec": round(num_bans / wall_s, 1),
+            "memory": mem,
+            "cpu": cpu_delta(cpu_before, cpu_after),
+            "nft_json_bytes": nft_stats["json_bytes"],
+            "nft_v4_elements": nft_stats["v4_elements"],
+            "nft_has_elem_counters": nft_stats["has_elem_counters"],
+            "cli_status_ms_median": round(statistics.median(cli_times), 2),
+        }
+    finally:
+        d.stop()
+
+
+def bench_ipv6_48_rotation_flood(target: str, num_subnets: int = 256) -> dict:
+    """Measure IPv6 /48 prefix-rotation flood (256 distinct /64 prefixes in one /48 x 3 failures)."""
+    d = DaemonRunner(target, ban_time_secs=300)
+    d.start()
+    try:
+        d.warmup_ban("198.51.100.250")
+        time.sleep(0.2)
+
+        ts = syslog_ts()
+        lines = []
+        for sub in range(1, num_subnets + 1):
+            ip = f"2001:db8:f100:{sub:x}::1"
+            lines.append(fail_line(ip, 49000, ts))
+            lines.append(fail_line(ip, 49001, ts))
+            lines.append(fail_line(ip, 49002, ts))
+        sentinel = "198.51.100.205"
+        lines.append(fail_line(sentinel, 49100, ts))
+        lines.append(fail_line(sentinel, 49101, ts))
+        lines.append(fail_line(sentinel, 49102, ts))
+        payload = "".join(lines)
+
+        cpu_before = read_proc_cpu_ms(d.pid)
+        t0 = time.perf_counter()
+        with open(LOG_PATH, "a") as f:
+            f.write(payload)
+            f.flush()
+        t1 = wait_for_ip_in_nft(target, sentinel, timeout=180.0, poll_s=0.005)
+        # Brief settle for fail2ban async IPv6 action queue if sentinel flushed ahead of v6 elements
+        if target != "spritz":
+            deadline = time.perf_counter() + 30.0
+            while time.perf_counter() < deadline:
+                if nft_get_table_stats(target)["v6_elements"] >= num_subnets:
+                    t1 = time.perf_counter()
+                    break
+                time.sleep(0.02)
+        cpu_after = read_proc_cpu_ms(d.pid)
+        mem = read_proc_mem(d.pid)
+        wall_s = t1 - t0
+        nft_stats = nft_get_table_stats(target)
+
+        return {
+            "subnets_64_attacked": num_subnets,
+            "wall_secs": round(wall_s, 4),
+            "memory": mem,
+            "cpu": cpu_delta(cpu_before, cpu_after),
+            "kernel_v6_elements": nft_stats["v6_elements"],
+            "nft_json_bytes": nft_stats["json_bytes"],
+        }
+    finally:
+        d.stop()
+
+
 def collect_versions(target: str) -> dict:
     nft_ver = run_cmd(["/usr/sbin/nft", "--version"]).stdout.strip()
     if target == "spritz":
@@ -706,26 +867,32 @@ def main():
         "meta": collect_versions(target),
     }
 
-    sys.stderr.write(f"[bench:{target}] 1/7 cold startup & idle memory...\n")
+    sys.stderr.write(f"[bench:{target}] 1/9 cold startup & idle memory...\n")
     result["startup_and_idle"] = bench_startup_and_idle(target)
 
-    sys.stderr.write(f"[bench:{target}] 2/7 single-IP detection-to-kernel-ban latency (20 trials)...\n")
+    sys.stderr.write(f"[bench:{target}] 2/9 single-IP detection-to-kernel-ban latency (20 trials)...\n")
     result["single_ip_latency"] = bench_single_ip_latency(target, trials=20)
 
-    sys.stderr.write(f"[bench:{target}] 3/7 noise log ingestion throughput (100,000 lines)...\n")
+    sys.stderr.write(f"[bench:{target}] 3/9 noise log ingestion throughput (100,000 lines)...\n")
     result["noise_throughput_100k"] = bench_noise_throughput(target, num_lines=100_000)
 
-    sys.stderr.write(f"[bench:{target}] 4/7 distributed attack burst (200 bans + 5,000 scanners + 10,000 noise) & CLI status...\n")
+    sys.stderr.write(f"[bench:{target}] 4/9 distributed attack burst (200 bans + 5,000 scanners + 10,000 noise) & CLI status...\n")
     result["attack_burst_200"] = bench_attack_burst_and_cli_status(target, num_bans=200, num_scanners=5000, num_noise=10000)
 
-    sys.stderr.write(f"[bench:{target}] 5/7 spoofed-IP flood (50,000 unique IPs x 1 failure)...\n")
+    sys.stderr.write(f"[bench:{target}] 5/9 spoofed-IP flood (50,000 unique IPs x 1 failure)...\n")
     result["spoofed_ip_flood_50k"] = bench_spoofed_ip_flood(target, unique_ips=50_000)
 
-    sys.stderr.write(f"[bench:{target}] 6/7 ban expiration overhead (100 bans x 5s TTL)...\n")
+    sys.stderr.write(f"[bench:{target}] 6/9 ban expiration overhead (100 bans x 5s TTL)...\n")
     result["ban_expiration_100"] = bench_ban_expiration(target, num_bans=100, ban_time_secs=5)
 
-    sys.stderr.write(f"[bench:{target}] 7/7 offline regex scanner (100,000 lines, 10,000 matches)...\n")
+    sys.stderr.write(f"[bench:{target}] 7/9 offline regex scanner (100,000 lines, 10,000 matches)...\n")
     result["offline_regex_100k"] = bench_offline_regex(target, total_lines=100_000, match_lines=10_000)
+
+    sys.stderr.write(f"[bench:{target}] 8/9 high-cardinality ban flood (2,000 live IPv4 bans + nft JSON & status)...\n")
+    result["high_cardinality_2k"] = bench_high_cardinality_bans(target, num_bans=2000)
+
+    sys.stderr.write(f"[bench:{target}] 9/9 IPv6 /48 rotation flood (256 distinct /64s in one /48)...\n")
+    result["ipv6_48_flood_256"] = bench_ipv6_48_rotation_flood(target, num_subnets=256)
 
     sys.stderr.write(f"[bench:{target}] done!\n")
     print(json.dumps(result, indent=2))

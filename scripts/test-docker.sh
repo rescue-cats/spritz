@@ -238,10 +238,11 @@ import json, sys
 d = json.load(sys.stdin)
 bans = d.get("bans", [])
 assert len(bans) == 1, f"expected ban still active when checking counter: {bans}"
-b = bans[0]
-assert b["packets"] > 0 and b["bytes"] > 0, f"expected dropped packet counter > 0, got: {b}"
-pkts, nbytes = b["packets"], b["bytes"]
-print(f"    Kernel drop counter verified: packets={pkts} bytes={nbytes}")
+pkts = d.get("total_dropped_packets_v4", 0)
+nbytes = d.get("total_dropped_bytes_v4", 0)
+assert pkts > 0 and nbytes > 0, f"expected dropped packet rule counter > 0, got: {d}"
+assert "packets" not in bans[0] and "bytes" not in bans[0], f"unexpected per-element counter fields: {bans[0]}"
+print(f"    Kernel prerouting drop counter verified: packets={pkts} bytes={nbytes}")
 ' || fail "Kernel packet drop counter did not increment"
 
 echo "==> [6/9] Waiting for kernel nftables timeout (5s) to expire automatically..."
@@ -531,9 +532,75 @@ grep -Fq 'spritz_table_exists{table="spritz"} 1' <<< "${PROM_OUT}" || fail "Prom
 grep -Fq 'spritz_active_bans{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_bans: ${PROM_OUT}"
 grep -Fq 'spritz_ignore_entries{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing ignore_entries: ${PROM_OUT}"
 grep -Fq 'spritz_dropped_packets_total{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing monotonic dropped_packets_total: ${PROM_OUT}"
+grep -Fq 'spritz_dropped_bytes_total{table="spritz",family="ipv4"}' <<< "${PROM_OUT}" || fail "Prometheus output missing monotonic dropped_bytes_total: ${PROM_OUT}"
 grep -Fq 'spritz_active_bans_by_jail{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_bans_by_jail: ${PROM_OUT}"
-grep -Fq 'spritz_active_ban_dropped_packets{table="spritz",jail="test-sshd"}' <<< "${PROM_OUT}" || fail "Prometheus output missing active_ban_dropped_packets: ${PROM_OUT}"
+! grep -Fq 'spritz_active_ban_dropped_packets' <<< "${PROM_OUT}" || fail "Unexpected removed per-element metric in Prometheus output: ${PROM_OUT}"
 echo "    Verified spritz status --prometheus metrics output"
+
+# Verify zero per-element counter overhead & policy memory on all 4 ban sets
+NFT_DUMP="$(docker exec "${CONTAINER_NAME}" nft list table inet spritz)"
+grep -Fq 'set banned_v4 {' <<< "${NFT_DUMP}" || fail "missing banned_v4 set"
+grep -Fq 'set banned_v4_24 {' <<< "${NFT_DUMP}" || fail "missing banned_v4_24 set"
+grep -Fq 'set banned_v6 {' <<< "${NFT_DUMP}" || fail "missing banned_v6 set"
+grep -Fq 'set banned_v6_48 {' <<< "${NFT_DUMP}" || fail "missing banned_v6_48 set"
+grep -Fq 'policy memory' <<< "${NFT_DUMP}" || fail "missing policy memory on ban sets"
+! grep -Fq 'flags timeout; counter;' <<< "${NFT_DUMP}" || fail "unexpected per-element counter on ban set"
+echo "    Verified 4 memory-optimized ban sets (banned_v4, banned_v4_24, banned_v6, banned_v6_48; zero per-element counters)"
+
+# Verify live IPv6 /48 coalescing (16 distinct /64s in 2001:db8:feed::/48 -> 1 /48 element)
+docker exec "${CONTAINER_NAME}" /bin/sh -c '
+  for sub in $(seq 1 18); do
+    hex=$(printf "%x" "$sub")
+    for p in 51001 51002 51003; do
+      echo "Failed password for invalid user root from 2001:db8:feed:${hex}::1 port ${p} ssh2" >> /tmp/test-auth.log
+    done
+  done
+'
+python3 -c "
+import json, subprocess, time
+ok = False
+last = None
+for _ in range(30):
+    raw = subprocess.check_output(['docker', 'exec', '${CONTAINER_NAME}', 'spritz', 'status', '--json'])
+    d = json.loads(raw)
+    last = d
+    feed = [b['ip'] for b in d.get('bans', []) if b['ip'].startswith('2001:db8:feed:')]
+    if feed == ['2001:db8:feed::/48']:
+        ok = True
+        break
+    time.sleep(0.2)
+assert ok, f'expected 2001:db8:feed::/48 coalesced ban, got: {last}'
+print('    Verified live IPv6 /48 coalescing (18 /64s collapsed to 1 /48 element)')
+" || fail "Live IPv6 /48 coalescing check failed"
+
+# Verify seamless upgrade migration from v1.0.x table (with `counter;` on banned_v4) preserves active bans
+docker exec "${CONTAINER_NAME}" /bin/sh -c '
+  nft delete table inet spritz_mig 2>/dev/null || true
+  nft -f - <<EOF
+add table inet spritz_mig
+add set inet spritz_mig ignore_v4 { type ipv4_addr; flags interval; auto-merge; }
+add set inet spritz_mig ignore_v6 { type ipv6_addr; flags interval; auto-merge; }
+add set inet spritz_mig banned_v4 { type ipv4_addr; flags timeout; counter; }
+add set inet spritz_mig banned_v6 { type ipv6_addr; flags timeout; counter; }
+add element inet spritz_mig banned_v4 { 203.0.113.199 timeout 120s comment "legacy" }
+EOF
+  cat > /tmp/spritz-mig.toml <<EOF
+[global]
+nft_table = "spritz_mig"
+[jails.dummy]
+log_path = "/tmp/test-auth.log"
+fail_regexes = ["^from <HOST>$"]
+EOF
+  timeout 1s spritz run -c /tmp/spritz-mig.toml >/dev/null 2>&1 || true
+'
+docker exec "${CONTAINER_NAME}" spritz status --table spritz_mig --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+ips = [b["ip"] for b in d.get("bans", [])]
+assert "203.0.113.199" in ips, f"legacy ban lost during v1.0.x table migration: {d}"
+print("    Verified seamless v1.0.x table migration (removed per-element counters, preserved active ban)")
+' || fail "v1.0.x table migration check failed"
+docker exec "${CONTAINER_NAME}" spritz teardown --table spritz_mig >/dev/null
 
 # Verify --log-format json emits 100% valid NDJSON on stderr (zero leaked plain-text lines)
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'timeout 1s spritz run -c /tmp/spritz-e2e.toml --dry-run --log-format json 2>&1 || true' | python3 -c '

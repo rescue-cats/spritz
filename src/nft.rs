@@ -17,7 +17,9 @@ use crate::logging::emit_json_log;
 pub const SET_IGNORE_V4: &str = "ignore_v4";
 pub const SET_IGNORE_V6: &str = "ignore_v6";
 pub const SET_BANNED_V4: &str = "banned_v4";
+pub const SET_BANNED_V4_24: &str = "banned_v4_24";
 pub const SET_BANNED_V6: &str = "banned_v6";
+pub const SET_BANNED_V6_48: &str = "banned_v6_48";
 pub const CHAIN_PREROUTING: &str = "prerouting";
 
 #[derive(Debug, Clone)]
@@ -35,8 +37,6 @@ pub struct BanEntry {
     pub timeout_secs: Option<u64>,
     pub expires_secs: Option<u64>,
     pub comment: Option<String>,
-    pub packets: u64,
-    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,10 +138,16 @@ impl NftClient {
             "add set inet {t} {SET_IGNORE_V6} {{ type ipv6_addr; flags interval; auto-merge; }}\n"
         ));
         s.push_str(&format!(
-            "add set inet {t} {SET_BANNED_V4} {{ type ipv4_addr; flags timeout; counter; }}\n"
+            "add set inet {t} {SET_BANNED_V4} {{ type ipv4_addr; flags timeout; policy memory; }}\n"
         ));
         s.push_str(&format!(
-            "add set inet {t} {SET_BANNED_V6} {{ type ipv6_addr; flags timeout; counter; }}\n"
+            "add set inet {t} {SET_BANNED_V4_24} {{ type ipv4_addr; flags timeout; policy memory; }}\n"
+        ));
+        s.push_str(&format!(
+            "add set inet {t} {SET_BANNED_V6} {{ type ipv6_addr; flags timeout; policy memory; }}\n"
+        ));
+        s.push_str(&format!(
+            "add set inet {t} {SET_BANNED_V6_48} {{ type ipv6_addr; flags timeout; policy memory; }}\n"
         ));
         s.push_str(&format!(
             "add chain inet {t} {CHAIN_PREROUTING} {{ type filter hook prerouting priority raw; policy accept; }}\n"
@@ -186,7 +192,13 @@ impl NftClient {
             "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_BANNED_V4} counter drop\n"
         ));
         s.push_str(&format!(
+            "add rule inet {t} {CHAIN_PREROUTING} ip saddr & 255.255.255.0 @{SET_BANNED_V4_24} counter drop\n"
+        ));
+        s.push_str(&format!(
             "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:ffff:: @{SET_BANNED_V6} counter drop\n"
+        ));
+        s.push_str(&format!(
+            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:: @{SET_BANNED_V6_48} counter drop\n"
         ));
         Ok(s)
     }
@@ -228,115 +240,185 @@ impl NftClient {
     }
 
     /// Build a single atomic `nft -f -` script banning/refreshing multiple IPs in one kernel
-    /// netlink transaction. Deduplicates repeated keys within the batch (keeping the latest entry)
+    /// netlink transaction. Deduplicates repeated keys within the batch (keeping the longest entry)
     /// so every `add`/`delete` set-element list is valid under nftables >= 0.9.
     pub fn build_ban_batch_script<S: AsRef<str>>(
         &self,
         bans: &[(IpKey, Duration, S)],
     ) -> Result<String, String> {
-        if bans.is_empty() {
+        let wrapped: Vec<(IpKey, Duration, Option<&str>)> = bans
+            .iter()
+            .map(|(k, d, c)| (*k, *d, Some(c.as_ref())))
+            .collect();
+        self.build_ban_batch_with_evictions_script(&wrapped, &[])
+    }
+
+    /// Build a single atomic `nft -f -` transaction that simultaneously:
+    /// - evicts any keys in `evictions` (e.g. coalesced `/64` or `/32` children, or soonest-to-expire
+    ///   entries under high cardinality) using the idempotent prime+delete pattern, and
+    /// - inserts/refreshes all `bans` across `banned_v4`, `banned_v4_24`, `banned_v6`, `banned_v6_48`
+    ///   with optional comments (shed when `comment` is `None`).
+    pub fn build_ban_batch_with_evictions_script<S: AsRef<str>>(
+        &self,
+        bans: &[(IpKey, Duration, Option<S>)],
+        evictions: &[IpKey],
+    ) -> Result<String, String> {
+        if bans.is_empty() && evictions.is_empty() {
             return Ok(String::new());
         }
 
-        // Preserve insertion order while deduplicating repeated keys (longest timeout wins so
-        // a shorter jail ban in the same batch never downgrades a longer or escalated ban).
-        let mut order: Vec<IpKey> = Vec::with_capacity(bans.len());
-        let mut dedup: HashMap<IpKey, (Duration, &str)> = HashMap::with_capacity(bans.len());
-        for (key, timeout, comment) in bans {
-            let comment = comment.as_ref();
+        // Preserve insertion order while deduplicating repeated ban keys (longest timeout wins).
+        let mut ban_order: Vec<IpKey> = Vec::with_capacity(bans.len());
+        let mut dedup: HashMap<IpKey, (Duration, Option<&str>)> =
+            HashMap::with_capacity(bans.len());
+        for (key, timeout, comment_opt) in bans {
+            let comment = comment_opt.as_ref().map(AsRef::as_ref);
             if key.is_unbannable_special() {
                 return Err(format!(
                     "refusing to ban special/non-routable address '{key}'"
                 ));
             }
-            validate_comment_safe(comment, "ban comment")?;
+            if let Some(c) = comment {
+                validate_comment_safe(c, "ban comment")?;
+            }
             match dedup.get_mut(key) {
                 Some(existing) => {
-                    if *timeout >= existing.0 {
+                    if *timeout > existing.0 || (*timeout == existing.0 && comment.is_some()) {
                         *existing = (*timeout, comment);
                     }
                 }
                 None => {
-                    order.push(*key);
+                    ban_order.push(*key);
                     dedup.insert(*key, (*timeout, comment));
                 }
             }
         }
 
-        let t = &self.table_name;
-        let mut v4_prime = String::new();
-        let mut v4_del = String::new();
-        let mut v4_final = String::new();
-        let mut v6_prime = String::new();
-        let mut v6_del = String::new();
-        let mut v6_final = String::new();
+        // Deduplicate evictions, skipping any key that is also being re-banned in this same batch.
+        let mut evict_seen: std::collections::HashSet<IpKey> =
+            std::collections::HashSet::with_capacity(evictions.len());
+        let mut pure_evictions: Vec<IpKey> = Vec::with_capacity(evictions.len());
+        for &key in evictions {
+            if !dedup.contains_key(&key) && evict_seen.insert(key) {
+                pure_evictions.push(key);
+            }
+        }
 
-        for key in order {
+        #[derive(Default)]
+        struct SetLines {
+            prime: String,
+            del: String,
+            fin: String,
+        }
+        impl SetLines {
+            fn push_evict(&mut self, addr: std::net::IpAddr) {
+                if !self.prime.is_empty() {
+                    self.prime.push_str(", ");
+                    self.del.push_str(", ");
+                }
+                let _ = write!(self.prime, "{addr} timeout 1s");
+                let _ = write!(self.del, "{addr}");
+            }
+            fn push_ban(&mut self, addr: std::net::IpAddr, secs: u64, comment: Option<&str>) {
+                if !self.prime.is_empty() {
+                    self.prime.push_str(", ");
+                    self.del.push_str(", ");
+                }
+                if !self.fin.is_empty() {
+                    self.fin.push_str(", ");
+                }
+                let _ = write!(self.prime, "{addr} timeout 1s");
+                let _ = write!(self.del, "{addr}");
+                match comment {
+                    Some(c) => {
+                        let _ = write!(self.fin, "{addr} timeout {secs}s comment \"{c}\"");
+                    }
+                    None => {
+                        let _ = write!(self.fin, "{addr} timeout {secs}s");
+                    }
+                }
+            }
+            fn write_to(&self, script: &mut String, table: &str, set_name: &str) {
+                if self.prime.is_empty() {
+                    return;
+                }
+                let _ = writeln!(
+                    script,
+                    "add element inet {table} {set_name} {{ {} }}",
+                    self.prime
+                );
+                let _ = writeln!(
+                    script,
+                    "delete element inet {table} {set_name} {{ {} }}",
+                    self.del
+                );
+                if !self.fin.is_empty() {
+                    let _ = writeln!(
+                        script,
+                        "add element inet {table} {set_name} {{ {} }}",
+                        self.fin
+                    );
+                }
+            }
+        }
+
+        let mut s_v4 = SetLines::default();
+        let mut s_v4_24 = SetLines::default();
+        let mut s_v6 = SetLines::default();
+        let mut s_v6_48 = SetLines::default();
+
+        for key in pure_evictions {
+            let addr = key.as_ip();
+            match key {
+                IpKey::V4(_) => s_v4.push_evict(addr),
+                IpKey::V4Prefix24(_) => s_v4_24.push_evict(addr),
+                IpKey::V6Prefix(_) => s_v6.push_evict(addr),
+                IpKey::V6Prefix48(_) => s_v6_48.push_evict(addr),
+            }
+        }
+
+        for key in ban_order {
             let (timeout, comment) = dedup[&key];
             let secs = timeout.as_secs().max(1);
-            let (prime, del, fin) = if key.is_v4() {
-                (&mut v4_prime, &mut v4_del, &mut v4_final)
-            } else {
-                (&mut v6_prime, &mut v6_del, &mut v6_final)
-            };
-            if !prime.is_empty() {
-                prime.push_str(", ");
-                del.push_str(", ");
-                fin.push_str(", ");
-            }
             let addr = key.as_ip();
-            let _ = write!(prime, "{addr} timeout 1s");
-            let _ = write!(del, "{addr}");
-            let _ = write!(fin, "{addr} timeout {secs}s comment \"{comment}\"");
+            match key {
+                IpKey::V4(_) => s_v4.push_ban(addr, secs, comment),
+                IpKey::V4Prefix24(_) => s_v4_24.push_ban(addr, secs, comment),
+                IpKey::V6Prefix(_) => s_v6.push_ban(addr, secs, comment),
+                IpKey::V6Prefix48(_) => s_v6_48.push_ban(addr, secs, comment),
+            }
         }
 
-        let mut script = String::with_capacity(
-            v4_prime.len()
-                + v4_del.len()
-                + v4_final.len()
-                + v6_prime.len()
-                + v6_del.len()
-                + v6_final.len()
-                + 256,
-        );
-        if !v4_final.is_empty() {
-            let _ = writeln!(
-                script,
-                "add element inet {t} {SET_BANNED_V4} {{ {v4_prime} }}"
-            );
-            let _ = writeln!(
-                script,
-                "delete element inet {t} {SET_BANNED_V4} {{ {v4_del} }}"
-            );
-            let _ = writeln!(
-                script,
-                "add element inet {t} {SET_BANNED_V4} {{ {v4_final} }}"
-            );
-        }
-        if !v6_final.is_empty() {
-            let _ = writeln!(
-                script,
-                "add element inet {t} {SET_BANNED_V6} {{ {v6_prime} }}"
-            );
-            let _ = writeln!(
-                script,
-                "delete element inet {t} {SET_BANNED_V6} {{ {v6_del} }}"
-            );
-            let _ = writeln!(
-                script,
-                "add element inet {t} {SET_BANNED_V6} {{ {v6_final} }}"
-            );
-        }
+        let cap = s_v4.prime.len()
+            + s_v4.del.len()
+            + s_v4.fin.len()
+            + s_v4_24.prime.len()
+            + s_v4_24.del.len()
+            + s_v4_24.fin.len()
+            + s_v6.prime.len()
+            + s_v6.del.len()
+            + s_v6.fin.len()
+            + s_v6_48.prime.len()
+            + s_v6_48.del.len()
+            + s_v6_48.fin.len()
+            + 512;
+        let mut script = String::with_capacity(cap);
+        let t = &self.table_name;
+        s_v4.write_to(&mut script, t, SET_BANNED_V4);
+        s_v4_24.write_to(&mut script, t, SET_BANNED_V4_24);
+        s_v6.write_to(&mut script, t, SET_BANNED_V6);
+        s_v6_48.write_to(&mut script, t, SET_BANNED_V6_48);
         Ok(script)
     }
 
     /// Build an idempotent unban script compatible with nftables >= 0.9.
     pub fn build_unban_script(&self, key: IpKey) -> String {
         let t = &self.table_name;
-        let set = if key.is_v4() {
-            SET_BANNED_V4
-        } else {
-            SET_BANNED_V6
+        let set = match key {
+            IpKey::V4(_) => SET_BANNED_V4,
+            IpKey::V4Prefix24(_) => SET_BANNED_V4_24,
+            IpKey::V6Prefix(_) => SET_BANNED_V6,
+            IpKey::V6Prefix48(_) => SET_BANNED_V6_48,
         };
         let elem = key.nft_element();
         format!(
@@ -349,7 +431,9 @@ impl NftClient {
         let t = &self.table_name;
         format!(
             "flush set inet {t} {SET_BANNED_V4}\n\
-             flush set inet {t} {SET_BANNED_V6}\n"
+             flush set inet {t} {SET_BANNED_V4_24}\n\
+             flush set inet {t} {SET_BANNED_V6}\n\
+             flush set inet {t} {SET_BANNED_V6_48}\n"
         )
     }
 
@@ -371,7 +455,40 @@ impl NftClient {
         ignore_interfaces: &[String],
     ) -> Result<(), String> {
         let script = self.build_init_script_with_interfaces(ignores, ignore_interfaces)?;
-        self.apply_script(&script)
+        match self.apply_script(&script) {
+            Ok(()) => Ok(()),
+            // Seamless upgrade path from older spritz versions whose `banned_v4`/`banned_v6`
+            // sets carried different flags (e.g. `counter;`): snapshot surviving active bans and
+            // atomically recreate the table with the new lean set definitions.
+            Err(e) if !self.dry_run && e.contains("File exists") => {
+                let mut surviving: Vec<(IpKey, Duration, Option<String>)> = Vec::new();
+                if let Ok(st) = self.status() {
+                    for b in st.bans {
+                        let secs = b.expires_secs.or(b.timeout_secs).unwrap_or(0);
+                        if secs == 0 {
+                            continue;
+                        }
+                        if let Ok(key) = IpKey::parse_user_input(&b.ip) {
+                            if !key.is_unbannable_special() {
+                                let safe_comment = b
+                                    .comment
+                                    .filter(|c| validate_comment_safe(c, "ban comment").is_ok());
+                                surviving.push((key, Duration::from_secs(secs), safe_comment));
+                            }
+                        }
+                    }
+                }
+                let mut migrate = format!("delete table inet {}\n{script}", self.table_name);
+                if !surviving.is_empty() {
+                    if let Ok(restore) = self.build_ban_batch_with_evictions_script(&surviving, &[])
+                    {
+                        migrate.push_str(&restore);
+                    }
+                }
+                self.apply_script(&migrate)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn refresh_ignores(&self, ignores: &IgnoreList) -> Result<(), String> {
@@ -384,11 +501,33 @@ impl NftClient {
         self.apply_script(&script)
     }
 
+    pub fn ban_optional_comment(
+        &self,
+        key: IpKey,
+        timeout: Duration,
+        comment: Option<&str>,
+    ) -> Result<(), String> {
+        let script = self.build_ban_batch_with_evictions_script(&[(key, timeout, comment)], &[])?;
+        self.apply_script(&script)
+    }
+
     pub fn ban_batch<S: AsRef<str>>(&self, bans: &[(IpKey, Duration, S)]) -> Result<(), String> {
         if bans.is_empty() {
             return Ok(());
         }
         let script = self.build_ban_batch_script(bans)?;
+        self.apply_script(&script)
+    }
+
+    pub fn ban_batch_with_evictions<S: AsRef<str>>(
+        &self,
+        bans: &[(IpKey, Duration, Option<S>)],
+        evictions: &[IpKey],
+    ) -> Result<(), String> {
+        if bans.is_empty() && evictions.is_empty() {
+            return Ok(());
+        }
+        let script = self.build_ban_batch_with_evictions_script(bans, evictions)?;
         self.apply_script(&script)
     }
 
@@ -556,9 +695,13 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
                     for expr in exprs {
                         if let Some(m) = expr.get("match") {
                             if let Some(right) = m.get("right").and_then(|v| v.as_str()) {
-                                if right == format!("@{SET_BANNED_V4}") {
+                                if right == format!("@{SET_BANNED_V4}")
+                                    || right == format!("@{SET_BANNED_V4_24}")
+                                {
                                     target_set = Some(SET_BANNED_V4);
-                                } else if right == format!("@{SET_BANNED_V6}") {
+                                } else if right == format!("@{SET_BANNED_V6}")
+                                    || right == format!("@{SET_BANNED_V6_48}")
+                                {
                                     target_set = Some(SET_BANNED_V6);
                                 }
                             }
@@ -619,11 +762,31 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
                     }
                 }
             }
+            SET_BANNED_V4_24 => {
+                for e in elems {
+                    if let Some(mut entry) = parse_ban_elem(e, "ipv4") {
+                        if !entry.ip.contains('/') {
+                            entry.ip.push_str("/24");
+                        }
+                        bans.push(entry);
+                    }
+                }
+            }
             SET_BANNED_V6 => {
                 for e in elems {
                     if let Some(mut entry) = parse_ban_elem(e, "ipv6") {
                         if !entry.ip.contains('/') {
                             entry.ip.push_str("/64");
+                        }
+                        bans.push(entry);
+                    }
+                }
+            }
+            SET_BANNED_V6_48 => {
+                for e in elems {
+                    if let Some(mut entry) = parse_ban_elem(e, "ipv6") {
+                        if !entry.ip.contains('/') {
+                            entry.ip.push_str("/48");
                         }
                         bans.push(entry);
                     }
@@ -714,46 +877,21 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
         status.total_dropped_bytes_v6
     ));
 
-    // Per-jail breakdowns over currently active ban elements (gauges, since entries expire).
-    let mut per_jail: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
+    // Per-jail breakdown over currently active ban elements (gauges, since entries expire).
+    let mut per_jail: BTreeMap<&str, usize> = BTreeMap::new();
     for b in &status.bans {
         let jail = b.comment.as_deref().unwrap_or("unknown");
-        let entry = per_jail.entry(jail).or_insert((0, 0, 0));
-        entry.0 += 1;
-        entry.1 = entry.1.saturating_add(b.packets);
-        entry.2 = entry.2.saturating_add(b.bytes);
+        *per_jail.entry(jail).or_insert(0) += 1;
     }
 
     out.push_str(
         "# HELP spritz_active_bans_by_jail Currently active bans grouped by jail/reason.\n",
     );
     out.push_str("# TYPE spritz_active_bans_by_jail gauge\n");
-    for (jail, (count, _, _)) in &per_jail {
+    for (jail, count) in &per_jail {
         let j = escape_prom_label(jail);
         out.push_str(&format!(
             "spritz_active_bans_by_jail{{table=\"{tbl}\",jail=\"{j}\"}} {count}\n"
-        ));
-    }
-
-    out.push_str(
-        "# HELP spritz_active_ban_dropped_packets Packets dropped by currently active ban entries per jail.\n",
-    );
-    out.push_str("# TYPE spritz_active_ban_dropped_packets gauge\n");
-    for (jail, (_, packets, _)) in &per_jail {
-        let j = escape_prom_label(jail);
-        out.push_str(&format!(
-            "spritz_active_ban_dropped_packets{{table=\"{tbl}\",jail=\"{j}\"}} {packets}\n"
-        ));
-    }
-
-    out.push_str(
-        "# HELP spritz_active_ban_dropped_bytes Bytes dropped by currently active ban entries per jail.\n",
-    );
-    out.push_str("# TYPE spritz_active_ban_dropped_bytes gauge\n");
-    for (jail, (_, _, bytes)) in &per_jail {
-        let j = escape_prom_label(jail);
-        out.push_str(&format!(
-            "spritz_active_ban_dropped_bytes{{table=\"{tbl}\",jail=\"{j}\"}} {bytes}\n"
         ));
     }
 
@@ -802,8 +940,6 @@ fn parse_ban_elem(v: &Value, family: &str) -> Option<BanEntry> {
             timeout_secs: None,
             expires_secs: None,
             comment: None,
-            packets: 0,
-            bytes: 0,
         });
     }
 
@@ -827,23 +963,12 @@ fn parse_ban_elem(v: &Value, family: &str) -> Option<BanEntry> {
         .and_then(|c| c.as_str())
         .map(|s| s.to_string());
 
-    let (packets, bytes) = if let Some(counter) = elem.get("counter") {
-        (
-            json_number_as_u64(counter.get("packets")).unwrap_or(0),
-            json_number_as_u64(counter.get("bytes")).unwrap_or(0),
-        )
-    } else {
-        (0, 0)
-    };
-
     Some(BanEntry {
         ip,
         family: family.to_string(),
         timeout_secs,
         expires_secs,
         comment,
-        packets,
-        bytes,
     })
 }
 
@@ -885,8 +1010,19 @@ mod tests {
                   "val": "203.0.113.42",
                   "timeout": 3600,
                   "expires": 3512,
-                  "comment": "sshd",
-                  "counter": {"packets": 17, "bytes": 1020}
+                  "comment": "sshd"
+                }
+              }]
+            }},
+            {"set": {
+              "family": "inet", "name": "banned_v4_24", "table": "spritz",
+              "type": "ipv4_addr", "flags": ["timeout"],
+              "elem": [{
+                "elem": {
+                  "val": "198.51.100.0",
+                  "timeout": 1800,
+                  "expires": 1700,
+                  "comment": "sshd"
                 }
               }]
             }},
@@ -898,8 +1034,18 @@ mod tests {
                   "val": "2001:db8:abcd:1234::",
                   "timeout": 3600,
                   "expires": 3400.4,
-                  "comment": "nginx",
-                  "counter": {"packets": 4, "bytes": 320}
+                  "comment": "nginx"
+                }
+              }]
+            }},
+            {"set": {
+              "family": "inet", "name": "banned_v6_48", "table": "spritz",
+              "type": "ipv6_addr", "flags": ["timeout"],
+              "elem": [{
+                "elem": {
+                  "val": "2001:db8:cafe::",
+                  "timeout": 3600,
+                  "expires": 3590
                 }
               }]
             }},
@@ -914,8 +1060,24 @@ mod tests {
             {"rule": {
               "family": "inet", "table": "spritz", "chain": "prerouting", "handle": 10,
               "expr": [
+                {"match": {"op": "==", "left": {"&": []}, "right": "@banned_v4_24"}},
+                {"counter": {"packets": 30, "bytes": 1800}},
+                {"drop": null}
+              ]
+            }},
+            {"rule": {
+              "family": "inet", "table": "spritz", "chain": "prerouting", "handle": 11,
+              "expr": [
                 {"match": {"op": "==", "left": {"&": []}, "right": "@banned_v6"}},
                 {"counter": {"packets": 9, "bytes": 720}},
+                {"drop": null}
+              ]
+            }},
+            {"rule": {
+              "family": "inet", "table": "spritz", "chain": "prerouting", "handle": 12,
+              "expr": [
+                {"match": {"op": "==", "left": {"&": []}, "right": "@banned_v6_48"}},
+                {"counter": {"packets": 11, "bytes": 880}},
                 {"drop": null}
               ]
             }}
@@ -925,17 +1087,19 @@ mod tests {
         let status = parse_table_status("spritz", json).unwrap();
         assert!(status.exists);
         assert_eq!(status.ignore_v4, vec!["127.0.0.0/8"]);
-        assert_eq!(status.bans.len(), 2);
-        assert_eq!(status.bans[0].ip, "2001:db8:abcd:1234::/64");
-        assert_eq!(status.bans[0].expires_secs, Some(3400));
-        assert_eq!(status.bans[0].packets, 4);
-        assert_eq!(status.bans[1].ip, "203.0.113.42");
-        assert_eq!(status.bans[1].comment.as_deref(), Some("sshd"));
-        assert_eq!(status.bans[1].packets, 17);
-        assert_eq!(status.total_dropped_packets_v4, 120);
-        assert_eq!(status.total_dropped_bytes_v4, 7200);
-        assert_eq!(status.total_dropped_packets_v6, 9);
-        assert_eq!(status.total_dropped_bytes_v6, 720);
+        assert_eq!(status.bans.len(), 4);
+        assert_eq!(status.bans[0].ip, "198.51.100.0/24");
+        assert_eq!(status.bans[0].comment.as_deref(), Some("sshd"));
+        assert_eq!(status.bans[1].ip, "2001:db8:abcd:1234::/64");
+        assert_eq!(status.bans[1].expires_secs, Some(3400));
+        assert_eq!(status.bans[2].ip, "2001:db8:cafe::/48");
+        assert_eq!(status.bans[2].comment, None);
+        assert_eq!(status.bans[3].ip, "203.0.113.42");
+        assert_eq!(status.bans[3].comment.as_deref(), Some("sshd"));
+        assert_eq!(status.total_dropped_packets_v4, 150);
+        assert_eq!(status.total_dropped_bytes_v4, 9000);
+        assert_eq!(status.total_dropped_packets_v6, 20);
+        assert_eq!(status.total_dropped_bytes_v6, 1600);
     }
 
     #[test]
@@ -946,7 +1110,12 @@ mod tests {
         assert!(init.contains("add table inet spritz"));
         assert!(init.contains("ip saddr @ignore_v4 return"));
         assert!(init.contains("ip saddr @banned_v4 counter drop"));
+        assert!(init.contains("ip saddr & 255.255.255.0 @banned_v4_24 counter drop"));
         assert!(init.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 counter drop"));
+        assert!(init.contains("ip6 saddr & ffff:ffff:ffff:: @banned_v6_48 counter drop"));
+        assert!(init.contains("policy memory;"));
+        // Per-element counters must never be emitted on ban sets (zero alloc_percpu bloat)
+        assert!(!init.contains("flags timeout; counter;"));
         assert!(!init.contains("flush set inet spritz banned_v4"));
 
         let ban = client
@@ -987,6 +1156,38 @@ mod tests {
         assert!(batch.contains("203.0.113.9 timeout 600s comment \"sshd\""));
         assert!(batch.contains("203.0.113.10 timeout 300s comment \"sshd\""));
         assert!(batch.contains("add element inet spritz banned_v6 { 2001:db8:abcd:1234:: timeout 600s comment \"sshd\" }"));
+
+        // Pressure comment shedding + prefix coalescing + atomic evictions in one batch
+        let coalesced_batch = client
+            .build_ban_batch_with_evictions_script(
+                &[
+                    (
+                        IpKey::from_v6_prefix48("2001:db8:abcd::".parse().unwrap()),
+                        Duration::from_secs(300),
+                        None::<&str>,
+                    ),
+                    (
+                        IpKey::from_v4_prefix24("198.51.100.0".parse().unwrap()),
+                        Duration::from_secs(300),
+                        Some("sshd"),
+                    ),
+                ],
+                &[
+                    IpKey::from_ip("2001:db8:abcd:1::1".parse().unwrap()),
+                    IpKey::V4("203.0.113.55".parse().unwrap()),
+                ],
+            )
+            .unwrap();
+        assert!(coalesced_batch
+            .contains("add element inet spritz banned_v6_48 { 2001:db8:abcd:: timeout 300s }"));
+        assert!(!coalesced_batch.contains("2001:db8:abcd:: timeout 300s comment"));
+        assert!(coalesced_batch.contains(
+            "add element inet spritz banned_v4_24 { 198.51.100.0 timeout 300s comment \"sshd\" }"
+        ));
+        assert!(
+            coalesced_batch.contains("delete element inet spritz banned_v6 { 2001:db8:abcd:1:: }")
+        );
+        assert!(coalesced_batch.contains("delete element inet spritz banned_v4 { 203.0.113.55 }"));
     }
 
     #[test]
@@ -1034,8 +1235,6 @@ mod tests {
                     timeout_secs: Some(3600),
                     expires_secs: Some(3500),
                     comment: Some("sshd".into()),
-                    packets: 10,
-                    bytes: 600,
                 },
                 BanEntry {
                     ip: "2001:db8:1:2::/64".into(),
@@ -1043,8 +1242,6 @@ mod tests {
                     timeout_secs: Some(3600),
                     expires_secs: Some(3500),
                     comment: Some("sshd".into()),
-                    packets: 5,
-                    bytes: 400,
                 },
                 BanEntry {
                     ip: "198.51.100.7".into(),
@@ -1052,8 +1249,6 @@ mod tests {
                     timeout_secs: Some(60),
                     expires_secs: Some(50),
                     comment: Some("quote\"slash\\jail".into()),
-                    packets: 2,
-                    bytes: 120,
                 },
             ],
         };
@@ -1073,15 +1268,11 @@ mod tests {
         );
         assert!(prom.contains("spritz_dropped_bytes_total{table=\"spritz\",family=\"ipv6\"} 400\n"));
         assert!(prom.contains("spritz_active_bans_by_jail{table=\"spritz\",jail=\"sshd\"} 2\n"));
-        assert!(
-            prom.contains("spritz_active_ban_dropped_packets{table=\"spritz\",jail=\"sshd\"} 15\n")
-        );
-        assert!(
-            prom.contains("spritz_active_ban_dropped_bytes{table=\"spritz\",jail=\"sshd\"} 1000\n")
-        );
         assert!(prom.contains(
-            "spritz_active_ban_dropped_packets{table=\"spritz\",jail=\"quote\\\"slash\\\\jail\"} 2\n"
+            "spritz_active_bans_by_jail{table=\"spritz\",jail=\"quote\\\"slash\\\\jail\"} 1\n"
         ));
+        assert!(!prom.contains("spritz_active_ban_dropped_packets"));
+        assert!(!prom.contains("spritz_active_ban_dropped_bytes"));
 
         let missing = TableStatus {
             table: "spritz".into(),

@@ -74,9 +74,9 @@ enum Commands {
         #[arg(long, conflicts_with = "json")]
         prometheus: bool,
     },
-    /// Manually ban an IPv4 address or IPv6 /64 prefix directly in nftables
+    /// Manually ban an IPv4 address/prefix (/32, /24) or IPv6 prefix (/64, /48) in nftables
     Ban {
-        /// IPv4 address, IPv6 address, or IPv6 /64 prefix
+        /// IPv4 address (/32, /24) or IPv6 address/prefix (/64, /48)
         ip: String,
         /// Ban duration (e.g. 10m, 1h, 24h)
         #[arg(short, long, default_value = "1h")]
@@ -97,9 +97,9 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Manually remove an IPv4 address or IPv6 /64 prefix from nftables ban sets
+    /// Manually remove an IPv4 address/prefix (/32, /24) or IPv6 prefix (/64, /48) from nftables
     Unban {
-        /// IPv4 address, IPv6 address, or IPv6 /64 prefix
+        /// IPv4 address (/32, /24) or IPv6 address/prefix (/64, /48)
         ip: String,
         /// Optional config file to inherit nft_table and nft_bin from
         #[arg(short, long)]
@@ -249,11 +249,18 @@ fn execute(cli: Cli) -> Result<(), String> {
                 status.ignore_v4.len(),
                 status.ignore_v6.len()
             );
+            println!(
+                "Total dropped: {} IPv4 pkts ({} B), {} IPv6 pkts ({} B)",
+                status.total_dropped_packets_v4,
+                status.total_dropped_bytes_v4,
+                status.total_dropped_packets_v6,
+                status.total_dropped_bytes_v6
+            );
             println!("Active bans: {}", status.bans.len());
             if !status.bans.is_empty() {
                 println!(
-                    "{:<38} {:<16} {:<12} {:<12} {:>12} {:>13}",
-                    "IP / PREFIX", "REASON", "EXPIRES", "TIMEOUT", "DROPPED PKTS", "DROPPED BYTES"
+                    "{:<38} {:<16} {:<12} {:<12}",
+                    "IP / PREFIX", "REASON", "EXPIRES", "TIMEOUT"
                 );
                 for b in &status.bans {
                     let expires = b
@@ -266,8 +273,8 @@ fn execute(cli: Cli) -> Result<(), String> {
                         .unwrap_or_else(|| "-".into());
                     let reason = b.comment.as_deref().unwrap_or("-");
                     println!(
-                        "{:<38} {:<16} {:<12} {:<12} {:>12} {:>13}",
-                        b.ip, reason, expires, timeout, b.packets, b.bytes
+                        "{:<38} {:<16} {:<12} {:<12}",
+                        b.ip, reason, expires, timeout
                     );
                 }
             }
