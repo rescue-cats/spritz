@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(any(test, feature = "signing"))]
-use ed25519_compact::SecretKey;
+use ed25519_compact::{KeyPair, SecretKey, Seed};
 use ed25519_compact::{PublicKey, Signature};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
@@ -22,6 +22,10 @@ pub const DEFAULT_MIN_V4_PREFIX: u8 = 8;
 pub const DEFAULT_MIN_V6_PREFIX: u8 = 16;
 pub const DEFAULT_MAX_FEED_ENTRIES: usize = 100_000;
 pub const DEFAULT_MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of simultaneous trusted Ed25519 public keys configured per feed (supports smooth key rotation).
+pub const MAX_PUBLIC_KEYS_PER_FEED: usize = 8;
+/// Length of derived lowercase hex `key_id` prefix (first 16 hex chars = 64 bits of Ed25519 public key).
+pub const KEY_ID_HEX_LEN: usize = 16;
 const MAX_SIG_FILE_BYTES: usize = 4096;
 
 const SIG_DOMAIN_PREFIX: &str = "spritz-feed-v1";
@@ -153,7 +157,9 @@ pub struct FeedPolicy {
     pub max_entries: usize,
     pub max_file_bytes: usize,
     pub max_age: Option<Duration>,
-    pub public_key_hex: Option<String>,
+    /// One or more trusted 64-char hex Ed25519 public keys (empty = unsigned feed).
+    /// Multiple keys enable zero-downtime key rotation (`[old_key, new_key]`).
+    pub public_keys_hex: Vec<String>,
 }
 
 impl Default for FeedPolicy {
@@ -165,14 +171,32 @@ impl Default for FeedPolicy {
             max_entries: DEFAULT_MAX_FEED_ENTRIES,
             max_file_bytes: DEFAULT_MAX_FEED_BYTES,
             max_age: None,
-            public_key_hex: None,
+            public_keys_hex: Vec::new(),
         }
+    }
+}
+
+impl FeedPolicy {
+    /// Returns `true` if both policies require Ed25519 signatures and share at least one
+    /// trusted public key (normalized lowercase), preserving anti-rollback serial watermarks
+    /// across smooth key-rotation reloads (`[k1]` -> `[k1, k2]` -> `[k2]`).
+    pub fn shares_signing_key(&self, other: &Self) -> bool {
+        if self.public_keys_hex.is_empty() || other.public_keys_hex.is_empty() {
+            return false;
+        }
+        self.public_keys_hex.iter().any(|a| {
+            other
+                .public_keys_hex
+                .iter()
+                .any(|b| a.eq_ignore_ascii_case(b))
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSignature {
     pub feed_id: String,
+    pub key_id: String,
     pub serial: u64,
     pub expires_at: u64,
 }
@@ -183,6 +207,7 @@ pub struct ParsedFeed {
     pub v6: Vec<Ipv6Net>,
     pub raw_entries: usize,
     pub skipped_special: usize,
+    pub signature_key_id: Option<String>,
     pub signature_serial: Option<u64>,
     pub signature_expires_at: Option<u64>,
 }
@@ -218,8 +243,81 @@ pub fn parse_ed25519_public_key(hex_str: &str) -> Result<PublicKey, String> {
     PublicKey::from_slice(&bytes).map_err(|e| format!("invalid Ed25519 public key: {e}"))
 }
 
-/// Sign feed bytes with an Ed25519 secret key, binding `feed_id`, monotonic `serial`,
-/// and `expires_at` (UTC Unix timestamp seconds) into a detached `.sig` envelope.
+/// Derive the canonical 16-character lowercase hex `key_id` (first 8 bytes) of an Ed25519 public key.
+pub fn key_id_for_public_key_hex(hex_str: &str) -> Result<String, String> {
+    let trimmed = hex_str.trim();
+    let _ = parse_ed25519_public_key(trimmed)?;
+    Ok(trimmed[..KEY_ID_HEX_LEN].to_ascii_lowercase())
+}
+
+/// Validate a non-empty list of trusted Ed25519 public keys (up to `MAX_PUBLIC_KEYS_PER_FEED`),
+/// returning normalized `(key_id, PublicKey)` pairs and rejecting duplicate keys/key_ids.
+pub fn parse_ed25519_public_keys(keys: &[String]) -> Result<Vec<(String, PublicKey)>, String> {
+    if keys.is_empty() {
+        return Err("at least one Ed25519 public key is required".into());
+    }
+    if keys.len() > MAX_PUBLIC_KEYS_PER_FEED {
+        return Err(format!(
+            "too many Ed25519 public keys ({} > max {MAX_PUBLIC_KEYS_PER_FEED})",
+            keys.len()
+        ));
+    }
+    let mut parsed = Vec::with_capacity(keys.len());
+    for raw in keys {
+        let trimmed = raw.trim();
+        let pk = parse_ed25519_public_key(trimmed)?;
+        let kid = trimmed[..KEY_ID_HEX_LEN].to_ascii_lowercase();
+        if parsed.iter().any(|(existing, _)| existing == &kid) {
+            return Err(format!(
+                "duplicate Ed25519 public key / key_id '{kid}' in public_keys"
+            ));
+        }
+        parsed.push((kid, pk));
+    }
+    Ok(parsed)
+}
+
+/// Generate a fresh Ed25519 keypair from OS cryptographic randomness (`/dev/urandom`).
+#[cfg(any(test, feature = "signing"))]
+pub fn generate_keypair() -> Result<KeyPair, String> {
+    use std::fs::File;
+    use std::io::Read;
+
+    let mut seed_bytes = [0u8; 32];
+    let mut urandom = File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom for key generation: {e}"))?;
+    urandom
+        .read_exact(&mut seed_bytes)
+        .map_err(|e| format!("failed to read 32 random bytes from /dev/urandom: {e}"))?;
+    Ok(KeyPair::from_seed(Seed::new(seed_bytes)))
+}
+
+/// Parse an Ed25519 secret key from either a 64-char hex seed (32 bytes) or 128-char hex
+/// secret key (64 bytes), returning the full `KeyPair`.
+#[cfg(any(test, feature = "signing"))]
+pub fn parse_ed25519_secret_key(hex_str: &str) -> Result<KeyPair, String> {
+    let trimmed = hex_str.trim();
+    match trimmed.len() {
+        64 => {
+            let bytes = decode_hex_fixed::<32>(trimmed)
+                .map_err(|e| format!("invalid Ed25519 secret key seed: {e}"))?;
+            Ok(KeyPair::from_seed(Seed::new(bytes)))
+        }
+        128 => {
+            let bytes = decode_hex_fixed::<64>(trimmed)
+                .map_err(|e| format!("invalid Ed25519 secret key: {e}"))?;
+            let sk = SecretKey::from_slice(&bytes)
+                .map_err(|e| format!("invalid Ed25519 secret key: {e}"))?;
+            let pk = sk.public_key();
+            Ok(KeyPair { pk, sk })
+        }
+        other => Err(format!(
+            "invalid Ed25519 secret key length: expected 64 (seed) or 128 (secret key) hex characters, got {other}"
+        )),
+    }
+}
+
+/// Sign feed bytes with an Ed25519 secret key (legacy v1 envelope without `key_id`).
 #[cfg(any(test, feature = "signing"))]
 pub fn sign_feed(
     feed_bytes: &[u8],
@@ -232,7 +330,7 @@ pub fn sign_feed(
         validate_feed_id(feed_id).is_ok(),
         "sign_feed called with invalid feed_id '{feed_id}'"
     );
-    let msg = build_signed_payload(feed_bytes, feed_id, serial, expires_at);
+    let msg = build_signed_payload(feed_bytes, feed_id, None, serial, expires_at);
     let sig = secret_key.sign(msg, None);
     let sig_hex = encode_hex(sig.as_ref());
     format!(
@@ -240,8 +338,31 @@ pub fn sign_feed(
     )
 }
 
-/// Verify a detached `.sig` envelope against `feed_bytes`, `public_key_hex`, `expected_feed_id`,
-/// optional minimum monotonic `min_serial`, and `now_unix`.
+/// Sign feed bytes with an Ed25519 `KeyPair`, cryptographically binding `feed_id`, derived
+/// `key_id` (enabling O(1) multi-key rotation), monotonic `serial`, and `expires_at`.
+#[cfg(any(test, feature = "signing"))]
+pub fn sign_feed_with_key_id(
+    feed_bytes: &[u8],
+    feed_id: &str,
+    serial: u64,
+    expires_at: u64,
+    keypair: &KeyPair,
+) -> String {
+    assert!(
+        validate_feed_id(feed_id).is_ok(),
+        "sign_feed_with_key_id called with invalid feed_id '{feed_id}'"
+    );
+    let pk_hex = encode_hex(keypair.pk.as_ref());
+    let key_id = &pk_hex[..KEY_ID_HEX_LEN];
+    let msg = build_signed_payload(feed_bytes, feed_id, Some(key_id), serial, expires_at);
+    let sig = keypair.sk.sign(msg, None);
+    let sig_hex = encode_hex(sig.as_ref());
+    format!(
+        "# spritz-feed-sig v1\nfeed: {feed_id}\nkey_id: {key_id}\nserial: {serial}\nexpires_at: {expires_at}\nsig: {sig_hex}\n"
+    )
+}
+
+/// Verify a detached `.sig` envelope against a single Ed25519 public key.
 pub fn verify_feed_signature(
     feed_bytes: &[u8],
     sig_text: &str,
@@ -250,10 +371,33 @@ pub fn verify_feed_signature(
     min_serial: Option<u64>,
     now_unix: u64,
 ) -> Result<VerifiedSignature, FeedError> {
-    let pk = parse_ed25519_public_key(public_key_hex).map_err(FeedError::InvalidSignature)?;
+    verify_feed_signature_any(
+        feed_bytes,
+        sig_text,
+        &[public_key_hex.to_string()],
+        expected_feed_id,
+        min_serial,
+        now_unix,
+    )
+}
+
+/// Verify a detached `.sig` envelope against one or more trusted Ed25519 public keys,
+/// supporting both `key_id`-tagged signatures (O(1) key selection during rotation) and legacy
+/// v1 signatures without `key_id`, plus strict `feed_id`, expiry, and monotonic anti-rollback checks.
+pub fn verify_feed_signature_any(
+    feed_bytes: &[u8],
+    sig_text: &str,
+    public_keys_hex: &[String],
+    expected_feed_id: &str,
+    min_serial: Option<u64>,
+    now_unix: u64,
+) -> Result<VerifiedSignature, FeedError> {
+    let trusted_keys =
+        parse_ed25519_public_keys(public_keys_hex).map_err(FeedError::InvalidSignature)?;
     validate_feed_id(expected_feed_id).map_err(FeedError::InvalidSignature)?;
 
     let mut feed_id: Option<&str> = None;
+    let mut sig_key_id: Option<&str> = None;
     let mut serial: Option<u64> = None;
     let mut expires_at: Option<u64> = None;
     let mut sig_hex: Option<&str> = None;
@@ -270,6 +414,15 @@ pub fn verify_feed_signature(
             let trimmed = val.trim();
             validate_feed_id(trimmed).map_err(FeedError::InvalidSignature)?;
             feed_id = Some(trimmed);
+        } else if let Some(val) = line.strip_prefix("key_id:") {
+            if sig_key_id.is_some() {
+                return Err(FeedError::InvalidSignature(
+                    "duplicate 'key_id' field".into(),
+                ));
+            }
+            let trimmed = val.trim();
+            validate_key_id(trimmed).map_err(FeedError::InvalidSignature)?;
+            sig_key_id = Some(trimmed);
         } else if let Some(val) = line.strip_prefix("serial:") {
             if serial.is_some() {
                 return Err(FeedError::InvalidSignature(
@@ -317,9 +470,26 @@ pub fn verify_feed_signature(
     let sig = Signature::from_slice(&sig_bytes)
         .map_err(|e| FeedError::InvalidSignature(format!("invalid Ed25519 signature: {e}")))?;
 
-    let payload = build_signed_payload(feed_bytes, feed_id, serial, expires_at);
-    pk.verify(payload, &sig)
-        .map_err(|_| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?;
+    let payload = build_signed_payload(feed_bytes, feed_id, sig_key_id, serial, expires_at);
+    let matched_key_id = if let Some(kid) = sig_key_id {
+        let kid_lower = kid.to_ascii_lowercase();
+        let (_, pk) = trusted_keys
+            .iter()
+            .find(|(trusted_kid, _)| trusted_kid == &kid_lower)
+            .ok_or_else(|| {
+                FeedError::InvalidSignature(format!("unknown or untrusted key_id '{kid}'"))
+            })?;
+        pk.verify(&payload, &sig)
+            .map_err(|_| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?;
+        kid_lower
+    } else {
+        trusted_keys
+            .iter()
+            .find_map(|(trusted_kid, pk)| {
+                pk.verify(&payload, &sig).ok().map(|()| trusted_kid.clone())
+            })
+            .ok_or_else(|| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?
+    };
 
     if feed_id != expected_feed_id {
         return Err(FeedError::FeedIdMismatch {
@@ -346,6 +516,7 @@ pub fn verify_feed_signature(
 
     Ok(VerifiedSignature {
         feed_id: feed_id.to_string(),
+        key_id: matched_key_id,
         serial,
         expires_at,
     })
@@ -355,7 +526,9 @@ pub fn verify_feed_signature(
 /// Ed25519 signature and `feed_id` are cryptographically authentic (even if `expires_at` has
 /// elapsed). Used to seed monotonic anti-rollback watermarks across restarts and one-shot syncs.
 pub fn read_verified_serial(path: &Path, policy: &FeedPolicy) -> Option<u64> {
-    let pk_hex = policy.public_key_hex.as_deref()?;
+    if policy.public_keys_hex.is_empty() {
+        return None;
+    }
     let expected_feed_id = policy.feed_id.as_deref()?;
     let (bytes, _) = read_regular_file_bounded(path, policy.max_file_bytes).ok()?;
     let sig_path = signature_path_for(path);
@@ -363,12 +536,16 @@ pub fn read_verified_serial(path: &Path, policy: &FeedPolicy) -> Option<u64> {
     let sig_text = std::str::from_utf8(&sig_bytes).ok()?;
     // Passing `now_unix = 0` checks Ed25519 authenticity and `feed_id` binding without failing
     // on an expired timestamp, so an expired high-serial file still blocks rollback to an older one.
-    match verify_feed_signature(&bytes, sig_text, pk_hex, expected_feed_id, None, 0) {
+    match verify_feed_signature_any(
+        &bytes,
+        sig_text,
+        &policy.public_keys_hex,
+        expected_feed_id,
+        None,
+        0,
+    ) {
         Ok(verified) => Some(verified.serial),
-        Err(FeedError::SignatureExpired { .. }) => {
-            // Only possible if expires_at == 0; treat as unverified.
-            None
-        }
+        Err(FeedError::SignatureExpired { .. }) => None,
         Err(_) => None,
     }
 }
@@ -408,7 +585,7 @@ pub fn load_feed_file_with_min_serial(
 
     let now_unix = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
-    let verified_sig = if let Some(ref pk_hex) = policy.public_key_hex {
+    let verified_sig = if !policy.public_keys_hex.is_empty() {
         let expected_feed_id = policy.feed_id.as_deref().ok_or_else(|| {
             FeedError::InvalidSignature("missing expected feed_id in feed policy".into())
         })?;
@@ -419,10 +596,10 @@ pub fn load_feed_file_with_min_serial(
             })?;
         let sig_text = std::str::from_utf8(&sig_bytes)
             .map_err(|_| FeedError::InvalidSignature("signature file is not valid UTF-8".into()))?;
-        Some(verify_feed_signature(
+        Some(verify_feed_signature_any(
             &bytes,
             sig_text,
-            pk_hex,
+            &policy.public_keys_hex,
             expected_feed_id,
             min_serial,
             now_unix,
@@ -435,6 +612,7 @@ pub fn load_feed_file_with_min_serial(
         .map_err(|e| FeedError::Io(format!("feed '{}' is not valid UTF-8: {e}", path.display())))?;
     let mut parsed = parse_feed_str(content, policy)?;
     if let Some(sig) = verified_sig {
+        parsed.signature_key_id = Some(sig.key_id);
         parsed.signature_serial = Some(sig.serial);
         parsed.signature_expires_at = Some(sig.expires_at);
     }
@@ -546,14 +724,36 @@ pub fn parse_feed_str(content: &str, policy: &FeedPolicy) -> Result<ParsedFeed, 
         v6: Ipv6Net::aggregate(&v6_raw),
         raw_entries,
         skipped_special,
+        signature_key_id: None,
         signature_serial: None,
         signature_expires_at: None,
     })
 }
 
-fn build_signed_payload(feed_bytes: &[u8], feed_id: &str, serial: u64, expires_at: u64) -> Vec<u8> {
-    let header =
-        format!("{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n");
+fn validate_key_id(id: &str) -> Result<(), String> {
+    if id.len() != KEY_ID_HEX_LEN || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid key_id '{id}' (must be {KEY_ID_HEX_LEN} hex characters)"
+        ));
+    }
+    Ok(())
+}
+
+fn build_signed_payload(
+    feed_bytes: &[u8],
+    feed_id: &str,
+    key_id: Option<&str>,
+    serial: u64,
+    expires_at: u64,
+) -> Vec<u8> {
+    let header = match key_id {
+        Some(kid) => format!(
+            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nkey_id:{kid}\nserial:{serial}\nexpires_at:{expires_at}\n"
+        ),
+        None => format!(
+            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n"
+        ),
+    };
     let mut out = Vec::with_capacity(header.len() + feed_bytes.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(feed_bytes);
@@ -734,6 +934,7 @@ fe80::/16 ; v6 link-local -> skipped
             verified,
             VerifiedSignature {
                 feed_id: "community-drop".into(),
+                key_id: pk_hex[..KEY_ID_HEX_LEN].to_string(),
                 serial: 42,
                 expires_at: 2_000_000_000,
             }
@@ -812,5 +1013,107 @@ fe80::/16 ; v6 link-local -> skipped
             ),
             Err(FeedError::InvalidSignature(_))
         ));
+    }
+
+    #[test]
+    fn supports_multi_key_rotation_with_authenticated_key_id_and_rejects_stripping_or_swapping() {
+        let kp_old = KeyPair::from_seed(Seed::new([0x11; 32]));
+        let kp_new = KeyPair::from_seed(Seed::new([0x22; 32]));
+        let pk_old = encode_hex(kp_old.pk.as_ref());
+        let pk_new = encode_hex(kp_new.pk.as_ref());
+        let kid_old = key_id_for_public_key_hex(&pk_old).unwrap();
+        let kid_new = key_id_for_public_key_hex(&pk_new).unwrap();
+        let feed_bytes = b"198.51.100.0/24\n";
+
+        // Both keys active during rotation window
+        let dual_keys = vec![pk_old.clone(), pk_new.clone()];
+        let sig_old = sign_feed_with_key_id(feed_bytes, "pro-feed", 10, 2_000_000_000, &kp_old);
+        let sig_new = sign_feed_with_key_id(feed_bytes, "pro-feed", 11, 2_000_000_000, &kp_new);
+
+        let v_old = verify_feed_signature_any(
+            feed_bytes,
+            &sig_old,
+            &dual_keys,
+            "pro-feed",
+            None,
+            1_900_000_000,
+        )
+        .unwrap();
+        assert_eq!(v_old.key_id, kid_old);
+        assert_eq!(v_old.serial, 10);
+
+        let v_new = verify_feed_signature_any(
+            feed_bytes,
+            &sig_new,
+            &dual_keys,
+            "pro-feed",
+            Some(10),
+            1_900_000_000,
+        )
+        .unwrap();
+        assert_eq!(v_new.key_id, kid_new);
+        assert_eq!(v_new.serial, 11);
+
+        // Stripping `key_id:` from a key_id-signed envelope MUST fail (cryptographically bound)
+        let stripped: String = sig_new
+            .lines()
+            .filter(|l| !l.starts_with("key_id:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(matches!(
+            verify_feed_signature_any(
+                feed_bytes,
+                &stripped,
+                &dual_keys,
+                "pro-feed",
+                None,
+                1_900_000_000
+            ),
+            Err(FeedError::InvalidSignature(_))
+        ));
+
+        // Swapping `key_id:` to the other trusted key MUST fail
+        let swapped = sig_new.replace(&kid_new, &kid_old);
+        assert!(matches!(
+            verify_feed_signature_any(
+                feed_bytes,
+                &swapped,
+                &dual_keys,
+                "pro-feed",
+                None,
+                1_900_000_000
+            ),
+            Err(FeedError::InvalidSignature(_))
+        ));
+
+        // Retiring old key rejects old-signed feed while keeping new-signed feed valid
+        let retired = vec![pk_new.clone()];
+        assert!(matches!(
+            verify_feed_signature_any(
+                feed_bytes,
+                &sig_old,
+                &retired,
+                "pro-feed",
+                None,
+                1_900_000_000
+            ),
+            Err(FeedError::InvalidSignature(_))
+        ));
+        assert!(verify_feed_signature_any(
+            feed_bytes,
+            &sig_new,
+            &retired,
+            "pro-feed",
+            Some(11),
+            1_900_000_000
+        )
+        .is_ok());
+
+        // Generated keypair round-trips through parse_ed25519_secret_key (both seed and 64-byte sk)
+        let gen = generate_keypair().unwrap();
+        let seed_hex = encode_hex(gen.sk.seed().as_ref());
+        let sk_hex = encode_hex(gen.sk.as_ref());
+        assert_eq!(parse_ed25519_secret_key(&seed_hex).unwrap().pk, gen.pk);
+        assert_eq!(parse_ed25519_secret_key(&sk_hex).unwrap().pk, gen.pk);
     }
 }

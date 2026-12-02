@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spritz_proto::feed::{
-    parse_feed_str, read_verified_serial, signature_path_for, verify_feed_signature,
+    parse_feed_str, read_verified_serial, signature_path_for, verify_feed_signature_any,
 };
 use spritz_proto::util::{is_blocked_ssrf_ip, read_regular_file_bounded};
 use ureq::config::Config as UreqConfig;
@@ -231,7 +231,7 @@ pub fn sync_feed(
         }
         let sb = read_bounded(sresp.into_body().into_reader(), MAX_SIG_DOWNLOAD_BYTES)
             .map_err(|e| format!("failed reading signature from '{sig_url}': {e}"))?;
-        if let Some(ref pk) = feed.policy.public_key_hex {
+        if !feed.policy.public_keys_hex.is_empty() {
             let sig_text = std::str::from_utf8(&sb)
                 .map_err(|_| "downloaded signature is not valid UTF-8".to_string())?;
             let now_unix = SystemTime::now()
@@ -239,10 +239,10 @@ pub fn sync_feed(
                 .unwrap_or_default()
                 .as_secs();
             let expected_feed_id = feed.policy.feed_id.as_deref().unwrap_or(&feed.name);
-            let verified = verify_feed_signature(
+            let verified = verify_feed_signature_any(
                 &feed_bytes,
                 sig_text,
-                pk,
+                &feed.policy.public_keys_hex,
                 expected_feed_id,
                 cache.last_serial,
                 now_unix,
@@ -301,6 +301,11 @@ fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String>
 }
 
 fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Group-readable (0640) so `spritz` (in group `spritz`) can read feeds written by `spritz-cloud`.
+    atomic_write_file_mode(dest, bytes, 0o640)
+}
+
+pub fn atomic_write_file_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp.{}", std::process::id()));
     let tmp_path = Path::new(&tmp_os);
@@ -314,9 +319,10 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 
     #[cfg(unix)]
     {
-        // Group-readable (0640) so `spritz` (in group `spritz`) can read feeds written by `spritz-cloud`.
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o640));
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
     }
+    #[cfg(not(unix))]
+    let _ = mode;
 
     if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
         let _ = fs::remove_file(tmp_path);
@@ -604,7 +610,7 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
             output_path: out_path.clone(),
             policy: spritz_proto::feed::FeedPolicy {
                 feed_id: Some("test".into()),
-                public_key_hex: Some(pk_hex),
+                public_keys_hex: vec![pk_hex],
                 ..Default::default()
             },
             bearer_token: None,

@@ -141,7 +141,8 @@ spritz ban 203.0.113.42 -t 1h -r manual                                         
 spritz unban 203.0.113.42                                                            # Remove a ban
 spritz flush                                                                         # Clear active bans
 spritz teardown                                                                      # Remove table inet spritz
-spritz-cloud check | sync | run -c /etc/spritz/cloud.toml                            # Optional zero-cap HTTPS feed sync
+spritz-cloud check | sync | run -c /etc/spritz/cloud.toml                            # Optional zero-cap HTTPS feed sync & IPC
+spritz-cloud keygen | sign | verify                                                  # Ed25519 feed signing & offline verification
 ```
 
 ## Build & Test (Docker)

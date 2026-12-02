@@ -1,21 +1,32 @@
 mod config;
 mod sync;
 
-use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
-use spritz_proto::util::format_utc_rfc3339;
+use spritz_proto::feed::{
+    encode_hex, generate_keypair, key_id_for_public_key_hex, load_feed_file_with_min_serial,
+    parse_ed25519_public_keys, parse_ed25519_secret_key, parse_feed_str, sign_feed_with_key_id,
+    signature_path_for, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
+    DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
+    HARD_MIN_V6_PREFIX,
+};
+use spritz_proto::ipc::{IpcEvent, SignalListener};
+use spritz_proto::util::{
+    format_utc_rfc3339, parse_duration_nonzero, read_regular_file_bounded,
+    read_regular_utf8_file_bounded,
+};
 use ureq::Agent;
 
-use config::{CloudConfig, FeedSourceConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
-use sync::{build_agent, sync_feed, FeedHttpCache, SyncOutcome};
+use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
+use sync::{atomic_write_file_mode, build_agent, sync_feed, FeedHttpCache, SyncOutcome};
 
 const VERSION: &str = match option_env!("SPRITZ_VERSION") {
     Some(v) => {
@@ -30,12 +41,15 @@ const VERSION: &str = match option_env!("SPRITZ_VERSION") {
 
 const BASE_RETRY_SECS: u64 = 30;
 const MAX_RETRY_SECS: u64 = 300;
+const MAX_SECRET_KEY_FILE_BYTES: usize = 4096;
+/// POSIX socket mode for `signal_socket`: owner (`spritz-cloud`) read/write, group (`spritz`) write-only.
+const SIGNAL_SOCKET_MODE: u32 = 0o620;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "spritz-cloud",
     version = VERSION,
-    about = "Unprivileged, zero-capability HTTPS feed sync and cloud companion daemon for spritz"
+    about = "Unprivileged, zero-capability HTTPS feed sync, Ed25519 signing, and IPC companion for spritz"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -59,7 +73,7 @@ enum Commands {
         #[arg(short, long)]
         feed: Option<String>,
     },
-    /// Run the continuous unprivileged feed sync daemon (supports SIGHUP reload)
+    /// Run the continuous unprivileged feed sync & local IPC daemon (supports SIGHUP reload)
     Run {
         /// Path to cloud.toml configuration file
         #[arg(short, long, default_value = DEFAULT_CLOUD_CONFIG_PATH)]
@@ -68,6 +82,73 @@ enum Commands {
         #[arg(long, value_enum)]
         log_format: Option<LogFormat>,
     },
+    /// Generate a fresh Ed25519 signing keypair for publishing signed threat feeds
+    Keygen {
+        /// Write the 64-char hex secret key seed to this file (mode 0600) instead of printing it
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Overwrite an existing secret key file
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate a CIDR feed file and produce a detached Ed25519 `.sig` envelope with key_id, feed_id, and serial
+    Sign {
+        /// Path to Ed25519 secret key file (64-char hex seed or 128-char hex secret key)
+        #[arg(short, long)]
+        key: PathBuf,
+        /// Feed identifier bound into the signature (must match `feed_id` / section name in spritz.toml)
+        #[arg(long)]
+        feed_id: String,
+        /// Strictly increasing monotonic serial number (prevents rollback replay)
+        #[arg(long)]
+        serial: u64,
+        /// Signature validity duration from now (e.g. 24h, 48h, 7d)
+        #[arg(long, default_value = "48h")]
+        expires_in: String,
+        /// Minimum allowed IPv4 prefix length validated before signing (8..=32)
+        #[arg(long, default_value_t = DEFAULT_MIN_V4_PREFIX)]
+        min_v4_prefix: u8,
+        /// Minimum allowed IPv6 prefix length validated before signing (16..=128)
+        #[arg(long, default_value_t = DEFAULT_MIN_V6_PREFIX)]
+        min_v6_prefix: u8,
+        /// Output path for the detached signature (defaults to `<feed-file>.sig`)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Path to the CIDR feed file to validate and sign
+        feed_file: PathBuf,
+    },
+    /// Verify a feed file and its detached `.sig` offline against one or more Ed25519 public keys
+    Verify {
+        /// One or more trusted 64-char hex Ed25519 public keys (repeat for rotation windows)
+        #[arg(short = 'k', long = "public-key", required = true)]
+        public_keys: Vec<String>,
+        /// Expected `feed_id` bound inside the signature
+        #[arg(long)]
+        feed_id: String,
+        /// Optional minimum acceptable serial (rejects lower serials as rollback)
+        #[arg(long)]
+        min_serial: Option<u64>,
+        /// Optional maximum feed file age (e.g. 48h)
+        #[arg(long)]
+        max_age: Option<String>,
+        /// Path to the CIDR feed file (companion `<feed-file>.sig` is read automatically)
+        feed_file: PathBuf,
+    },
+}
+
+fn log_format_to_u8(fmt: LogFormat) -> u8 {
+    match fmt {
+        LogFormat::Text => 0,
+        LogFormat::Json => 1,
+    }
+}
+
+fn log_format_from_u8(val: u8) -> LogFormat {
+    if val == 1 {
+        LogFormat::Json
+    } else {
+        LogFormat::Text
+    }
 }
 
 fn emit_log(
@@ -100,7 +181,6 @@ fn compute_retry_backoff(
     let base_secs = BASE_RETRY_SECS.saturating_mul(1u64 << shift);
     let cap_secs = interval.as_secs().clamp(1, MAX_RETRY_SECS);
     let clamped = base_secs.min(cap_secs).max(1);
-    // Add small deterministic jitter (up to ~12.5%) to avoid synchronized fleet retries.
     let now_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -138,16 +218,189 @@ fn execute(cli: Cli) -> Result<(), String> {
             let cfg = CloudConfig::from_file(&config)?;
             let _ = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
             println!(
-                "Cloud config OK: output_dir={} feeds={} timeout={}s",
+                "Cloud config OK: output_dir={} feeds={} timeout={}s signal_socket={}",
                 cfg.output_dir.display(),
                 cfg.feeds.len(),
-                cfg.request_timeout.as_secs()
+                cfg.request_timeout.as_secs(),
+                cfg.signal_socket
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "disabled".into())
             );
             Ok(())
         }
         Commands::Sync { config, feed } => run_sync_once(&config, feed.as_deref()),
         Commands::Run { config, log_format } => run_daemon(&config, log_format),
+        Commands::Keygen { out, force } => run_keygen(out.as_deref(), force),
+        Commands::Sign {
+            key,
+            feed_id,
+            serial,
+            expires_in,
+            min_v4_prefix,
+            min_v6_prefix,
+            out,
+            feed_file,
+        } => run_sign(
+            &key,
+            &feed_id,
+            serial,
+            &expires_in,
+            min_v4_prefix,
+            min_v6_prefix,
+            out.as_deref(),
+            &feed_file,
+        ),
+        Commands::Verify {
+            public_keys,
+            feed_id,
+            min_serial,
+            max_age,
+            feed_file,
+        } => run_verify(
+            &public_keys,
+            &feed_id,
+            min_serial,
+            max_age.as_deref(),
+            &feed_file,
+        ),
     }
+}
+
+fn run_keygen(out_path: Option<&Path>, force: bool) -> Result<(), String> {
+    let kp = generate_keypair()?;
+    let seed_hex = encode_hex(kp.sk.seed().as_ref());
+    let pk_hex = encode_hex(kp.pk.as_ref());
+    let key_id = key_id_for_public_key_hex(&pk_hex)?;
+
+    if let Some(dest) = out_path {
+        if dest.exists() && !force {
+            return Err(format!(
+                "secret key file '{}' already exists (pass --force to overwrite)",
+                dest.display()
+            ));
+        }
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+        }
+        atomic_write_file_mode(dest, format!("{seed_hex}\n").as_bytes(), 0o600)?;
+        println!("secret_key_file: {}", dest.display());
+        println!("key_id:          {key_id}");
+        println!("public_key:      {pk_hex}");
+    } else {
+        println!("key_id:          {key_id}");
+        println!("public_key:      {pk_hex}");
+        println!("secret_key_seed: {seed_hex}");
+        eprintln!(
+            "note: store secret_key_seed securely (mode 0600); never commit it to version control"
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sign(
+    key_path: &Path,
+    feed_id: &str,
+    serial: u64,
+    expires_in: &str,
+    min_v4_prefix: u8,
+    min_v6_prefix: u8,
+    out_path: Option<&Path>,
+    feed_file: &Path,
+) -> Result<(), String> {
+    validate_feed_id(feed_id)?;
+    if !(HARD_MIN_V4_PREFIX..=32).contains(&min_v4_prefix) {
+        return Err(format!(
+            "min_v4_prefix must be in {HARD_MIN_V4_PREFIX}..=32 (got {min_v4_prefix})"
+        ));
+    }
+    if !(HARD_MIN_V6_PREFIX..=128).contains(&min_v6_prefix) {
+        return Err(format!(
+            "min_v6_prefix must be in {HARD_MIN_V6_PREFIX}..=128 (got {min_v6_prefix})"
+        ));
+    }
+    let validity = parse_duration_nonzero(expires_in, "expires-in")?;
+    let key_raw = read_regular_utf8_file_bounded(key_path, MAX_SECRET_KEY_FILE_BYTES, "key file")?;
+    let kp = parse_ed25519_secret_key(&key_raw)?;
+
+    let (feed_bytes, _) = read_regular_file_bounded(feed_file, DEFAULT_MAX_FEED_BYTES)
+        .map_err(|e| format!("failed to read feed '{}': {e}", feed_file.display()))?;
+    let feed_str = std::str::from_utf8(&feed_bytes)
+        .map_err(|e| format!("feed '{}' is not valid UTF-8: {e}", feed_file.display()))?;
+
+    // Validate the feed BEFORE signing so poisoned/malformed lists can never be signed by mistake.
+    let policy = FeedPolicy {
+        feed_id: Some(feed_id.to_string()),
+        min_v4_prefix,
+        min_v6_prefix,
+        max_entries: DEFAULT_MAX_FEED_ENTRIES,
+        max_file_bytes: DEFAULT_MAX_FEED_BYTES,
+        max_age: None,
+        public_keys_hex: Vec::new(),
+    };
+    let parsed = parse_feed_str(feed_str, &policy)?;
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let expires_at = now_unix
+        .checked_add(validity.as_secs())
+        .ok_or_else(|| "expires_at timestamp overflow".to_string())?;
+    let sig_text = sign_feed_with_key_id(&feed_bytes, feed_id, serial, expires_at, &kp);
+    let pk_hex = encode_hex(kp.pk.as_ref());
+    let key_id = key_id_for_public_key_hex(&pk_hex)?;
+
+    let dest = out_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| signature_path_for(feed_file));
+    atomic_write_file_mode(&dest, sig_text.as_bytes(), 0o644)?;
+
+    println!(
+        "Signed '{}' -> '{}' (feed_id={feed_id}, key_id={key_id}, serial={serial}, expires_at={expires_at}, v4={}, v6={})",
+        feed_file.display(),
+        dest.display(),
+        parsed.v4.len(),
+        parsed.v6.len()
+    );
+    Ok(())
+}
+
+fn run_verify(
+    public_keys: &[String],
+    feed_id: &str,
+    min_serial: Option<u64>,
+    max_age: Option<&str>,
+    feed_file: &Path,
+) -> Result<(), String> {
+    validate_feed_id(feed_id)?;
+    parse_ed25519_public_keys(public_keys)?;
+    let max_age_dur = match max_age {
+        Some(s) => Some(parse_duration_nonzero(s, "max-age")?),
+        None => None,
+    };
+    let policy = FeedPolicy {
+        feed_id: Some(feed_id.to_string()),
+        max_age: max_age_dur,
+        public_keys_hex: public_keys
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .collect(),
+        ..FeedPolicy::default()
+    };
+    let parsed = load_feed_file_with_min_serial(feed_file, &policy, min_serial, SystemTime::now())?;
+    println!(
+        "Feed signature OK: path={} feed_id={feed_id} key_id={} serial={} expires_at={} v4={} v6={}",
+        feed_file.display(),
+        parsed.signature_key_id.as_deref().unwrap_or("-"),
+        parsed.signature_serial.unwrap_or(0),
+        parsed.signature_expires_at.unwrap_or(0),
+        parsed.v4.len(),
+        parsed.v6.len()
+    );
+    Ok(())
 }
 
 fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), String> {
@@ -200,21 +453,121 @@ fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
-type FeedIdentityKey = (String, String, Option<String>, Option<String>);
+struct ActiveIpcListener {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
 
-fn feed_identity_key(f: &FeedSourceConfig) -> FeedIdentityKey {
-    (
-        f.name.clone(),
-        f.url.clone(),
-        f.policy.feed_id.clone(),
-        f.policy.public_key_hex.clone(),
-    )
+impl ActiveIpcListener {
+    fn spawn(path: PathBuf, log_format: Arc<AtomicU8>) -> Result<Self, String> {
+        let listener = SignalListener::bind(path.clone(), SIGNAL_SOCKET_MODE)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("ipc-listener".to_string())
+            .spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match listener.recv_event() {
+                        Ok(Some(event)) => {
+                            let fmt = log_format_from_u8(log_format.load(Ordering::Relaxed));
+                            log_ipc_event(fmt, &event);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let fmt = log_format_from_u8(log_format.load(Ordering::Relaxed));
+                            emit_log(
+                                fmt,
+                                "warn",
+                                "ipc_recv_error",
+                                || format!("[spritz-cloud] warn: invalid IPC datagram: {e}"),
+                                || json!({ "error": e }),
+                            );
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn IPC listener thread: {e}"))?;
+        Ok(Self { path, stop, handle })
+    }
+
+    fn shutdown(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.handle.join();
+    }
+}
+
+fn log_ipc_event(log_format: LogFormat, event: &IpcEvent) {
+    match event {
+        IpcEvent::Ban {
+            ts_unix,
+            jail,
+            target,
+            family,
+            timeout_secs,
+            strike,
+            coalesced,
+            ..
+        } => emit_log(
+            log_format,
+            "info",
+            "ipc_ban",
+            || {
+                format!(
+                    "[spritz-cloud] IPC BAN jail={jail} target={target} family={family} timeout={timeout_secs}s strike={strike} coalesced={coalesced}"
+                )
+            },
+            || {
+                json!({
+                    "ts_unix": ts_unix,
+                    "jail": jail,
+                    "target": target,
+                    "family": family,
+                    "timeout_secs": timeout_secs,
+                    "strike": strike,
+                    "coalesced": coalesced,
+                })
+            },
+        ),
+        IpcEvent::StatusSnapshot {
+            ts_unix,
+            table,
+            active_bans,
+            feed_v4_cidrs,
+            feed_v6_cidrs,
+            jails_count,
+            feeds_count,
+            ..
+        } => emit_log(
+            log_format,
+            "info",
+            "ipc_status",
+            || {
+                format!(
+                    "[spritz-cloud] IPC STATUS table={table} active_bans={active_bans} feed_v4={feed_v4_cidrs} feed_v6={feed_v6_cidrs} jails={jails_count} feeds={feeds_count}"
+                )
+            },
+            || {
+                json!({
+                    "ts_unix": ts_unix,
+                    "table": table,
+                    "active_bans": active_bans,
+                    "feed_v4_cidrs": feed_v4_cidrs,
+                    "feed_v6_cidrs": feed_v6_cidrs,
+                    "jails_count": jails_count,
+                    "feeds_count": feeds_count,
+                })
+            },
+        ),
+    }
 }
 
 struct CloudRuntime {
     cfg: CloudConfig,
     agent: Agent,
     log_format: LogFormat,
+    shared_log_format: Arc<AtomicU8>,
+    ipc_listener: Option<ActiveIpcListener>,
     caches: Vec<FeedHttpCache>,
     next_due: Vec<Instant>,
     consecutive_failures: Vec<u32>,
@@ -225,11 +578,19 @@ impl CloudRuntime {
         cfg: CloudConfig,
         log_format_override: Option<LogFormat>,
     ) -> Result<Self, String> {
-        if cfg.feeds.is_empty() {
-            return Err("no enabled feeds found in cloud config".into());
+        if cfg.feeds.is_empty() && cfg.signal_socket.is_none() {
+            return Err("no enabled feeds or signal_socket found in cloud config".into());
         }
         let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
         let log_format = log_format_override.unwrap_or(cfg.log_format);
+        let shared_log_format = Arc::new(AtomicU8::new(log_format_to_u8(log_format)));
+        let ipc_listener = match cfg.signal_socket.clone() {
+            Some(sock) => Some(ActiveIpcListener::spawn(
+                sock,
+                Arc::clone(&shared_log_format),
+            )?),
+            None => None,
+        };
         let caches: Vec<FeedHttpCache> = cfg
             .feeds
             .iter()
@@ -240,6 +601,8 @@ impl CloudRuntime {
             cfg,
             agent,
             log_format,
+            shared_log_format,
+            ipc_listener,
             caches,
             next_due: vec![Instant::now(); count],
             consecutive_failures: vec![0; count],
@@ -248,16 +611,16 @@ impl CloudRuntime {
 
     fn try_reload(&mut self, config_path: &Path, log_format_override: Option<LogFormat>) {
         let new_cfg = match CloudConfig::from_file(config_path) {
-            Ok(c) if !c.feeds.is_empty() => c,
+            Ok(c) if !c.feeds.is_empty() || c.signal_socket.is_some() => c,
             Ok(_) => {
                 emit_log(
                     self.log_format,
                     "error",
                     "cloud_reload_error",
                     || {
-                        "[spritz-cloud] ERROR SIGHUP reload rejected: no enabled feeds (keeping previous config)".into()
+                        "[spritz-cloud] ERROR SIGHUP reload rejected: no enabled feeds or signal_socket (keeping previous config)".into()
                     },
-                    || json!({ "error": "no enabled feeds found in cloud config" }),
+                    || json!({ "error": "no enabled feeds or signal_socket found in cloud config" }),
                 );
                 return;
             }
@@ -295,31 +658,59 @@ impl CloudRuntime {
             }
         };
 
-        // Preserve monotonic anti-rollback serials for surviving feeds whose identity
-        // (name, url, feed_id, public_key) did not change (taking max with on-disk serial),
-        // while clearing HTTP ETag/Last-Modified so SIGHUP forces a fresh sync.
-        let prev_serials: HashMap<FeedIdentityKey, u64> = self
-            .cfg
-            .feeds
-            .iter()
-            .zip(self.caches.iter())
-            .filter_map(|(f, c)| c.last_serial.map(|s| (feed_identity_key(f), s)))
-            .collect();
+        let new_log_format = log_format_override.unwrap_or(new_cfg.log_format);
+        // Rebind signal_socket only when its configured path actually changed.
+        let socket_changed = self.ipc_listener.as_ref().map(|l| l.path.as_path())
+            != new_cfg.signal_socket.as_deref();
+        if socket_changed {
+            if let Some(old_ipc) = self.ipc_listener.take() {
+                old_ipc.shutdown();
+            }
+            if let Some(sock) = new_cfg.signal_socket.clone() {
+                match ActiveIpcListener::spawn(sock, Arc::clone(&self.shared_log_format)) {
+                    Ok(listener) => self.ipc_listener = Some(listener),
+                    Err(e) => {
+                        emit_log(
+                            self.log_format,
+                            "error",
+                            "cloud_reload_error",
+                            || {
+                                format!("[spritz-cloud] ERROR failed to bind new signal_socket on SIGHUP: {e}")
+                            },
+                            || json!({ "error": e }),
+                        );
+                    }
+                }
+            }
+        }
 
+        // Preserve monotonic anti-rollback serials for surviving feeds whose identity matches
+        // and whose trusted signing keys overlap (preserving anti-rollback across key rotation).
         let new_caches: Vec<FeedHttpCache> = new_cfg
             .feeds
             .iter()
-            .map(|f| {
-                let mut cache = FeedHttpCache::seeded_from_disk(f);
-                if let Some(&prev) = prev_serials.get(&feed_identity_key(f)) {
-                    cache.last_serial = Some(cache.last_serial.map_or(prev, |d| d.max(prev)));
+            .map(|new_feed| {
+                let mut cache = FeedHttpCache::seeded_from_disk(new_feed);
+                for (old_feed, old_cache) in self.cfg.feeds.iter().zip(self.caches.iter()) {
+                    let same_feed = old_feed.name == new_feed.name
+                        && old_feed.url == new_feed.url
+                        && old_feed.policy.feed_id == new_feed.policy.feed_id
+                        && old_feed.policy.shares_signing_key(&new_feed.policy);
+                    if same_feed {
+                        if let Some(prev) = old_cache.last_serial {
+                            cache.last_serial =
+                                Some(cache.last_serial.map_or(prev, |d| d.max(prev)));
+                        }
+                    }
                 }
                 cache
             })
             .collect();
 
         let count = new_cfg.feeds.len();
-        self.log_format = log_format_override.unwrap_or(new_cfg.log_format);
+        self.log_format = new_log_format;
+        self.shared_log_format
+            .store(log_format_to_u8(new_log_format), Ordering::Relaxed);
         self.cfg = new_cfg;
         self.agent = new_agent;
         self.caches = new_caches;
@@ -332,18 +723,30 @@ impl CloudRuntime {
             "cloud_reload",
             || {
                 format!(
-                    "[spritz-cloud] reloaded '{}' (feeds={})",
+                    "[spritz-cloud] reloaded '{}' (feeds={}, signal_socket={})",
                     config_path.display(),
-                    self.cfg.feeds.len()
+                    self.cfg.feeds.len(),
+                    self.cfg
+                        .signal_socket
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "disabled".into())
                 )
             },
             || {
                 json!({
                     "config_path": config_path.display().to_string(),
                     "feeds": self.cfg.feeds.len(),
+                    "signal_socket": self.cfg.signal_socket.as_ref().map(|p| p.display().to_string()),
                 })
             },
         );
+    }
+
+    fn shutdown(mut self) {
+        if let Some(ipc) = self.ipc_listener.take() {
+            ipc.shutdown();
+        }
     }
 }
 
@@ -366,15 +769,21 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
         "cloud_start",
         || {
             format!(
-                "[spritz-cloud] started (output_dir={}, feeds={})",
+                "[spritz-cloud] started (output_dir={}, feeds={}, signal_socket={})",
                 rt.cfg.output_dir.display(),
-                rt.cfg.feeds.len()
+                rt.cfg.feeds.len(),
+                rt.cfg
+                    .signal_socket
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "disabled".into())
             )
         },
         || {
             json!({
                 "output_dir": rt.cfg.output_dir.display().to_string(),
                 "feeds": rt.cfg.feeds.len(),
+                "signal_socket": rt.cfg.signal_socket.as_ref().map(|p| p.display().to_string()),
             })
         },
     );
@@ -473,8 +882,10 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
         }
     }
 
+    let final_fmt = rt.log_format;
+    rt.shutdown();
     emit_log(
-        rt.log_format,
+        final_fmt,
         "info",
         "cloud_shutdown",
         || "[spritz-cloud] shutting down".into(),
@@ -499,5 +910,61 @@ mod tests {
 
         let short_interval = Duration::from_secs(10);
         assert!(compute_retry_backoff(short_interval, 3, "feed-b") <= short_interval);
+    }
+
+    #[test]
+    fn keygen_sign_and_verify_cli_workflow_with_key_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let key1 = dir.path().join("key1.seed");
+        let key2 = dir.path().join("key2.seed");
+        run_keygen(Some(&key1), false).unwrap();
+        run_keygen(Some(&key2), false).unwrap();
+        // Refuses overwrite without --force
+        assert!(run_keygen(Some(&key1), false).is_err());
+
+        let kp1 = parse_ed25519_secret_key(&fs::read_to_string(&key1).unwrap()).unwrap();
+        let kp2 = parse_ed25519_secret_key(&fs::read_to_string(&key2).unwrap()).unwrap();
+        let pk1 = encode_hex(kp1.pk.as_ref());
+        let pk2 = encode_hex(kp2.pk.as_ref());
+
+        let feed_path = dir.path().join("community.list");
+        fs::write(&feed_path, "198.51.100.0/24\n2001:db8:bad::/48\n").unwrap();
+
+        // Sign with key1 (serial 10) and verify with [pk1, pk2]
+        run_sign(&key1, "community", 10, "24h", 8, 16, None, &feed_path).unwrap();
+        run_verify(
+            &[pk1.clone(), pk2.clone()],
+            "community",
+            Some(10),
+            None,
+            &feed_path,
+        )
+        .unwrap();
+
+        // Rotate to key2 (serial 11) and verify with [pk1, pk2] then retired [pk2]
+        run_sign(&key2, "community", 11, "24h", 8, 16, None, &feed_path).unwrap();
+        run_verify(
+            &[pk1.clone(), pk2.clone()],
+            "community",
+            Some(11),
+            None,
+            &feed_path,
+        )
+        .unwrap();
+        run_verify(
+            std::slice::from_ref(&pk2),
+            "community",
+            Some(11),
+            None,
+            &feed_path,
+        )
+        .unwrap();
+        // Old key alone now rejects key2-signed feed
+        assert!(run_verify(&[pk1], "community", None, None, &feed_path).is_err());
+
+        // Refuses to sign a poisoned /0 feed
+        let bad_feed = dir.path().join("poison.list");
+        fs::write(&bad_feed, "0.0.0.0/0\n").unwrap();
+        assert!(run_sign(&key2, "community", 12, "24h", 8, 16, None, &bad_feed).is_err());
     }
 }

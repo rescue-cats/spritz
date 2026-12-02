@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -52,34 +52,24 @@ impl FeedManager {
         self.configs.is_empty()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.configs.len()
+    }
+
     /// Preserve monotonic anti-rollback serial watermarks across SIGHUP config reloads
-    /// for feeds whose name, feed_id, and Ed25519 public key did not change.
+    /// for feeds whose name & `feed_id` match and whose trusted Ed25519 keys overlap
+    /// (so smooth `[k1]` -> `[k1, k2]` -> `[k2]` key rotation never resets `last_serial`).
     pub(super) fn carry_over_serials(&mut self, previous: &FeedManager) {
-        let prev_serials: HashMap<(&str, Option<&str>, Option<&str>), u64> = previous
-            .configs
-            .iter()
-            .zip(previous.loaded.iter())
-            .filter_map(|(cfg, slot)| {
-                slot.last_serial.map(|s| {
-                    (
-                        (
-                            cfg.name.as_str(),
-                            cfg.policy.feed_id.as_deref(),
-                            cfg.policy.public_key_hex.as_deref(),
-                        ),
-                        s,
-                    )
-                })
-            })
-            .collect();
         for (cfg, slot) in self.configs.iter().zip(self.loaded.iter_mut()) {
-            let key = (
-                cfg.name.as_str(),
-                cfg.policy.feed_id.as_deref(),
-                cfg.policy.public_key_hex.as_deref(),
-            );
-            if let Some(&serial) = prev_serials.get(&key) {
-                slot.last_serial = Some(serial);
+            for (old_cfg, old_slot) in previous.configs.iter().zip(previous.loaded.iter()) {
+                let same_feed = old_cfg.name == cfg.name
+                    && old_cfg.policy.feed_id == cfg.policy.feed_id
+                    && old_cfg.policy.shares_signing_key(&cfg.policy);
+                if same_feed {
+                    if let Some(serial) = old_slot.last_serial {
+                        slot.last_serial = Some(slot.last_serial.map_or(serial, |s| s.max(serial)));
+                    }
+                }
             }
         }
     }
@@ -112,6 +102,7 @@ impl FeedManager {
                         slot.last_serial = Some(serial);
                     }
                     slot.signature_expires_at = parsed.signature_expires_at;
+                    let sig_key_id = parsed.signature_key_id;
                     if changed || force_return {
                         emit_log(
                             log_format,
@@ -131,6 +122,7 @@ impl FeedManager {
                                     "v4_cidrs": v4_len,
                                     "v6_cidrs": v6_len,
                                     "skipped_special": skipped,
+                                    "signature_key_id": sig_key_id,
                                     "signature_serial": slot.last_serial,
                                     "signature_expires_at": slot.signature_expires_at,
                                 })

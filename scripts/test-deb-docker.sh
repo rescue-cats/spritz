@@ -112,6 +112,7 @@ docker run --rm \
     ! grep -Fq "/usr/local/bin/spritz" /lib/systemd/system/spritz.service
     grep -Fq "ExecStart=/usr/bin/spritz-cloud run -c /etc/spritz/cloud.toml" /lib/systemd/system/spritz-cloud.service
     grep -Fq "SupplementaryGroups=spritz" /lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
+    grep -Fq "ReadWritePaths=-/run/spritz" /lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
     test -d /etc/spritz/jails.d
     test -f /usr/share/spritz/jails/sshd.toml
     test -d /var/lib/spritz/feeds

@@ -660,6 +660,8 @@ dependencies = [
  "ed25519-compact",
  "ipnet",
  "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
