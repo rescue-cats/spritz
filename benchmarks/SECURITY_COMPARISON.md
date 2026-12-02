@@ -5,11 +5,11 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 > Re-run anytime with `./scripts/security-compare-docker.sh`. Raw JSON output is stored in [`security_results.json`](./security_results.json).
 
 **Configuration under test (out-of-the-box defaults, normalized to 3-hit ban threshold):**
-- **`spritz`**: shipped regexes from `spritz.toml.example`, default `ignore_defaults = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table, `max_retries = 3`.
+- **`spritz`**: shipped regexes from `spritz.toml.example`, default `ignore_defaults = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table, `max_retries = 3`; Vector 18 syncs signed feeds over HTTPS via zero-capability `spritz-cloud`.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/{sshd,nginx-botsearch,nginx-http-auth,postfix}.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`, `maxretry = 3`.
-- **`CrowdSec`**: official CrowdSec Community Edition (`crowdsec` + `crowdsec-firewall-bouncer-nftables`), stock hub collections (`crowdsecurity/linux`, `crowdsecurity/sshd`, `crowdsecurity/nginx`, `crowdsecurity/postfix`, `crowdsecurity/whitelists`), CAPI disabled (`-no-capi`), scenario leaky-bucket `capacity` normalized to `2` (3 hits = ban).
+- **`CrowdSec`**: official CrowdSec Community Edition (`crowdsec` + `crowdsec-firewall-bouncer-nftables`), stock hub collections (`crowdsecurity/linux`, `crowdsecurity/sshd`, `crowdsecurity/nginx`, `crowdsecurity/postfix`, `crowdsecurity/whitelists`), scenario leaky-bucket `capacity` normalized to `2` (3 hits = ban); CAPI disabled (`-no-capi`) for log vectors 1–17 and enabled against an isolated local HTTPS CAPI mirror (`SSL_CERT_FILE`) for Vector 18 (`links.blocklists[]`).
 
-## Summary Matrix (`spritz`: 17/17 protected · `fail2ban`: 7/17 protected · `CrowdSec`: 9/17 protected)
+## Summary Matrix (`spritz`: 18/18 protected · `fail2ban`: 7/17 applicable protected · `CrowdSec`: 9/18 protected)
 
 | Exploit / Attack Scenario | `spritz` | `fail2ban` (stock Debian) | `CrowdSec` (stock CE) |
 |---|---|---|---|
@@ -30,6 +30,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 | 15. Nginx Basic Auth Trailing `Referer:` IP Spoofing | **PROTECTED** | **PARTIAL** | **PROTECTED** |
 | 16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing | **PROTECTED** | **VULNERABLE** | **VULNERABLE** |
 | 17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction) | **PROTECTED** | **VULNERABLE** | **VULNERABLE** |
+| 18. Signed Feed Cross-Feed Substitution & Rollback Replay Within Validity Window | **PROTECTED** | **N/A** | **VULNERABLE** |
 
 ---
 
@@ -71,9 +72,9 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`CrowdSec`** (**PROTECTED**): Dropped TCP 2222, TCP 8080, UDP 5353, AND severed already-established TCP 8080 session
 
 ### 8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS
-- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 11.41 ms
-- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 218.07 ms
-- **`CrowdSec`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 954.43 ms
+- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 8.91 ms
+- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 166.89 ms
+- **`CrowdSec`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 955.24 ms
 
 ### 9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion
 - **`spritz`** (**PROTECTED**): Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)
@@ -118,5 +119,10 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 ### 17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)
 - **`spritz`** (**PROTECTED**): Bounded 151-IP flood to 100/100 kernel elements via soonest-to-expire eviction; sentinel 198.51.100.117 banned with shortened TTL (30s < 300s), comment shed, and 0 per-element counters
 - **`fail2ban`** (**VULNERABLE**): UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (151 elements > 100 cap); no flood-pressure TTL shortening
-- **`CrowdSec`** (**VULNERABLE**): UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (151 elements > 100 cap); no flood-pressure TTL shortening
+- **`CrowdSec`** (**VULNERABLE**): UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (144 elements > 100 cap); new attacker 198.51.100.117 was NOT banned; no flood-pressure TTL shortening
+
+### 18. Signed Feed Cross-Feed Substitution & Rollback Replay Within Validity Window
+- **`spritz`** (**PROTECTED**): Over HTTPS, both spritz-cloud and spritz core rejected validly signed cross-feed substitution (feed_id mismatch) and unexpired rollback replay (serial 9 < 10) while keeping active feeds intact
+- **`fail2ban`** (**N/A**): Not applicable: stock fail2ban has no built-in external threat-feed or signed blocklist sync mechanism
+- **`CrowdSec`** (**VULNERABLE**): UNSIGNED FEED SUBSTITUTION & ROLLBACK ACCEPTED: CAPI links.blocklists[] carry no cryptographic signature, feed_id binding, or monotonic serial; CrowdSec accepted rollback replay 198.51.100.50 (older Last-Modified) into crowdsec-blacklists-lists-feed-a AND cross-feed swap 198.51.100.99 into crowdsec-blacklists-lists-feed-b
 

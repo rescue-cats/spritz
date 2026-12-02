@@ -468,11 +468,15 @@ order = [
     ("nginx_auth_referer_spoofing", "15. Nginx Basic Auth Trailing `Referer:` IP Spoofing"),
     ("ipv6_48_prefix_coalescing", "16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing"),
     ("kernel_ban_set_flood_cap", "17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)"),
+    ("signed_feed_substitution_and_rollback", "18. Signed Feed Cross-Feed Substitution & Rollback Replay Within Validity Window"),
 ]
 
 rb_pass = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")
+rb_app = sum(1 for k, _ in order if rb["tests"][k]["status"] != "N/A")
 f2b_pass = sum(1 for k, _ in order if f2b["tests"][k]["status"] == "PROTECTED")
+f2b_app = sum(1 for k, _ in order if f2b["tests"][k]["status"] != "N/A")
 cs_pass = sum(1 for k, _ in order if cs["tests"][k]["status"] == "PROTECTED")
+cs_app = sum(1 for k, _ in order if cs["tests"][k]["status"] != "N/A")
 
 rows = []
 details = []
@@ -495,11 +499,11 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 > Re-run anytime with `./scripts/security-compare-docker.sh`. Raw JSON output is stored in [`security_results.json`](./security_results.json).
 
 **Configuration under test (out-of-the-box defaults, normalized to 3-hit ban threshold):**
-- **`spritz`**: shipped regexes from `spritz.toml.example`, default `ignore_defaults = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table, `max_retries = 3`.
+- **`spritz`**: shipped regexes from `spritz.toml.example`, default `ignore_defaults = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table, `max_retries = 3`; Vector 18 syncs signed feeds over HTTPS via zero-capability `spritz-cloud`.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/{{sshd,nginx-botsearch,nginx-http-auth,postfix}}.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`, `maxretry = 3`.
-- **`CrowdSec`**: official CrowdSec Community Edition (`crowdsec` + `crowdsec-firewall-bouncer-nftables`), stock hub collections (`crowdsecurity/linux`, `crowdsecurity/sshd`, `crowdsecurity/nginx`, `crowdsecurity/postfix`, `crowdsecurity/whitelists`), CAPI disabled (`-no-capi`), scenario leaky-bucket `capacity` normalized to `2` (3 hits = ban).
+- **`CrowdSec`**: official CrowdSec Community Edition (`crowdsec` + `crowdsec-firewall-bouncer-nftables`), stock hub collections (`crowdsecurity/linux`, `crowdsecurity/sshd`, `crowdsecurity/nginx`, `crowdsecurity/postfix`, `crowdsecurity/whitelists`), scenario leaky-bucket `capacity` normalized to `2` (3 hits = ban); CAPI disabled (`-no-capi`) for log vectors 1–17 and enabled against an isolated local HTTPS CAPI mirror (`SSL_CERT_FILE`) for Vector 18 (`links.blocklists[]`).
 
-## Summary Matrix (`spritz`: {rb_pass}/{len(order)} protected · `fail2ban`: {f2b_pass}/{len(order)} protected · `CrowdSec`: {cs_pass}/{len(order)} protected)
+## Summary Matrix (`spritz`: {rb_pass}/{rb_app} protected · `fail2ban`: {f2b_pass}/{f2b_app} applicable protected · `CrowdSec`: {cs_pass}/{cs_app} protected)
 
 | Exploit / Attack Scenario | `spritz` | `fail2ban` (stock Debian) | `CrowdSec` (stock CE) |
 |---|---|---|---|

@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--out-dir <dir>]"
-      echo "  Runs the live 18-vector security & exploit check suite against spritz only."
+      echo "  Runs the live 19-vector security & exploit check suite against spritz only."
       echo "  Exits non-zero if any security vector is not PROTECTED."
       exit 0
       ;;
@@ -44,7 +44,7 @@ trap cleanup EXIT
 echo "==> [1/5] Building release spritz E2E Docker image..."
 docker build --target e2e --build-arg "SPRITZ_VERSION=${SPRITZ_VERSION:-}" -t "${SPRITZ_E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
 
-echo "==> [2/5] Running in-container live exploit suite (16 vectors) against spritz..."
+echo "==> [2/5] Running in-container live exploit suite (17 vectors) against spritz..."
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
   "${SPRITZ_E2E_IMAGE}" /security_compare.py spritz > "${TMP_RB_IN}"
@@ -432,7 +432,7 @@ print(json.dumps({
 }, indent=2))
 PY
 
-echo "==> [5/5] Writing security report and verifying 18/18 vectors are PROTECTED..."
+echo "==> [5/5] Writing security report and verifying 19/19 vectors are PROTECTED..."
 python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
 import json, platform, subprocess, sys
 from datetime import datetime, timezone
@@ -465,6 +465,7 @@ order = [
     ("ipv6_48_prefix_coalescing", "16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing"),
     ("kernel_ban_set_flood_cap", "17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)"),
     ("feed_poisoning_and_ed25519", "18. Threat-Feed `/0` Poisoning, Forged/Expired Ed25519, FIFO & Zero-Cap Isolation"),
+    ("signed_feed_substitution_and_rollback", "19. Signed Feed Cross-Feed Substitution & Rollback Replay Within Validity Window"),
 ]
 
 passed = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")

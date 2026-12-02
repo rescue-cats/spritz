@@ -58,7 +58,7 @@ Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` +
 | Offline regex (100k lines, 10k matches) | 0.037s (2.70M/s) | 2.526s (39.6k/s) | 6.133s (16.3k/s) | **68.1x** vs f2b · **165.3x** vs CS |
 | 2k high-cardinality bans (wall / CPU) | 0.096s / 30 ms | 9.906s / 12,080 ms | 1.820s / 2,880 ms | **103.5x** vs f2b · **19.0x** vs CS |
 | IPv6 `/48` rotation flood (256 `/64`s) | 0.010s / **1 elem** | 1.660s / 256 elems | 0.804s / 256 elems | **256x fewer kernel elems** |
-| Live 17-vector exploit suite | **17/17 protected** | **7/17 protected** | **9/17 protected** | f2b: 7 vuln / 3 partial · CS: 6 vuln / 2 partial |
+| Live 18-vector exploit suite | **18/18 protected** | **7/17 applicable** | **9/18 protected** | f2b: 7 vuln / 3 partial / 1 N/A · CS: 7 vuln / 2 partial |
 
 ## Quick Start
 
@@ -154,8 +154,8 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/test-deb-docker.sh                           # Build .deb & test signed APT install/upgrade/purge
 ./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban & CrowdSec
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
-./scripts/security-check-docker.sh                     # Live 17-vector security gate (17/17 protected)
-./scripts/security-compare-docker.sh                   # Live 17-vector comparison vs fail2ban & CrowdSec
+./scripts/security-check-docker.sh                     # Live 19-vector security gate (19/19 protected)
+./scripts/security-compare-docker.sh                   # Live 18-vector comparison vs fail2ban & CrowdSec
 ```
 
 ## Documentation & Stability
