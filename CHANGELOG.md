@@ -9,6 +9,10 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-02
+
+Feature release introducing privilege-separated threat & allowlist feeds via the zero-capability `spritz-cloud` companion (`CapEff=0`, Ed25519 verification, strict HTTPS/SSRF guardrails), local `AF_UNIX` ban-signal IPC, opt-in alert webhooks and batched HTTPS upstream reporting, zero-port `spritz-cloud` observability (`status`, JSON, Prometheus textfile), 16 curated embedded jails (`spritz init` / `spritz jail`), container `journald_matches`, RPM/DNF signed repo & multi-arch GHCR packaging, and an expanded 22-vector live security gate.
+
 ### Added
 - **Batched HTTPS fleet/upstream signal uploader (`[upstream]` in `spritz-cloud` + `spritz-proto::ipc::SignalBatch`)**: Opt-in bounded background uploader that batches validated local `AF_UNIX` `signal_socket` events (`max_batch_size`, `flush_interval`, `events`/`jails`/`min_strike` filters, optional `node_id` or anonymous mode) and posts versioned `SignalBatch` JSON envelopes over strict HTTPS-only + SSRF-safe transport with exponential retry backoff, oldest-event shedding under outages, `SIGHUP` reload, and graceful shutdown flushing.
 - **Zero-port `spritz-cloud` observability (`state_path`, `metrics_path`, and `spritz-cloud status`)**: Atomic JSON status snapshot (`0640`) and Prometheus `node_exporter` textfile (`0644`) exporting feed sync health, IPC counters, webhook delivery/rate-limit counters, and upstream batch metrics, plus `spritz-cloud status [--json | --prometheus]`.
@@ -183,7 +187,8 @@ First production-ready general availability release of `spritz`, establishing th
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/rescue-cats/spritz/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/rescue-cats/spritz/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.3...v1.0.0
