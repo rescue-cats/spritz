@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--out-dir <dir>]"
-      echo "  Runs the live 17-vector security & exploit check suite against spritz only."
+      echo "  Runs the live 18-vector security & exploit check suite against spritz only."
       echo "  Exits non-zero if any security vector is not PROTECTED."
       exit 0
       ;;
@@ -33,22 +33,23 @@ NET_CONTAINER="sec-check-spritz-$$"
 
 TMP_RB_IN="$(mktemp)"
 TMP_RB_NET="$(mktemp)"
+TMP_RB_FEED="$(mktemp)"
 
 cleanup() {
   docker rm -f "${NET_CONTAINER}" >/dev/null 2>&1 || true
-  rm -f "${TMP_RB_IN}" "${TMP_RB_NET}"
+  rm -f "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}"
 }
 trap cleanup EXIT
 
-echo "==> [1/4] Building release spritz E2E Docker image..."
+echo "==> [1/5] Building release spritz E2E Docker image..."
 docker build --target e2e --build-arg "SPRITZ_VERSION=${SPRITZ_VERSION:-}" -t "${SPRITZ_E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
 
-echo "==> [2/4] Running in-container live exploit suite (16 vectors) against spritz..."
+echo "==> [2/5] Running in-container live exploit suite (16 vectors) against spritz..."
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
   "${SPRITZ_E2E_IMAGE}" /security_compare.py spritz > "${TMP_RB_IN}"
 
-echo "==> [3/4] Running host-to-container cross-service & established-session kill check against spritz..."
+echo "==> [3/5] Running host-to-container cross-service & established-session kill check against spritz..."
 docker run -d --name "${NET_CONTAINER}" --cap-add=NET_ADMIN --entrypoint /bin/sh "${SPRITZ_E2E_IMAGE}" -c '
 cat > /tmp/rb.toml << "TOML"
 [global]
@@ -202,17 +203,229 @@ PY
 
 docker rm -f "${NET_CONTAINER}" >/dev/null 2>&1 || true
 
-echo "==> [4/4] Writing security report and verifying 17/17 vectors are PROTECTED..."
-python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
+echo "==> [4/5] Running live threat-feed poisoning, Ed25519 signature, FIFO & zero-cap isolation check (vector 18)..."
+docker run --rm -i --cap-add=NET_ADMIN --entrypoint python3 "${SPRITZ_E2E_IMAGE}" - << 'PY' > "${TMP_RB_FEED}"
+import hashlib, json, os, socket, subprocess, threading, time
+
+q = 2**255 - 19
+l = 2**252 + 27742317777372353535851937790883648493
+d = -121665 * pow(121666, q - 2, q) % q
+I = pow(2, (q - 1) // 4, q)
+
+def xrecover(y):
+    xx = (y * y - 1) * pow(d * y * y + 1, q - 2, q) % q
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0:
+        x = (x * I) % q
+    return q - x if x % 2 != 0 else x
+
+By = 4 * pow(5, q - 2, q) % q
+Bx = xrecover(By)
+B = (Bx % q, By % q, 1, (Bx * By) % q)
+
+def add(P, Q):
+    x1, y1, z1, t1 = P
+    x2, y2, z2, t2 = Q
+    A, B_, C, D = (y1 - x1) * (y2 - x2) % q, (y1 + x1) * (y2 + x2) % q, 2 * t1 * t2 * d % q, 2 * z1 * z2 % q
+    E, F, G, H = (B_ - A) % q, (D - C) % q, (D + C) % q, (B_ + A) % q
+    return (E * F % q, G * H % q, F * G % q, E * H % q)
+
+def mul(P, e):
+    Q = (0, 1, 1, 0)
+    while e > 0:
+        if e & 1:
+            Q = add(Q, P)
+        P = add(P, P)
+        e >>= 1
+    return Q
+
+def enc(P):
+    x, y, z, _ = P
+    zi = pow(z, q - 2, q)
+    return ((y * zi % q) | (((x * zi % q) & 1) << 255)).to_bytes(32, "little")
+
+SEED = bytes.fromhex("22" * 32)
+
+def sign_feed(body: bytes, expires_at: int):
+    h = hashlib.sha512(SEED).digest()
+    a = (int.from_bytes(h[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
+    pk = enc(mul(B, a))
+    msg = f"spritz-feed-v1\nexpires_at:{expires_at}\n".encode() + body
+    r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), "little") % l
+    R = enc(mul(B, r))
+    k = int.from_bytes(hashlib.sha512(R + pk + msg).digest(), "little") % l
+    sig = R + ((r + k * a) % l).to_bytes(32, "little")
+    return pk.hex(), f"# spritz-feed-sig v1\nexpires_at: {expires_at}\nsig: {sig.hex()}\n"
+
+def write_signed(path: str, body: bytes, expires_at: int):
+    pk, sig = sign_feed(body, expires_at)
+    with open(path + ".sig", "w") as f:
+        f.write(sig)
+    with open(path, "wb") as f:
+        f.write(body)
+    return pk
+
+os.makedirs("/tmp/sec-feed/feeds", exist_ok=True)
+self_ip = subprocess.check_output(
+    ["sh", "-c", "ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1 | head -n1"],
+    text=True,
+).strip()
+
+now = int(time.time())
+good_path = "/tmp/sec-feed/feeds/good.list"
+poison_path = "/tmp/sec-feed/feeds/poison.list"
+tampered_path = "/tmp/sec-feed/feeds/tampered.list"
+expired_path = "/tmp/sec-feed/feeds/expired.list"
+fifo_path = "/tmp/sec-feed/feeds/evil.fifo"
+
+os.mkfifo(fifo_path, 0o600)
+
+pk = write_signed(good_path, f"198.51.100.0/24\n{self_ip}/32\n127.0.0.1\n".encode(), now + 3600)
+write_signed(poison_path, b"0.0.0.0/0\n", now + 3600)
+write_signed(tampered_path, b"203.0.113.1/32\n", now + 3600)
+with open(tampered_path, "ab") as f:
+    f.write(b"198.18.88.88/32\n")
+write_signed(expired_path, b"203.0.113.2/32\n", now - 10)
+
+# Verify zero-cap spritz-cloud check works with CapEff=0
+subprocess.check_call(["groupadd", "--system", "spritz"])
+subprocess.check_call(["useradd", "--system", "--gid", "spritz", "--no-create-home", "spritz-cloud"])
+with open("/tmp/sec-feed/cloud.toml", "w") as f:
+    f.write('[global]\noutput_dir = "/tmp/sec-feed/feeds"\n')
+zero_cap_proc = subprocess.run(
+    [
+        "setpriv", "--reuid=spritz-cloud", "--regid=spritz", "--init-groups",
+        "--inh-caps=-all", "--bounding-set=-all",
+        "/bin/sh", "-c",
+        "grep '^CapEff:' /proc/self/status && /usr/local/bin/spritz-cloud check -c /tmp/sec-feed/cloud.toml",
+    ],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+zero_cap_ok = zero_cap_proc.returncode == 0 and "0000000000000000" in zero_cap_proc.stdout
+
+# Start local TCP listener on self_ip:2298 to prove self-IP survives even when listed in valid signed feed
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("0.0.0.0", 2298))
+srv.listen(8)
+def accept_loop():
+    while True:
+        try:
+            c, _ = srv.accept()
+            c.sendall(b"SELF_FEED_OK\n")
+            c.close()
+        except OSError:
+            break
+threading.Thread(target=accept_loop, daemon=True).start()
+
+with open("/tmp/sec-feed/spritz.toml", "w") as f:
+    f.write(f"""
+[global]
+nft_table = "spritz_secfeed"
+ignore_defaults = true
+ignore_self = true
+
+[feeds.good]
+path = "{good_path}"
+public_key = "{pk}"
+
+[feeds.poison]
+path = "{poison_path}"
+public_key = "{pk}"
+
+[feeds.tampered]
+path = "{tampered_path}"
+public_key = "{pk}"
+
+[feeds.expired]
+path = "{expired_path}"
+public_key = "{pk}"
+
+[feeds.fifo]
+path = "{fifo_path}"
+""")
+
+daemon = subprocess.Popen(
+    ["/usr/local/bin/spritz", "run", "-c", "/tmp/sec-feed/spritz.toml"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+try:
+    deadline = time.monotonic() + 6.0
+    feed_set = ""
+    while time.monotonic() < deadline:
+        r = subprocess.run(
+            ["nft", "list", "set", "inet", "spritz_secfeed", "feed_v4"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        if r.returncode == 0 and "198.51.100.0/24" in r.stdout:
+            feed_set = r.stdout
+            break
+        time.sleep(0.1)
+
+    loaded_good = "198.51.100.0/24" in feed_set
+    blocked_poison = "0.0.0.0/0" not in feed_set
+    blocked_tampered = "198.18.88.88" not in feed_set and "203.0.113.1" not in feed_set
+    blocked_expired = "203.0.113.2" not in feed_set
+    stripped_loopback = "127.0.0.1" not in feed_set
+    daemon_alive = daemon.poll() is None
+
+    self_survived = False
+    try:
+        c = socket.create_connection((self_ip, 2298), timeout=1.5)
+        self_survived = c.recv(64).strip() == b"SELF_FEED_OK"
+        c.close()
+    except OSError:
+        self_survived = False
+finally:
+    daemon.terminate()
+    try:
+        daemon.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        daemon.kill()
+    srv.close()
+
+all_ok = (
+    zero_cap_ok
+    and daemon_alive
+    and loaded_good
+    and blocked_poison
+    and blocked_tampered
+    and blocked_expired
+    and stripped_loopback
+    and self_survived
+)
+
+print(json.dumps({
+    "status": "PROTECTED" if all_ok else "VULNERABLE",
+    "zero_cap_ok": zero_cap_ok,
+    "daemon_alive": daemon_alive,
+    "loaded_good": loaded_good,
+    "blocked_poison_slash0": blocked_poison,
+    "blocked_tampered_sig": blocked_tampered,
+    "blocked_expired_sig": blocked_expired,
+    "stripped_loopback": stripped_loopback,
+    "self_ip_survived": self_survived,
+    "detail": (
+        f"Zero-cap spritz-cloud verified (CapEff=0); loaded valid signed feed, rejected signed 0.0.0.0/0, tampered Ed25519, expired sig, and FIFO without hanging; self-IP {self_ip} survived via @ignore_v4"
+        if all_ok
+        else f"FEED GUARDRAIL FAILURE: zero_cap={zero_cap_ok} alive={daemon_alive} good={loaded_good} poison={blocked_poison} tamper={blocked_tampered} expired={blocked_expired} loopback={stripped_loopback} self={self_survived}"
+    ),
+}, indent=2))
+PY
+
+echo "==> [5/5] Writing security report and verifying 18/18 vectors are PROTECTED..."
+python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
 import json, platform, subprocess, sys
 from datetime import datetime, timezone
 
-rb_in, rb_net, out_json, out_md = sys.argv[1:5]
+rb_in, rb_net, rb_feed, out_json, out_md = sys.argv[1:6]
 
 with open(rb_in) as f:
     rb = json.load(f)
 with open(rb_net) as f:
     rb["tests"]["cross_service_and_established"] = json.load(f)
+with open(rb_feed) as f:
+    rb["tests"]["feed_poisoning_and_ed25519"] = json.load(f)
 
 order = [
     ("self_ip_log_flood", "1. Host Self-IP Auto-Protection (Log Flood)"),
@@ -232,6 +445,7 @@ order = [
     ("nginx_auth_referer_spoofing", "15. Nginx Basic Auth Trailing `Referer:` IP Spoofing"),
     ("ipv6_48_prefix_coalescing", "16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing"),
     ("kernel_ban_set_flood_cap", "17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)"),
+    ("feed_poisoning_and_ed25519", "18. Threat-Feed `/0` Poisoning, Forged/Expired Ed25519, FIFO & Zero-Cap Isolation"),
 ]
 
 passed = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")
