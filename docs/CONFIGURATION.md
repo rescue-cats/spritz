@@ -28,6 +28,11 @@ All durations use human-readable syntax (`30s`, `10m`, `1h`, `24h`, `7d`) and mu
 | `max_retries` | integer | `5` | Default failures within `find_time` required to trigger a ban (`>= 1`). |
 | `max_tracked_ips` | integer | `65536` | Default per-jail memory cap on tracked IPs (`>= 1`). |
 | `max_line_bytes` | integer | `16384` | Maximum log line length matched in full (`64..=65535`). Longer lines are safely truncated and skip `$`/`\z`-anchored patterns. |
+| `coalesce_v6_48_threshold` | integer | `16` | Coalesce active IPv6 `/64` bans sharing a non-ignored `/48` into a single `banned_v6_48` element once this many distinct `/64`s trigger (`0` disables, else `>= 2`). |
+| `coalesce_v4_24_threshold` | integer | `0` (disabled) | Opt-in IPv4 `/24` coalescing into `banned_v4_24` once this many distinct `/32`s in a non-ignored `/24` trigger (`0` disables, else `2..=256`). Disabled by default to avoid CGNAT/office collateral blocks. |
+| `ban_pressure_watermark` | integer | `8192` | Active-ban count at which flood-pressure relief engages: sheds element comments and scales first-strike TTLs linearly down toward `ban_pressure_min_time` (repeat offenders keep full escalated TTLs). `0` disables. |
+| `ban_pressure_min_time` | duration | `"5m"` | Floor TTL for first-strike bans under flood pressure (`>= 1s`). |
+| `max_active_bans` | integer | `65536` | Hard fail-closed ceiling on active kernel ban entries (`0` disables; if both non-zero, must be `>= ban_pressure_watermark`). Evicts soonest-to-expire entries atomically so new attackers are always banned. |
 | `log_format` | `"text"` \| `"json"` | `"text"` | Daemon log output format on `stderr` (overridable via `spritz run --log-format`). |
 | `ignore_defaults` | bool | `true` | Automatically protects `127.0.0.0/8`, `169.254.0.0/16` (IPv4 link-local / cloud IMDS), `::1/128`, and `fe80::/10` in both userspace and kernel `return` rules. |
 | `ignore_self` | bool | `true` | Auto-discovers this host's local interface IPs via `/proc/net/*` and protects them in userspace and kernel ignore sets. |
@@ -108,8 +113,13 @@ Note: When a log line exceeds `max_line_bytes`, `spritz` truncates it and automa
 - **Rule order inside `prerouting`:**
   1. `iifname { ... } return` (only emitted when `ignore_interfaces` is non-empty)
   2. `ip saddr @ignore_v4 return` and `ip6 saddr @ignore_v6 return`
-  3. `ip saddr @banned_v4 counter drop`
-  4. `ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 counter drop`
+  3. `ip saddr @banned_v4 counter drop` and `ip saddr & 255.255.255.0 @banned_v4_24 counter drop`
+  4. `ip6 saddr & ffff:ffff:ffff:ffff:: @banned_v6 counter drop` and `ip6 saddr & ffff:ffff:ffff:: @banned_v6_48 counter drop`
+- **Kernel memory protection (4 layers):**
+  1. All ban sets use `policy memory;` and omit per-element `counter` (saving `16 B × nr_possible_cpus` per banned IP; exact monotonic drop counters are maintained at O(1) cost by the `prerouting` drop rules).
+  2. Dense IPv6 `/64` floods within one `/48` automatically coalesce into a single `banned_v6_48` element (opt-in for IPv4 `/24`), strictly refusing any prefix overlapping `ignore_ips`, `ignore_self`, or special ranges.
+  3. Above `ban_pressure_watermark`, new bans shed element comments and shorten first-strike TTLs smoothly toward `ban_pressure_min_time`, while repeat offenders (`strike > 1`) retain full escalated TTLs.
+  4. At `max_active_bans`, soonest-to-expire entries are atomically evicted in the same `nft -f -` transaction so new attackers are never ignored while kernel slab remains strictly bounded.
 - **Container & VPN note:** Because `prerouting` sees packets before routing/NAT, add trusted VPN or internal management interfaces to `ignore_interfaces` (e.g. `wg0`, `tailscale0`) and trusted subnets to `ignore_ips`. `ignore_self = true` already protects the host's own interface addresses (including Docker bridge host IPs).
 
 ### IPv6 `/64` Prefix Normalization
@@ -163,11 +173,9 @@ Exported metrics:
 - `spritz_dropped_packets_total{table,family}` (monotonic kernel rule counter)
 - `spritz_dropped_bytes_total{table,family}` (monotonic kernel rule counter)
 - `spritz_active_bans_by_jail{table,jail}` (gauge)
-- `spritz_active_ban_dropped_packets{table,jail}` (gauge)
-- `spritz_active_ban_dropped_bytes{table,jail}` (gauge)
 
 ### JSON Status (`spritz status --json`)
-Returns a single JSON object containing `table`, `exists`, `ignore_v4`, `ignore_v6`, `bans` (each with `ip`, `family`, `timeout_secs`, `expires_secs`, `comment`, `packets`, `bytes`), and `total_dropped_{packets,bytes}_{v4,v6}`.
+Returns a single JSON object containing `table`, `exists`, `ignore_v4`, `ignore_v6`, `bans` (each with `ip`, `family`, `timeout_secs`, `expires_secs`, `comment`), and `total_dropped_{packets,bytes}_{v4,v6}`.
 
 ### Structured Daemon Logs (`--log-format json` / `log_format = "json"`)
 Emits one NDJSON object per line to `stderr` with UTC RFC 3339 `ts`, `level`, `event`, and event-specific fields (e.g. `"event": "ban"` includes `jail`, `ip`, `timeout_secs`, `strike`).

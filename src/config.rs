@@ -37,6 +37,11 @@ pub const DEFAULT_BAN_TIME_DECAY_SECS: u64 = 86_400;
 pub const DEFAULT_MAX_RETRIES: usize = 5;
 pub const DEFAULT_MAX_TRACKED_IPS: usize = 65_536;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 16_384;
+pub const DEFAULT_COALESCE_V6_48_THRESHOLD: usize = 16;
+pub const DEFAULT_COALESCE_V4_24_THRESHOLD: usize = 0;
+pub const DEFAULT_BAN_PRESSURE_WATERMARK: usize = 8_192;
+pub const DEFAULT_BAN_PRESSURE_MIN_TIME_SECS: u64 = 300;
+pub const DEFAULT_MAX_ACTIVE_BANS: usize = 65_536;
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -85,6 +90,11 @@ struct RawGlobal {
     max_retries: Option<usize>,
     max_tracked_ips: Option<usize>,
     max_line_bytes: Option<usize>,
+    coalesce_v6_48_threshold: Option<usize>,
+    coalesce_v4_24_threshold: Option<usize>,
+    ban_pressure_watermark: Option<usize>,
+    ban_pressure_min_time: Option<String>,
+    max_active_bans: Option<usize>,
     ignore_defaults: Option<bool>,
     ignore_self: Option<bool>,
     ignore_self_refresh: Option<String>,
@@ -153,6 +163,32 @@ pub struct JailConfig {
     pub ignore_ips: IgnoreList,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BanSetPolicy {
+    /// Promote an IPv6 `/48` prefix when this many distinct `/64` bans are active inside it (`0` = disabled).
+    pub coalesce_v6_48_threshold: usize,
+    /// Promote an IPv4 `/24` prefix when this many distinct `/32` bans are active inside it (`0` = disabled).
+    pub coalesce_v4_24_threshold: usize,
+    /// Active ban watermark above which comments are shed and first-strike TTLs scale down (`0` = disabled).
+    pub ban_pressure_watermark: usize,
+    /// Minimum first-strike ban duration under peak flood pressure.
+    pub ban_pressure_min_time: Duration,
+    /// Soft/hard active-ban ceiling above which soonest-to-expire bans are atomically evicted (`0` = disabled).
+    pub max_active_bans: usize,
+}
+
+impl Default for BanSetPolicy {
+    fn default() -> Self {
+        Self {
+            coalesce_v6_48_threshold: DEFAULT_COALESCE_V6_48_THRESHOLD,
+            coalesce_v4_24_threshold: DEFAULT_COALESCE_V4_24_THRESHOLD,
+            ban_pressure_watermark: DEFAULT_BAN_PRESSURE_WATERMARK,
+            ban_pressure_min_time: Duration::from_secs(DEFAULT_BAN_PRESSURE_MIN_TIME_SECS),
+            max_active_bans: DEFAULT_MAX_ACTIVE_BANS,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub nft_bin: PathBuf,
@@ -160,6 +196,7 @@ pub struct Config {
     pub nft_table: String,
     pub jails_dir: Option<PathBuf>,
     pub max_line_bytes: usize,
+    pub ban_set_policy: BanSetPolicy,
     pub ignore_defaults: bool,
     pub ignore_self: bool,
     pub ignore_self_refresh: Option<Duration>,
@@ -274,6 +311,51 @@ impl Config {
                 MAX_LINE_BUF_BYTES - 1
             ));
         }
+
+        let coalesce_v6_48_threshold = parsed
+            .global
+            .coalesce_v6_48_threshold
+            .unwrap_or(DEFAULT_COALESCE_V6_48_THRESHOLD);
+        if coalesce_v6_48_threshold == 1 {
+            return Err("global.coalesce_v6_48_threshold must be 0 (disabled) or >= 2".into());
+        }
+        let coalesce_v4_24_threshold = parsed
+            .global
+            .coalesce_v4_24_threshold
+            .unwrap_or(DEFAULT_COALESCE_V4_24_THRESHOLD);
+        if coalesce_v4_24_threshold == 1 || coalesce_v4_24_threshold > 256 {
+            return Err(
+                "global.coalesce_v4_24_threshold must be 0 (disabled) or in 2..=256".into(),
+            );
+        }
+        let ban_pressure_watermark = parsed
+            .global
+            .ban_pressure_watermark
+            .unwrap_or(DEFAULT_BAN_PRESSURE_WATERMARK);
+        let ban_pressure_min_time = parse_opt_duration(
+            parsed.global.ban_pressure_min_time.as_deref(),
+            Duration::from_secs(DEFAULT_BAN_PRESSURE_MIN_TIME_SECS),
+            "global.ban_pressure_min_time",
+        )?;
+        let max_active_bans = parsed
+            .global
+            .max_active_bans
+            .unwrap_or(DEFAULT_MAX_ACTIVE_BANS);
+        if ban_pressure_watermark > 0
+            && max_active_bans > 0
+            && max_active_bans < ban_pressure_watermark
+        {
+            return Err(format!(
+                "global.max_active_bans ({max_active_bans}) must be >= global.ban_pressure_watermark ({ban_pressure_watermark})"
+            ));
+        }
+        let ban_set_policy = BanSetPolicy {
+            coalesce_v6_48_threshold,
+            coalesce_v4_24_threshold,
+            ban_pressure_watermark,
+            ban_pressure_min_time,
+            max_active_bans,
+        };
 
         let ignore_defaults = parsed.global.ignore_defaults.unwrap_or(true);
         let ignore_self = parsed.global.ignore_self.unwrap_or(true);
@@ -439,6 +521,7 @@ impl Config {
             nft_table,
             jails_dir,
             max_line_bytes,
+            ban_set_policy,
             ignore_defaults,
             ignore_self,
             ignore_self_refresh,
@@ -1184,6 +1267,28 @@ fail_regexes = ['^<HOST> err$']
                 "[jails.\"bad;jail\"]\nlog_path = \"/tmp/a\"\nfail_regexes = ['^<HOST>$']\n"
                     .to_string(),
             ),
+            (
+                "coalesce_v6_48_threshold == 1",
+                format!("[global]\ncoalesce_v6_48_threshold = 1\n{base_jail}"),
+            ),
+            (
+                "coalesce_v4_24_threshold == 1",
+                format!("[global]\ncoalesce_v4_24_threshold = 1\n{base_jail}"),
+            ),
+            (
+                "coalesce_v4_24_threshold > 256",
+                format!("[global]\ncoalesce_v4_24_threshold = 257\n{base_jail}"),
+            ),
+            (
+                "max_active_bans < ban_pressure_watermark",
+                format!(
+                    "[global]\nban_pressure_watermark = 200\nmax_active_bans = 100\n{base_jail}"
+                ),
+            ),
+            (
+                "ban_pressure_min_time == 0s",
+                format!("[global]\nban_pressure_min_time = \"0s\"\n{base_jail}"),
+            ),
         ];
 
         for (label, toml) in cases {
@@ -1192,6 +1297,39 @@ fail_regexes = ['^<HOST> err$']
                 "expected config rejection for case: {label}"
             );
         }
+
+        // Valid custom BanSetPolicy combinations (including disabling via 0)
+        let custom = Config::from_toml_str(&format!(
+            "[global]\n\
+             coalesce_v6_48_threshold = 8\n\
+             coalesce_v4_24_threshold = 32\n\
+             ban_pressure_watermark = 1000\n\
+             ban_pressure_min_time = \"2m\"\n\
+             max_active_bans = 5000\n\
+             {base_jail}"
+        ))
+        .unwrap();
+        assert_eq!(custom.ban_set_policy.coalesce_v6_48_threshold, 8);
+        assert_eq!(custom.ban_set_policy.coalesce_v4_24_threshold, 32);
+        assert_eq!(custom.ban_set_policy.ban_pressure_watermark, 1000);
+        assert_eq!(
+            custom.ban_set_policy.ban_pressure_min_time,
+            Duration::from_secs(120)
+        );
+        assert_eq!(custom.ban_set_policy.max_active_bans, 5000);
+
+        let disabled = Config::from_toml_str(&format!(
+            "[global]\n\
+             coalesce_v6_48_threshold = 0\n\
+             coalesce_v4_24_threshold = 0\n\
+             ban_pressure_watermark = 0\n\
+             max_active_bans = 0\n\
+             {base_jail}"
+        ))
+        .unwrap();
+        assert_eq!(disabled.ban_set_policy.coalesce_v6_48_threshold, 0);
+        assert_eq!(disabled.ban_set_policy.ban_pressure_watermark, 0);
+        assert_eq!(disabled.ban_set_policy.max_active_bans, 0);
     }
 
     #[test]
