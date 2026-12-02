@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>spritz RPM Repository</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; color: #151c2c; }
+    pre { background: #151c2c; color: #ebfbfc; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+    a { color: #0b7ea4; }
+  </style>
+</head>
+<body>
+  <h1>spritz RPM Repository</h1>
+  <p>Official RHEL, Fedora, AlmaLinux &amp; Rocky Linux repository for <a href="https://github.com/rescue-cats/spritz">spritz</a> (<code>x86_64</code> and <code>aarch64</code>).</p>
+  <pre><code>sudo curl -fsSL https://rescue-cats.github.io/spritz/rpm/spritz.repo -o /etc/yum.repos.d/spritz.repo
+sudo dnf install -y spritz
+# Optional zero-capability HTTPS feed sync &amp; webhook companion:
+# sudo dnf install -y spritz-cloud
+sudo systemctl enable --now spritz</code></pre>
+</body>
+</html>

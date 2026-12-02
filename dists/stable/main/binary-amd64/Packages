@@ -1,3 +1,24 @@
+Package: spritz-cloud
+Architecture: amd64
+Version: 2.1.1
+Priority: optional
+Section: net
+Maintainer: rescue-cats <https://github.com/rescue-cats/spritz>
+Installed-Size: 3616
+Depends: spritz (>= 2.1.1), ca-certificates
+Recommends: systemd
+Filename: pool/main/s/spritz/spritz-cloud_2.1.1_amd64.deb
+Size: 1494374
+MD5sum: a27c491e04bbaf6ac99ef4ee077e075e
+SHA1: a65f66b7969523252a80e26d5a4d015891e06af5
+SHA256: 3a432590404926c8578bdb126044206bdf28e731493fe46887eab642017181f6
+SHA512: be84befa06a217b91ef6c404863b526f87bfb04745e40d7e5a4259dcdcc43d1c9acbeebac867d585e62fbba8a9edd17cb91c30aa58a0e8de63d3f4087b0cb1ba
+Homepage: https://github.com/rescue-cats/spritz
+Description: Unprivileged HTTPS threat feed sync companion for spritz
+ spritz-cloud runs with zero Linux capabilities to fetch HTTPS threat
+ intelligence blocklists and write them atomically for spritz to verify
+ and enforce in kernel nftables interval sets.
+
 Package: spritz
 Architecture: amd64
 Version: 1.0.0
@@ -118,6 +139,28 @@ MD5sum: 990feba2c302e8baf8a90c483fdee170
 SHA1: b6fa9fb0a15bf43b674a5c4b4480453a819766b6
 SHA256: 27725ef1abaac2f152cba52c4ed016b4672761f9c1e659757a8db0326c9f8609
 SHA512: 2bec85fda75b0a7d11707e33e903239a015a29da453cef4056a8f0f2f8bed724db1f7bbdab16b9e245b12f13a20d3fa7bad6178fac070f469f2224d38815b9bb
+Homepage: https://github.com/rescue-cats/spritz
+Description: Lightweight Fail2Ban replacement using Linux nftables timeout sets
+ spritz tails log files and systemd-journald with linear-time Rust regexes
+ and offloads ban expiration to kernel nftables timeout sets. Zero database,
+ zero userspace unban timers, and lockout-proof by default.
+
+Package: spritz
+Architecture: amd64
+Version: 2.1.1
+Priority: optional
+Section: net
+Maintainer: rescue-cats <https://github.com/rescue-cats/spritz>
+Installed-Size: 4104
+Depends: nftables
+Recommends: systemd
+Suggests: spritz-cloud
+Filename: pool/main/s/spritz/spritz_2.1.1_amd64.deb
+Size: 1326476
+MD5sum: 332bd795325268878a3e45db742e9063
+SHA1: eb33c6f4c48b123a661e6d8b0788b1554953982e
+SHA256: c6a477fe5407a27830aaea298d3264c5dfea525005d414b8590c6dd93403ba61
+SHA512: b1b28478a6b37e76fb0df7abeed6af943a8b8dd0d30c3f1293c55c5a17b4caadde4fa09b6071e0f30089a700425ae39b637aaab93f22cc1f03eab264c2714cad
 Homepage: https://github.com/rescue-cats/spritz
 Description: Lightweight Fail2Ban replacement using Linux nftables timeout sets
  spritz tails log files and systemd-journald with linear-time Rust regexes
