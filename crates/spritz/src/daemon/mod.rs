@@ -274,6 +274,7 @@ impl DaemonLoop {
             feeds: new_cfg.feeds.clone(),
             ban_set_policy: new_cfg.ban_set_policy,
             log_format: new_log_format,
+            signal_socket: new_cfg.signal_socket.clone(),
             full_init,
             new_jails: new_writer_jails,
             now,
@@ -552,6 +553,7 @@ pub fn run_daemon(
         feeds: active_cfg.feeds.clone(),
         ban_set_policy: active_cfg.ban_set_policy,
         log_format,
+        signal_socket: active_cfg.signal_socket.clone(),
         jail_specs: initial_writer_jails,
     });
 

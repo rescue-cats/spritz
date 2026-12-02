@@ -34,6 +34,8 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RuntimeDirectory=spritz
+RuntimeDirectoryMode=0750
 ReadOnlyPaths=/etc/spritz/cloud.toml
 ReadWritePaths=/var/lib/spritz/feeds
 

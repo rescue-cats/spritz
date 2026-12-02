@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use serde::Deserialize;
 use spritz_proto::feed::{
-    parse_ed25519_public_key, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
+    parse_ed25519_public_keys, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
@@ -83,6 +83,8 @@ struct RawFeed {
     max_file_bytes: Option<usize>,
     max_age: Option<String>,
     public_key: Option<String>,
+    #[serde(default)]
+    public_keys: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +118,7 @@ struct RawGlobal {
     ignore_self: Option<bool>,
     ignore_self_refresh: Option<String>,
     log_format: Option<LogFormat>,
+    signal_socket: Option<PathBuf>,
     #[serde(default)]
     ignore_ips: Vec<String>,
     #[serde(default)]
@@ -225,6 +228,7 @@ pub struct Config {
     pub ignore_self: bool,
     pub ignore_self_refresh: Option<Duration>,
     pub log_format: LogFormat,
+    pub signal_socket: Option<PathBuf>,
     pub raw_global_ignore_ips: Vec<String>,
     pub ignore_interfaces: Vec<String>,
     pub global_ignores: IgnoreList,
@@ -300,6 +304,7 @@ impl Config {
             ignore_self: global.ignore_self,
             ignore_self_refresh: global.ignore_self_refresh,
             log_format: global.log_format,
+            signal_socket: global.signal_socket,
             raw_global_ignore_ips: global.raw_global_ignore_ips,
             ignore_interfaces: global.ignore_interfaces,
             global_ignores: global.global_ignores,
@@ -349,15 +354,23 @@ fn parse_feed(name: String, raw: RawFeed, base_dir: Option<&Path>) -> Result<Fee
         Some(s) => Some(parse_duration_nonzero(s, &format!("feeds.{name}.max_age"))?),
         None => None,
     };
-    let public_key_hex = match raw.public_key {
-        Some(pk) => {
-            let trimmed = pk.trim().to_string();
-            parse_ed25519_public_key(&trimmed)
-                .map_err(|e| format!("feeds.{name}.public_key: {e}"))?;
-            Some(trimmed)
-        }
-        None => None,
+    if raw.public_key.is_some() && !raw.public_keys.is_empty() {
+        return Err(format!(
+            "feeds.{name}: specify either 'public_key' or 'public_keys', not both"
+        ));
+    }
+    let public_keys_hex: Vec<String> = if let Some(pk) = raw.public_key {
+        vec![pk.trim().to_ascii_lowercase()]
+    } else {
+        raw.public_keys
+            .into_iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .collect()
     };
+    if !public_keys_hex.is_empty() {
+        parse_ed25519_public_keys(&public_keys_hex)
+            .map_err(|e| format!("feeds.{name}.public_keys: {e}"))?;
+    }
     let feed_id = raw.feed_id.unwrap_or_else(|| name.clone());
     validate_feed_id(&feed_id).map_err(|e| format!("feeds.{name}.feed_id: {e}"))?;
 
@@ -371,7 +384,7 @@ fn parse_feed(name: String, raw: RawFeed, base_dir: Option<&Path>) -> Result<Fee
             max_entries,
             max_file_bytes,
             max_age,
-            public_key_hex,
+            public_keys_hex,
         },
     })
 }
@@ -394,6 +407,7 @@ struct ParsedGlobal {
     ignore_self: bool,
     ignore_self_refresh: Option<Duration>,
     log_format: LogFormat,
+    signal_socket: Option<PathBuf>,
     raw_global_ignore_ips: Vec<String>,
     ignore_interfaces: Vec<String>,
     global_ignores: IgnoreList,
@@ -507,6 +521,15 @@ fn parse_global(raw: RawGlobal, base_dir: Option<&Path>) -> Result<ParsedGlobal,
         None => None,
     };
     let log_format = raw.log_format.unwrap_or_default();
+    let signal_socket = match raw.signal_socket {
+        Some(p) => {
+            if p.as_os_str().is_empty() {
+                return Err("global.signal_socket cannot be empty".into());
+            }
+            Some(p)
+        }
+        None => None,
+    };
     let mut ignore_interfaces = raw.ignore_interfaces;
     for iface in &ignore_interfaces {
         validate_interface_name(iface, "global.ignore_interfaces")?;
@@ -536,6 +559,7 @@ fn parse_global(raw: RawGlobal, base_dir: Option<&Path>) -> Result<ParsedGlobal,
         ignore_self,
         ignore_self_refresh,
         log_format,
+        signal_socket,
         raw_global_ignore_ips,
         ignore_interfaces,
         global_ignores,

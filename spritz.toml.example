@@ -80,6 +80,11 @@ max_active_bans = 65536
 # Can be overridden on the CLI via `spritz run --log-format json`.
 # log_format = "text"
 
+# Optional local AF_UNIX SOCK_DGRAM socket path for non-blocking, fire-and-forget emission
+# of committed ban signals and periodic status snapshots to zero-capability `spritz-cloud`
+# (or any local consumer). Disabled when omitted (zero overhead, zero sockets opened).
+# signal_socket = "/run/spritz/signals.sock"
+
 # Automatically protect loopback and link-local ranges (127.0.0.0/8, 169.254.0.0/16,
 # ::1/128, fe80::/10) in both userspace and kernel `return` rules before drop rules (default: true).
 ignore_defaults = true
@@ -234,4 +239,6 @@ fail_regexes = [
 # min_v6_prefix = 16
 # max_entries = 100000
 # max_age = "48h"
+# # Single key or rotation list (mutually exclusive; supports zero-downtime key rotation):
 # # public_key = "<64-char-hex-ed25519-public-key>" # requires <path>.sig
+# # public_keys = ["<old-64-char-hex-key>", "<new-64-char-hex-key>"]

@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use serde_json::json;
+use spritz_proto::ipc::{IpcEvent, SignalEmitter, IPC_PROTOCOL_VERSION};
 
 use crate::config::{BanEscalation, BanSetPolicy, FeedConfig, LogFormat};
 use crate::ip::{IgnoreList, IpKey};
@@ -248,6 +250,7 @@ pub(super) struct NftWriterConfig {
     pub(super) feeds: Vec<FeedConfig>,
     pub(super) ban_set_policy: BanSetPolicy,
     pub(super) log_format: LogFormat,
+    pub(super) signal_socket: Option<PathBuf>,
     pub(super) jail_specs: Vec<WriterJailSpec>,
 }
 
@@ -258,6 +261,7 @@ pub(super) struct WriterReloadRequest {
     pub(super) feeds: Vec<FeedConfig>,
     pub(super) ban_set_policy: BanSetPolicy,
     pub(super) log_format: LogFormat,
+    pub(super) signal_socket: Option<PathBuf>,
     pub(super) full_init: bool,
     pub(super) new_jails: Vec<WriterJailSpec>,
     pub(super) now: Instant,
@@ -295,6 +299,7 @@ impl NftWriterHandle {
             .spawn(move || {
                 let mut state = NftWriterState::new(cfg, feed_dirty_thread, Instant::now());
                 state.reload_and_apply_feeds(true);
+                state.emit_status_snapshot();
                 state.run_loop(rx);
             })
             .expect("failed to spawn nft writer thread");
@@ -420,6 +425,7 @@ struct NftWriterState {
     last_feeds: (Vec<Ipv4Net>, Vec<Ipv6Net>),
     ban_set_policy: BanSetPolicy,
     log_format: LogFormat,
+    signal_emitter: Option<SignalEmitter>,
     jails: Vec<WriterJailState>,
     last_nft_recover: Option<Instant>,
     pending_bans: Vec<PendingWriterBan>,
@@ -430,12 +436,31 @@ struct NftWriterState {
     active_bans: ActiveBanState,
 }
 
+fn build_signal_emitter(path: Option<PathBuf>, log_format: LogFormat) -> Option<SignalEmitter> {
+    let sock_path = path?;
+    match SignalEmitter::new(sock_path) {
+        Ok(emitter) => Some(emitter),
+        Err(e) => {
+            match log_format {
+                LogFormat::Text => {
+                    eprintln!("[spritz] warn: failed to initialize signal_socket emitter: {e}")
+                }
+                LogFormat::Json => {
+                    emit_json_log("warn", "signal_socket_error", json!({ "error": e }))
+                }
+            }
+            None
+        }
+    }
+}
+
 impl NftWriterState {
     fn new(cfg: NftWriterConfig, feed_dirty: Arc<AtomicBool>, now: Instant) -> Self {
         let mut empty = Vec::new();
         let jails = build_writer_jails(cfg.jail_specs, &mut empty, now);
         let enable_feeds = !cfg.feeds.is_empty();
         let feed_manager = FeedManager::new(cfg.feeds, Arc::clone(&feed_dirty), cfg.log_format);
+        let signal_emitter = build_signal_emitter(cfg.signal_socket, cfg.log_format);
         Self {
             nft: cfg.nft,
             global_ignores: cfg.global_ignores,
@@ -446,6 +471,7 @@ impl NftWriterState {
             last_feeds: (Vec::new(), Vec::new()),
             ban_set_policy: cfg.ban_set_policy,
             log_format: cfg.log_format,
+            signal_emitter,
             jails,
             last_nft_recover: None,
             pending_bans: Vec::new(),
@@ -494,6 +520,7 @@ impl NftWriterState {
                 NftCommand::PruneEscalations(now) => {
                     self.prune(now);
                     self.reload_and_apply_feeds(false);
+                    self.emit_status_snapshot();
                 }
                 NftCommand::ReloadFeeds { force } => self.reload_and_apply_feeds(force),
                 NftCommand::RefreshIgnores { ignores, ack } => {
@@ -615,6 +642,11 @@ impl NftWriterState {
         }
         self.ban_set_policy = req.ban_set_policy;
         self.log_format = req.log_format;
+        let socket_changed = self.signal_emitter.as_ref().map(SignalEmitter::target_path)
+            != req.signal_socket.as_deref();
+        if socket_changed {
+            self.signal_emitter = build_signal_emitter(req.signal_socket, req.log_format);
+        }
         self.jails = build_writer_jails(req.new_jails, &mut self.jails, req.now);
         self.recent_bans.clear();
         if table_recreated {
@@ -623,7 +655,28 @@ impl NftWriterState {
             self.active_bans.prune(req.now);
         }
         self.reload_and_apply_feeds(true);
+        self.emit_status_snapshot();
         Ok(())
+    }
+
+    fn emit_status_snapshot(&self) {
+        let Some(ref emitter) = self.signal_emitter else {
+            return;
+        };
+        let ts_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = emitter.try_send(&IpcEvent::StatusSnapshot {
+            v: IPC_PROTOCOL_VERSION,
+            ts_unix,
+            table: self.nft.table_name().to_string(),
+            active_bans: self.active_bans.len(),
+            feed_v4_cidrs: self.last_feeds.0.len(),
+            feed_v6_cidrs: self.last_feeds.1.len(),
+            jails_count: self.jails.len(),
+            feeds_count: self.feed_manager.len(),
+        });
     }
 
     /// Layer 2: Promote IPv6 `/48` (or opt-in IPv4 `/24`) prefixes when enough distinct active +
@@ -1021,6 +1074,28 @@ impl NftWriterState {
             self.active_bans
                 .record(pb.key, until, pb.now, self.ban_set_policy.max_active_bans);
         }
+        if let Some(ref emitter) = self.signal_emitter {
+            let ts_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let family = if matches!(pb.key, IpKey::V4(_) | IpKey::V4Prefix24(_)) {
+                "ipv4"
+            } else {
+                "ipv6"
+            };
+            let coalesced = matches!(pb.key, IpKey::V4Prefix24(_) | IpKey::V6Prefix48(_));
+            let _ = emitter.try_send(&IpcEvent::Ban {
+                v: IPC_PROTOCOL_VERSION,
+                ts_unix,
+                jail: pb.jail_name.to_string(),
+                target: pb.key.display_cidr(),
+                family: family.to_string(),
+                timeout_secs: ban_time.as_secs(),
+                strike,
+                coalesced,
+            });
+        }
         match self.log_format {
             LogFormat::Text => {
                 if strike > 1 {
@@ -1084,6 +1159,7 @@ mod tests {
                 feeds: Vec::new(),
                 ban_set_policy: cfg.ban_set_policy,
                 log_format: LogFormat::Text,
+                signal_socket: None,
                 jail_specs: rt.writer_jails,
             },
             Arc::new(AtomicBool::new(false)),
@@ -1457,6 +1533,93 @@ fail_regexes = ['from <HOST>$']
                 .active_bans
                 .bans
                 .contains_key(&IpKey::V4(std::net::Ipv4Addr::new(203, 0, 113, n))));
+        }
+    }
+
+    #[test]
+    fn emits_ban_and_status_ipc_events_non_blockingly_over_unix_datagram() {
+        use spritz_proto::ipc::SignalListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("signals.sock");
+        let listener = SignalListener::bind(sock_path.clone(), 0o660).unwrap();
+
+        let t0 = Instant::now();
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+[global]
+ban_time = "120s"
+signal_socket = "{}"
+
+[jails.sshd]
+log_path = "/tmp/sshd.log"
+fail_regexes = ['from <HOST>$']
+"#,
+            sock_path.display()
+        ))
+        .unwrap();
+        let rt = compile_jails_and_sources(&cfg).unwrap();
+        let mut writer = NftWriterState::new(
+            NftWriterConfig {
+                nft: NftClient::new("/usr/sbin/nft", "spritz", true).unwrap(),
+                global_ignores: IgnoreList::from_strings(&[], true).unwrap(),
+                ignore_interfaces: Vec::new(),
+                feeds: Vec::new(),
+                ban_set_policy: cfg.ban_set_policy,
+                log_format: LogFormat::Text,
+                signal_socket: cfg.signal_socket.clone(),
+                jail_specs: rt.writer_jails,
+            },
+            Arc::new(AtomicBool::new(false)),
+            t0,
+        );
+
+        let ip = IpKey::V4("198.51.100.88".parse().unwrap());
+        writer.apply_ban_triggers(&[BanTrigger {
+            key: ip,
+            jail_idx: 0,
+            now: t0,
+        }]);
+        writer.emit_status_snapshot();
+
+        match listener.recv_event().unwrap().unwrap() {
+            IpcEvent::Ban {
+                v,
+                jail,
+                target,
+                family,
+                timeout_secs,
+                strike,
+                coalesced,
+                ..
+            } => {
+                assert_eq!(v, IPC_PROTOCOL_VERSION);
+                assert_eq!(jail, "sshd");
+                assert_eq!(target, "198.51.100.88");
+                assert_eq!(family, "ipv4");
+                assert_eq!(timeout_secs, 120);
+                assert_eq!(strike, 1);
+                assert!(!coalesced);
+            }
+            other => panic!("expected Ban IPC event, got {other:?}"),
+        }
+
+        match listener.recv_event().unwrap().unwrap() {
+            IpcEvent::StatusSnapshot {
+                v,
+                table,
+                active_bans,
+                jails_count,
+                feeds_count,
+                ..
+            } => {
+                assert_eq!(v, IPC_PROTOCOL_VERSION);
+                assert_eq!(table, "spritz");
+                assert_eq!(active_bans, 1);
+                assert_eq!(jails_count, 1);
+                assert_eq!(feeds_count, 0);
+            }
+            other => panic!("expected StatusSnapshot IPC event, got {other:?}"),
         }
     }
 }

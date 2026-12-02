@@ -5,7 +5,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use serde::Deserialize;
 use spritz_proto::feed::{
-    parse_ed25519_public_key, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
+    parse_ed25519_public_keys, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
@@ -42,6 +42,7 @@ struct RawGlobal {
     default_interval: Option<String>,
     ca_cert: Option<PathBuf>,
     log_format: Option<LogFormat>,
+    signal_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +53,8 @@ struct RawFeedSource {
     url: String,
     signature_url: Option<String>,
     public_key: Option<String>,
+    #[serde(default)]
+    public_keys: Vec<String>,
     feed_id: Option<String>,
     interval: Option<String>,
     filename: Option<String>,
@@ -83,6 +86,7 @@ pub struct CloudConfig {
     pub request_timeout: Duration,
     pub ca_cert: Option<PathBuf>,
     pub log_format: LogFormat,
+    pub signal_socket: Option<PathBuf>,
     pub feeds: Vec<FeedSourceConfig>,
 }
 
@@ -137,6 +141,15 @@ impl CloudConfig {
             None => Duration::from_secs(DEFAULT_SYNC_INTERVAL_SECS),
         };
         let log_format = parsed.global.log_format.unwrap_or_default();
+        let signal_socket = match parsed.global.signal_socket {
+            Some(p) => {
+                if p.as_os_str().is_empty() {
+                    return Err("global.signal_socket cannot be empty".into());
+                }
+                Some(p)
+            }
+            None => None,
+        };
 
         let mut feeds = Vec::new();
         for (name, raw) in parsed.feeds {
@@ -148,20 +161,28 @@ impl CloudConfig {
             if let Some(ref sig_url) = raw.signature_url {
                 validate_https_url(sig_url, &format!("feeds.{name}.signature_url"))?;
             }
-            if raw.public_key.is_some() && raw.signature_url.is_none() {
+            if raw.public_key.is_some() && !raw.public_keys.is_empty() {
                 return Err(format!(
-                    "feeds.{name}: 'public_key' requires 'signature_url'"
+                    "feeds.{name}: specify either 'public_key' or 'public_keys', not both"
                 ));
             }
-            let public_key_hex = match raw.public_key {
-                Some(pk) => {
-                    let trimmed = pk.trim().to_string();
-                    parse_ed25519_public_key(&trimmed)
-                        .map_err(|e| format!("feeds.{name}.public_key: {e}"))?;
-                    Some(trimmed)
-                }
-                None => None,
+            let raw_keys: Vec<String> = if let Some(pk) = raw.public_key {
+                vec![pk.trim().to_ascii_lowercase()]
+            } else {
+                raw.public_keys
+                    .into_iter()
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .collect()
             };
+            if !raw_keys.is_empty() && raw.signature_url.is_none() {
+                return Err(format!(
+                    "feeds.{name}: 'public_key'/'public_keys' requires 'signature_url'"
+                ));
+            }
+            if !raw_keys.is_empty() {
+                parse_ed25519_public_keys(&raw_keys)
+                    .map_err(|e| format!("feeds.{name}.public_keys: {e}"))?;
+            }
             let feed_id = raw.feed_id.unwrap_or_else(|| name.clone());
             validate_feed_id(&feed_id).map_err(|e| format!("feeds.{name}.feed_id: {e}"))?;
 
@@ -212,7 +233,7 @@ impl CloudConfig {
                     max_entries,
                     max_file_bytes,
                     max_age: None,
-                    public_key_hex,
+                    public_keys_hex: raw_keys,
                 },
                 bearer_token: raw.bearer_token,
             });
@@ -223,6 +244,7 @@ impl CloudConfig {
             request_timeout,
             ca_cert,
             log_format,
+            signal_socket,
             feeds,
         })
     }

@@ -15,6 +15,9 @@ request_timeout = "30s"
 default_interval = "6h"
 # Daemon log output format on stderr: "text" (default) or "json" (NDJSON):
 # log_format = "text"
+# Optional local AF_UNIX SOCK_DGRAM listener socket for receiving ban signals and periodic
+# status snapshots emitted by offline `spritz` core (mode 0620, group `spritz` write-only):
+# signal_socket = "/run/spritz/signals.sock"
 # Optional custom PEM CA bundle for internal enterprise HTTPS mirrors:
 # ca_cert = "/etc/spritz/internal-ca.pem"
 
@@ -27,11 +30,14 @@ min_v4_prefix = 8
 max_entries = 100000
 
 # Example: Signed Spritz Community / Pro Feed (Ed25519 verified inside BOTH spritz-cloud and spritz core)
+# Generate keys and sign feeds with `spritz-cloud keygen`, `spritz-cloud sign`, and `spritz-cloud verify`.
 # [feeds.spritz-community]
 # enabled = false
 # url = "https://feeds.example.com/community.list"
 # signature_url = "https://feeds.example.com/community.list.sig"
 # public_key = "<64-char-hex-ed25519-public-key>"
+# # Or specify multiple trusted keys during zero-downtime key rotation (mutually exclusive with public_key):
+# # public_keys = ["<old-64-char-hex-key>", "<new-64-char-hex-key>"]
 # feed_id = "spritz-community"  # optional; defaults to the section name
 # bearer_token = "<optional-api-token>"
 # interval = "1h"

@@ -1103,11 +1103,16 @@ threading.Thread(target=serve_udp, daemon=True).start()
 threading.Event().wait()
 " >/tmp/feed-e2e/responders.log 2>&1 &
 
+  mkdir -p /run/spritz
+  chown spritz-cloud:spritz /run/spritz
+  chmod 0750 /run/spritz
+
   cat > /etc/spritz/cloud.toml << EOF
 [global]
 output_dir = "/var/lib/spritz/feeds"
 request_timeout = "5s"
 ca_cert = "/tmp/feed-e2e/tls/ca.pem"
+signal_socket = "/run/spritz/signals.sock"
 
 [feeds.signed-drop]
 url = "https://${SELF_IP}:18443/signed-drop.list"
@@ -1127,6 +1132,7 @@ ban_time = "30s"
 max_retries = 1
 ignore_defaults = true
 ignore_self = true
+signal_socket = "/run/spritz/signals.sock"
 
 [jails.dummy]
 log_path = "/tmp/feed-e2e/auth.log"
@@ -1143,6 +1149,7 @@ EOF
   setpriv --reuid=spritz-cloud --regid=spritz --init-groups --inh-caps=-all --bounding-set=-all \
     /usr/local/bin/spritz-cloud run -c /etc/spritz/cloud.toml >/tmp/feed-e2e/cloud.log 2>&1 &
   echo $! > /tmp/feed-e2e/cloud.pid
+  sleep 0.3
 
   # Start `spritz run`
   /usr/local/bin/spritz run -c /tmp/feed-e2e/spritz.toml >/tmp/feed-e2e/spritz.log 2>&1 &
@@ -1323,6 +1330,26 @@ while time.monotonic() < deadline:
     time.sleep(0.15)
 else:
     raise AssertionError(f"stale feed past max_age did not fail open: {st}")
+
+# 9. Verify live AF_UNIX SOCK_DGRAM IPC ban & status snapshot delivery to zero-cap spritz-cloud
+sock_mode = dexec("stat", "-c", "%a", "/run/spritz/signals.sock").stdout.strip()
+assert sock_mode == "620", f"expected signal_socket mode 620, got {sock_mode}"
+cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
+assert "IPC BAN jail=dummy target=198.51.100.77" in cloud_log, f"missing IPC BAN in cloud.log: {cloud_log}"
+assert "IPC STATUS table=spritz_feeds" in cloud_log, f"missing IPC STATUS in cloud.log: {cloud_log}"
+
+# 10. Verify `spritz-cloud keygen`, `sign`, and multi-key `verify` CLI workflow end-to-end
+r1 = dexec("/usr/local/bin/spritz-cloud", "keygen", "--out", "/tmp/feed-e2e/rot1.seed")
+assert r1.returncode == 0, r1.stderr
+pk1 = [l.split()[-1] for l in r1.stdout.splitlines() if l.startswith("public_key:")][0]
+r2 = dexec("/usr/local/bin/spritz-cloud", "keygen", "--out", "/tmp/feed-e2e/rot2.seed")
+assert r2.returncode == 0, r2.stderr
+pk2 = [l.split()[-1] for l in r2.stdout.splitlines() if l.startswith("public_key:")][0]
+assert dexec("bash", "-c", 'printf "198.51.100.0/24\n2001:db8:cafe::/48\n" > /tmp/feed-e2e/cli.list').returncode == 0
+rs = dexec("/usr/local/bin/spritz-cloud", "sign", "--key", "/tmp/feed-e2e/rot2.seed", "--feed-id", "cli-test", "--serial", "7", "--expires-in", "24h", "/tmp/feed-e2e/cli.list")
+assert rs.returncode == 0, rs.stderr
+rv = dexec("/usr/local/bin/spritz-cloud", "verify", "--public-key", pk1, "--public-key", pk2, "--feed-id", "cli-test", "--min-serial", "7", "/tmp/feed-e2e/cli.list")
+assert rv.returncode == 0 and "Feed signature OK" in rv.stdout, f"verify failed: {rv.stdout} {rv.stderr}"
 PY
 
 docker rm -f "${FEED_CONTAINER}" >/dev/null 2>&1 || true

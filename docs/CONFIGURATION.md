@@ -34,6 +34,7 @@ All durations use human-readable syntax (`30s`, `10m`, `1h`, `24h`, `7d`) and mu
 | `ban_pressure_min_time` | duration | `"5m"` | Floor TTL for first-strike bans under flood pressure (`>= 1s`). |
 | `max_active_bans` | integer | `65536` | Hard fail-closed ceiling on active kernel ban entries (`0` disables; if both non-zero, must be `>= ban_pressure_watermark`). Evicts soonest-to-expire entries atomically so new attackers are always banned. |
 | `log_format` | `"text"` \| `"json"` | `"text"` | Daemon log output format on `stderr` (overridable via `spritz run --log-format`). |
+| `signal_socket` | path | omitted (disabled) | Optional local `AF_UNIX` `SOCK_DGRAM` path (e.g. `"/run/spritz/signals.sock"`) for non-blocking, fire-and-forget emission of committed ban signals and periodic status snapshots to zero-capability `spritz-cloud`. |
 | `ignore_defaults` | bool | `true` | Automatically protects `127.0.0.0/8`, `169.254.0.0/16` (IPv4 link-local / cloud IMDS), `::1/128`, and `fe80::/10` in both userspace and kernel `return` rules. |
 | `ignore_self` | bool | `true` | Auto-discovers this host's local interface IPs via `/proc/net/*` and protects them in userspace and kernel ignore sets. |
 | `ignore_self_refresh` | duration | omitted (disabled) | Optional periodic re-scan interval for `ignore_self` (useful for DHCP, WireGuard, or Tailscale hosts). Zero overhead when omitted. |
@@ -198,10 +199,19 @@ Emits one NDJSON object per line to `stderr` with UTC RFC 3339 `ts`, `level`, `e
 | `max_entries` | `100000` | Maximum parsed entries per feed. |
 | `max_file_bytes` | `8388608` | Maximum feed file size in bytes (8 MiB, enforced with `O_NONBLOCK` regular-file check). |
 | `max_age` | *(none)* | Optional staleness TTL (e.g. `"48h"`); expired feeds fail open cleanly. |
-| `public_key` | *(none)* | Optional 64-char hex Ed25519 public key. When set, requires a valid, unexpired detached `<path>.sig` signature verified inside `spritz` core, cryptographically bound to `feed_id` and monotonic `serial` (anti-rollback). |
+| `public_key` | *(none)* | Optional 64-char hex Ed25519 public key. When set, requires a valid, unexpired detached `<path>.sig` signature verified inside `spritz` core, cryptographically bound to `feed_id`, optional `key_id`, and monotonic `serial` (anti-rollback). Mutually exclusive with `public_keys`. |
+| `public_keys` | `[]` | Optional list of up to 8 trusted 64-char hex Ed25519 public keys enabling zero-downtime key rotation (`[old_key, new_key]`), with O(1) authenticated `key_id` selection and anti-rollback serial carry-over across `SIGHUP`. Mutually exclusive with `public_key`. |
 | `feed_id` | `<section name>` | Optional expected feed identifier bound into the Ed25519 `.sig` envelope (`feed:` field) to prevent cross-feed substitution under a shared signing key. |
 
-To automatically sync public or signed HTTPS feeds with strict privilege separation, install the optional zero-capability companion **`spritz-cloud`** (`/etc/spritz/cloud.toml`, mode `0600` owned by `spritz-cloud:root`; see [`cloud.toml.example`](../cloud.toml.example)). The `spritz-cloud` Debian package automatically provisions the `spritz-cloud` user, `spritz` group, `/var/lib/spritz/feeds` (`0750 spritz-cloud:spritz`), and a systemd drop-in (`/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf` from [`contrib/spritz-cloud-dropin.conf`](../contrib/spritz-cloud-dropin.conf)) granting `spritz.service` read-only `SupplementaryGroups=spritz` access; static-binary installs should install that drop-in manually under `/etc/systemd/system/spritz.service.d/`. `spritz-cloud` strictly enforces HTTPS-only (plain `http://` URLs and HTTPS-to-HTTP redirect downgrades are never allowed), blocks SSRF connections to loopback/link-local/cloud-metadata ranges (supporting optional `global.ca_cert` for internal enterprise HTTPS mirrors), pre-validates syntax/prefix floors/signatures/serials (seeding anti-rollback serials from existing verified on-disk `.sig` files across restarts), and writes atomically into `/var/lib/spritz/feeds/`, where `spritz` reloads them live via inotify.
+Self-hosters and publishers can generate keys, validate & sign feeds, and verify `.sig` envelopes offline with `spritz-cloud`:
+
+```bash
+spritz-cloud keygen --out /root/feed-signing.seed
+spritz-cloud sign --key /root/feed-signing.seed --feed-id my-feed --serial 1 --expires-in 48h my-feed.list
+spritz-cloud verify --public-key <hex> --feed-id my-feed --min-serial 1 my-feed.list
+```
+
+To automatically sync public or signed HTTPS feeds (and optionally receive local `AF_UNIX` ban & status events over `signal_socket = "/run/spritz/signals.sock"`) with strict privilege separation, install the optional zero-capability companion **`spritz-cloud`** (`/etc/spritz/cloud.toml`, mode `0600` owned by `spritz-cloud:root`; see [`cloud.toml.example`](../cloud.toml.example)). The `spritz-cloud` Debian package automatically provisions the `spritz-cloud` user, `spritz` group, `/var/lib/spritz/feeds` (`0750 spritz-cloud:spritz`), `/run/spritz` (`RuntimeDirectory=spritz`, mode `0750`), and a systemd drop-in (`/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf` from [`contrib/spritz-cloud-dropin.conf`](../contrib/spritz-cloud-dropin.conf)) granting `spritz.service` `SupplementaryGroups=spritz` and `ReadWritePaths=-/run/spritz`; static-binary installs should install that drop-in manually under `/etc/systemd/system/spritz.service.d/`. `spritz-cloud` strictly enforces HTTPS-only (plain `http://` URLs and HTTPS-to-HTTP redirect downgrades are never allowed), blocks SSRF connections to loopback/link-local/cloud-metadata ranges (supporting optional `global.ca_cert` for internal enterprise HTTPS mirrors), pre-validates syntax/prefix floors/signatures/serials (seeding anti-rollback serials from existing verified on-disk `.sig` files across restarts), and writes atomically into `/var/lib/spritz/feeds/`, where `spritz` reloads them live via inotify.
 
 ---
 
