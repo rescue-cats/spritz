@@ -110,9 +110,9 @@ if [[ -n "${GPG_KEY_ID}" ]]; then
     PASS_FILE="$(mktemp)"
     chmod 600 "${PASS_FILE}"
     printf '%s' "${PASSPHRASE}" > "${PASS_FILE}"
-    GPG_SIGN_CMD="%{__gpg} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --passphrase-file ${PASS_FILE} -u '%{_gpg_name}' -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}"
+    GPG_EXTRA_ARGS="--batch --yes --pinentry-mode loopback --passphrase-file ${PASS_FILE}"
   else
-    GPG_SIGN_CMD="%{__gpg} --batch --yes --no-verbose --no-armor -u '%{_gpg_name}' -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}"
+    GPG_EXTRA_ARGS="--batch --yes"
   fi
 
   for arch in x86_64 aarch64; do
@@ -123,7 +123,8 @@ if [[ -n "${GPG_KEY_ID}" ]]; then
       rpmsign \
         --define "_gpg_name ${GPG_KEY_ID}" \
         --define "__gpg ${GPG_BIN}" \
-        --define "__gpg_sign_cmd ${GPG_SIGN_CMD}" \
+        --define "_gpg_digest_algo sha256" \
+        --define "_gpg_sign_cmd_extra_args ${GPG_EXTRA_ARGS}" \
         --addsign "${ARCH_RPMS[@]}" >/dev/null
     fi
   done
