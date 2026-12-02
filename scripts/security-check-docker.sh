@@ -246,19 +246,19 @@ def enc(P):
 
 SEED = bytes.fromhex("22" * 32)
 
-def sign_feed(body: bytes, expires_at: int):
+def sign_feed(body: bytes, feed_id: str, serial: int, expires_at: int):
     h = hashlib.sha512(SEED).digest()
     a = (int.from_bytes(h[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
     pk = enc(mul(B, a))
-    msg = f"spritz-feed-v1\nexpires_at:{expires_at}\n".encode() + body
+    msg = f"spritz-feed-v1\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n".encode() + body
     r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), "little") % l
     R = enc(mul(B, r))
     k = int.from_bytes(hashlib.sha512(R + pk + msg).digest(), "little") % l
     sig = R + ((r + k * a) % l).to_bytes(32, "little")
-    return pk.hex(), f"# spritz-feed-sig v1\nexpires_at: {expires_at}\nsig: {sig.hex()}\n"
+    return pk.hex(), f"# spritz-feed-sig v1\nfeed: {feed_id}\nserial: {serial}\nexpires_at: {expires_at}\nsig: {sig.hex()}\n"
 
-def write_signed(path: str, body: bytes, expires_at: int):
-    pk, sig = sign_feed(body, expires_at)
+def write_signed(path: str, body: bytes, feed_id: str, serial: int, expires_at: int):
+    pk, sig = sign_feed(body, feed_id, serial, expires_at)
     with open(path + ".sig", "w") as f:
         f.write(sig)
     with open(path, "wb") as f:
@@ -276,22 +276,26 @@ good_path = "/tmp/sec-feed/feeds/good.list"
 poison_path = "/tmp/sec-feed/feeds/poison.list"
 tampered_path = "/tmp/sec-feed/feeds/tampered.list"
 expired_path = "/tmp/sec-feed/feeds/expired.list"
+swapped_path = "/tmp/sec-feed/feeds/swapped.list"
 fifo_path = "/tmp/sec-feed/feeds/evil.fifo"
 
 os.mkfifo(fifo_path, 0o600)
 
-pk = write_signed(good_path, f"198.51.100.0/24\n{self_ip}/32\n127.0.0.1\n".encode(), now + 3600)
-write_signed(poison_path, b"0.0.0.0/0\n", now + 3600)
-write_signed(tampered_path, b"203.0.113.1/32\n", now + 3600)
+pk = write_signed(good_path, f"198.51.100.0/24\n{self_ip}/32\n127.0.0.1\n".encode(), "good", 10, now + 3600)
+write_signed(poison_path, b"0.0.0.0/0\n", "poison", 10, now + 3600)
+write_signed(tampered_path, b"203.0.113.1/32\n", "tampered", 10, now + 3600)
 with open(tampered_path, "ab") as f:
     f.write(b"198.18.88.88/32\n")
-write_signed(expired_path, b"203.0.113.2/32\n", now - 10)
+write_signed(expired_path, b"203.0.113.2/32\n", "expired", 10, now - 10)
+write_signed(swapped_path, b"203.0.113.3/32\n", "good", 11, now + 3600)
 
-# Verify zero-cap spritz-cloud check works with CapEff=0
+# Verify zero-cap spritz-cloud check works with CapEff=0 and strictly rejects plain http://
 subprocess.check_call(["groupadd", "--system", "spritz"])
 subprocess.check_call(["useradd", "--system", "--gid", "spritz", "--no-create-home", "spritz-cloud"])
 with open("/tmp/sec-feed/cloud.toml", "w") as f:
     f.write('[global]\noutput_dir = "/tmp/sec-feed/feeds"\n')
+with open("/tmp/sec-feed/cloud-http.toml", "w") as f:
+    f.write('[feeds.bad]\nurl = "http://example.invalid/drop.list"\n')
 zero_cap_proc = subprocess.run(
     [
         "setpriv", "--reuid=spritz-cloud", "--regid=spritz", "--init-groups",
@@ -301,7 +305,15 @@ zero_cap_proc = subprocess.run(
     ],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 )
-zero_cap_ok = zero_cap_proc.returncode == 0 and "0000000000000000" in zero_cap_proc.stdout
+http_reject_proc = subprocess.run(
+    ["/usr/local/bin/spritz-cloud", "check", "-c", "/tmp/sec-feed/cloud-http.toml"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+zero_cap_ok = (
+    zero_cap_proc.returncode == 0
+    and "0000000000000000" in zero_cap_proc.stdout
+    and http_reject_proc.returncode != 0
+)
 
 # Start local TCP listener on self_ip:2298 to prove self-IP survives even when listed in valid signed feed
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -341,6 +353,10 @@ public_key = "{pk}"
 path = "{expired_path}"
 public_key = "{pk}"
 
+[feeds.swapped]
+path = "{swapped_path}"
+public_key = "{pk}"
+
 [feeds.fifo]
 path = "{fifo_path}"
 """)
@@ -366,6 +382,7 @@ try:
     blocked_poison = "0.0.0.0/0" not in feed_set
     blocked_tampered = "198.18.88.88" not in feed_set and "203.0.113.1" not in feed_set
     blocked_expired = "203.0.113.2" not in feed_set
+    blocked_swapped = "203.0.113.3" not in feed_set
     stripped_loopback = "127.0.0.1" not in feed_set
     daemon_alive = daemon.poll() is None
 
@@ -391,6 +408,7 @@ all_ok = (
     and blocked_poison
     and blocked_tampered
     and blocked_expired
+    and blocked_swapped
     and stripped_loopback
     and self_survived
 )
@@ -403,12 +421,13 @@ print(json.dumps({
     "blocked_poison_slash0": blocked_poison,
     "blocked_tampered_sig": blocked_tampered,
     "blocked_expired_sig": blocked_expired,
+    "blocked_cross_feed_swap": blocked_swapped,
     "stripped_loopback": stripped_loopback,
     "self_ip_survived": self_survived,
     "detail": (
-        f"Zero-cap spritz-cloud verified (CapEff=0); loaded valid signed feed, rejected signed 0.0.0.0/0, tampered Ed25519, expired sig, and FIFO without hanging; self-IP {self_ip} survived via @ignore_v4"
+        f"Zero-cap spritz-cloud verified (CapEff=0, strict HTTPS-only); loaded valid signed feed, rejected signed 0.0.0.0/0, tampered Ed25519, cross-feed swap, expired sig, and FIFO without hanging; self-IP {self_ip} survived via @ignore_v4"
         if all_ok
-        else f"FEED GUARDRAIL FAILURE: zero_cap={zero_cap_ok} alive={daemon_alive} good={loaded_good} poison={blocked_poison} tamper={blocked_tampered} expired={blocked_expired} loopback={stripped_loopback} self={self_survived}"
+        else f"FEED GUARDRAIL FAILURE: zero_cap={zero_cap_ok} alive={daemon_alive} good={loaded_good} poison={blocked_poison} tamper={blocked_tampered} expired={blocked_expired} swapped={blocked_swapped} loopback={stripped_loopback} self={self_survived}"
     ),
 }, indent=2))
 PY

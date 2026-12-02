@@ -41,6 +41,14 @@ pub enum FeedError {
         expires_at: u64,
         now_unix: u64,
     },
+    FeedIdMismatch {
+        expected: String,
+        actual: String,
+    },
+    RollbackDetected {
+        serial: u64,
+        last_serial: u64,
+    },
     PrefixTooBroad {
         line: usize,
         cidr: String,
@@ -85,6 +93,17 @@ impl fmt::Display for FeedError {
                 f,
                 "feed signature expired (expires_at={expires_at} <= now={now_unix})"
             ),
+            Self::FeedIdMismatch { expected, actual } => write!(
+                f,
+                "feed signature feed_id mismatch (expected '{expected}', got '{actual}')"
+            ),
+            Self::RollbackDetected {
+                serial,
+                last_serial,
+            } => write!(
+                f,
+                "feed signature rollback detected (serial {serial} < last seen {last_serial})"
+            ),
             Self::PrefixTooBroad {
                 line,
                 cidr,
@@ -114,6 +133,7 @@ impl From<FeedError> for String {
 
 #[derive(Debug, Clone)]
 pub struct FeedPolicy {
+    pub feed_id: Option<String>,
     pub min_v4_prefix: u8,
     pub min_v6_prefix: u8,
     pub max_entries: usize,
@@ -125,6 +145,7 @@ pub struct FeedPolicy {
 impl Default for FeedPolicy {
     fn default() -> Self {
         Self {
+            feed_id: None,
             min_v4_prefix: DEFAULT_MIN_V4_PREFIX,
             min_v6_prefix: DEFAULT_MIN_V6_PREFIX,
             max_entries: DEFAULT_MAX_FEED_ENTRIES,
@@ -135,13 +156,38 @@ impl Default for FeedPolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSignature {
+    pub feed_id: String,
+    pub serial: u64,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedFeed {
     pub v4: Vec<Ipv4Net>,
     pub v6: Vec<Ipv6Net>,
     pub raw_entries: usize,
     pub skipped_special: usize,
+    pub signature_serial: Option<u64>,
     pub signature_expires_at: Option<u64>,
+}
+
+/// Validate a feed identifier used to bind Ed25519 signatures to a specific feed.
+pub fn validate_feed_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || id.starts_with('.')
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "invalid feed_id '{id}' (must be 1..=64 ASCII letters, digits, '.', '-', or '_')"
+        ));
+    }
+    Ok(())
 }
 
 /// Companion detached signature path for a feed file (e.g. `/var/lib/spritz/feeds/drop.list.sig`).
@@ -158,25 +204,42 @@ pub fn parse_ed25519_public_key(hex_str: &str) -> Result<PublicKey, String> {
     PublicKey::from_slice(&bytes).map_err(|e| format!("invalid Ed25519 public key: {e}"))
 }
 
-/// Sign feed bytes with an Ed25519 secret key and `expires_at` (UTC Unix timestamp seconds),
-/// returning a detached `.sig` envelope suitable for `verify_feed_signature`.
-pub fn sign_feed(feed_bytes: &[u8], expires_at: u64, secret_key: &SecretKey) -> String {
-    let msg = build_signed_payload(feed_bytes, expires_at);
+/// Sign feed bytes with an Ed25519 secret key, binding `feed_id`, monotonic `serial`,
+/// and `expires_at` (UTC Unix timestamp seconds) into a detached `.sig` envelope.
+pub fn sign_feed(
+    feed_bytes: &[u8],
+    feed_id: &str,
+    serial: u64,
+    expires_at: u64,
+    secret_key: &SecretKey,
+) -> String {
+    assert!(
+        validate_feed_id(feed_id).is_ok(),
+        "sign_feed called with invalid feed_id '{feed_id}'"
+    );
+    let msg = build_signed_payload(feed_bytes, feed_id, serial, expires_at);
     let sig = secret_key.sign(msg, None);
     let sig_hex = encode_hex(sig.as_ref());
-    format!("# spritz-feed-sig v1\nexpires_at: {expires_at}\nsig: {sig_hex}\n")
+    format!(
+        "# spritz-feed-sig v1\nfeed: {feed_id}\nserial: {serial}\nexpires_at: {expires_at}\nsig: {sig_hex}\n"
+    )
 }
 
-/// Verify a detached `.sig` envelope against `feed_bytes`, `public_key_hex`, and `now_unix`.
-/// Returns the verified `expires_at` timestamp on success.
+/// Verify a detached `.sig` envelope against `feed_bytes`, `public_key_hex`, `expected_feed_id`,
+/// optional minimum monotonic `min_serial`, and `now_unix`.
 pub fn verify_feed_signature(
     feed_bytes: &[u8],
     sig_text: &str,
     public_key_hex: &str,
+    expected_feed_id: &str,
+    min_serial: Option<u64>,
     now_unix: u64,
-) -> Result<u64, FeedError> {
+) -> Result<VerifiedSignature, FeedError> {
     let pk = parse_ed25519_public_key(public_key_hex).map_err(FeedError::InvalidSignature)?;
+    validate_feed_id(expected_feed_id).map_err(FeedError::InvalidSignature)?;
 
+    let mut feed_id: Option<&str> = None;
+    let mut serial: Option<u64> = None;
     let mut expires_at: Option<u64> = None;
     let mut sig_hex: Option<&str> = None;
 
@@ -185,12 +248,38 @@ pub fn verify_feed_signature(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(val) = line.strip_prefix("expires_at:") {
+        if let Some(val) = line.strip_prefix("feed:") {
+            if feed_id.is_some() {
+                return Err(FeedError::InvalidSignature("duplicate 'feed' field".into()));
+            }
+            let trimmed = val.trim();
+            validate_feed_id(trimmed).map_err(FeedError::InvalidSignature)?;
+            feed_id = Some(trimmed);
+        } else if let Some(val) = line.strip_prefix("serial:") {
+            if serial.is_some() {
+                return Err(FeedError::InvalidSignature(
+                    "duplicate 'serial' field".into(),
+                ));
+            }
+            let parsed = val
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| FeedError::InvalidSignature("invalid 'serial' integer".to_string()))?;
+            serial = Some(parsed);
+        } else if let Some(val) = line.strip_prefix("expires_at:") {
+            if expires_at.is_some() {
+                return Err(FeedError::InvalidSignature(
+                    "duplicate 'expires_at' field".into(),
+                ));
+            }
             let parsed = val.trim().parse::<u64>().map_err(|_| {
                 FeedError::InvalidSignature("invalid 'expires_at' integer".to_string())
             })?;
             expires_at = Some(parsed);
         } else if let Some(val) = line.strip_prefix("sig:") {
+            if sig_hex.is_some() {
+                return Err(FeedError::InvalidSignature("duplicate 'sig' field".into()));
+            }
             sig_hex = Some(val.trim());
         } else {
             return Err(FeedError::InvalidSignature(format!(
@@ -199,6 +288,10 @@ pub fn verify_feed_signature(
         }
     }
 
+    let feed_id =
+        feed_id.ok_or_else(|| FeedError::InvalidSignature("missing 'feed' field".into()))?;
+    let serial =
+        serial.ok_or_else(|| FeedError::InvalidSignature("missing 'serial' field".into()))?;
     let expires_at = expires_at
         .ok_or_else(|| FeedError::InvalidSignature("missing 'expires_at' field".into()))?;
     let sig_hex =
@@ -209,9 +302,16 @@ pub fn verify_feed_signature(
     let sig = Signature::from_slice(&sig_bytes)
         .map_err(|e| FeedError::InvalidSignature(format!("invalid Ed25519 signature: {e}")))?;
 
-    let payload = build_signed_payload(feed_bytes, expires_at);
+    let payload = build_signed_payload(feed_bytes, feed_id, serial, expires_at);
     pk.verify(payload, &sig)
         .map_err(|_| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?;
+
+    if feed_id != expected_feed_id {
+        return Err(FeedError::FeedIdMismatch {
+            expected: expected_feed_id.to_string(),
+            actual: feed_id.to_string(),
+        });
+    }
 
     if now_unix >= expires_at {
         return Err(FeedError::SignatureExpired {
@@ -220,7 +320,20 @@ pub fn verify_feed_signature(
         });
     }
 
-    Ok(expires_at)
+    if let Some(last_serial) = min_serial {
+        if serial < last_serial {
+            return Err(FeedError::RollbackDetected {
+                serial,
+                last_serial,
+            });
+        }
+    }
+
+    Ok(VerifiedSignature {
+        feed_id: feed_id.to_string(),
+        serial,
+        expires_at,
+    })
 }
 
 /// Safely read a regular feed file from disk (O_NONBLOCK + fstat regular-file check + size cap),
@@ -228,6 +341,17 @@ pub fn verify_feed_signature(
 pub fn load_feed_file(
     path: &Path,
     policy: &FeedPolicy,
+    now: SystemTime,
+) -> Result<ParsedFeed, FeedError> {
+    load_feed_file_with_min_serial(path, policy, None, now)
+}
+
+/// Same as `load_feed_file`, additionally rejecting any signed feed whose `serial` is lower
+/// than `min_serial` (anti-rollback replay protection).
+pub fn load_feed_file_with_min_serial(
+    path: &Path,
+    policy: &FeedPolicy,
+    min_serial: Option<u64>,
     now: SystemTime,
 ) -> Result<ParsedFeed, FeedError> {
     let (bytes, mtime) = read_regular_file_bounded(path, policy.max_file_bytes)?;
@@ -247,7 +371,10 @@ pub fn load_feed_file(
 
     let now_unix = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
-    let signature_expires_at = if let Some(ref pk_hex) = policy.public_key_hex {
+    let verified_sig = if let Some(ref pk_hex) = policy.public_key_hex {
+        let expected_feed_id = policy.feed_id.as_deref().ok_or_else(|| {
+            FeedError::InvalidSignature("missing expected feed_id in feed policy".into())
+        })?;
         let sig_path = signature_path_for(path);
         let (sig_bytes, _) =
             read_regular_file_bounded(&sig_path, MAX_SIG_FILE_BYTES).map_err(|e| {
@@ -255,7 +382,14 @@ pub fn load_feed_file(
             })?;
         let sig_text = std::str::from_utf8(&sig_bytes)
             .map_err(|_| FeedError::InvalidSignature("signature file is not valid UTF-8".into()))?;
-        Some(verify_feed_signature(&bytes, sig_text, pk_hex, now_unix)?)
+        Some(verify_feed_signature(
+            &bytes,
+            sig_text,
+            pk_hex,
+            expected_feed_id,
+            min_serial,
+            now_unix,
+        )?)
     } else {
         None
     };
@@ -263,7 +397,10 @@ pub fn load_feed_file(
     let content = std::str::from_utf8(&bytes)
         .map_err(|e| FeedError::Io(format!("feed '{}' is not valid UTF-8: {e}", path.display())))?;
     let mut parsed = parse_feed_str(content, policy)?;
-    parsed.signature_expires_at = signature_expires_at;
+    if let Some(sig) = verified_sig {
+        parsed.signature_serial = Some(sig.serial);
+        parsed.signature_expires_at = Some(sig.expires_at);
+    }
     Ok(parsed)
 }
 
@@ -372,6 +509,7 @@ pub fn parse_feed_str(content: &str, policy: &FeedPolicy) -> Result<ParsedFeed, 
         v6: Ipv6Net::aggregate(&v6_raw),
         raw_entries,
         skipped_special,
+        signature_serial: None,
         signature_expires_at: None,
     })
 }
@@ -429,8 +567,9 @@ fn libc_o_nonblock() -> i32 {
     }
 }
 
-fn build_signed_payload(feed_bytes: &[u8], expires_at: u64) -> Vec<u8> {
-    let header = format!("{SIG_DOMAIN_PREFIX}\nexpires_at:{expires_at}\n");
+fn build_signed_payload(feed_bytes: &[u8], feed_id: &str, serial: u64, expires_at: u64) -> Vec<u8> {
+    let header =
+        format!("{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n");
     let mut out = Vec::with_capacity(header.len() + feed_bytes.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(feed_bytes);
@@ -628,26 +767,86 @@ fe80::/16 ; v6 link-local -> skipped
     }
 
     #[test]
-    fn verifies_ed25519_signatures_and_rejects_tamper_or_expiry() {
+    fn verifies_ed25519_signatures_and_rejects_tamper_expiry_cross_feed_and_rollback() {
         let kp = KeyPair::from_seed(Seed::new([0x42; 32]));
         let pk_hex = encode_hex(kp.pk.as_ref());
         let feed_bytes = b"198.51.100.0/24\n203.0.113.9\n";
-        let sig_text = sign_feed(feed_bytes, 2_000_000_000, &kp.sk);
+        let sig_text = sign_feed(feed_bytes, "community-drop", 42, 2_000_000_000, &kp.sk);
 
+        let verified = verify_feed_signature(
+            feed_bytes,
+            &sig_text,
+            &pk_hex,
+            "community-drop",
+            Some(42),
+            1_900_000_000,
+        )
+        .unwrap();
         assert_eq!(
-            verify_feed_signature(feed_bytes, &sig_text, &pk_hex, 1_900_000_000).unwrap(),
-            2_000_000_000
+            verified,
+            VerifiedSignature {
+                feed_id: "community-drop".into(),
+                serial: 42,
+                expires_at: 2_000_000_000,
+            }
         );
 
         // Tampered feed content fails
         assert!(matches!(
-            verify_feed_signature(b"198.51.100.0/24\n", &sig_text, &pk_hex, 1_900_000_000),
+            verify_feed_signature(
+                b"198.51.100.0/24\n",
+                &sig_text,
+                &pk_hex,
+                "community-drop",
+                None,
+                1_900_000_000
+            ),
             Err(FeedError::InvalidSignature(_))
+        ));
+
+        // Cross-feed substitution (valid signature for another feed_id under same key) fails
+        assert!(matches!(
+            verify_feed_signature(
+                feed_bytes,
+                &sig_text,
+                &pk_hex,
+                "different-feed",
+                None,
+                1_900_000_000
+            ),
+            Err(FeedError::FeedIdMismatch {
+                ref expected,
+                ref actual
+            }) if expected == "different-feed" && actual == "community-drop"
+        ));
+
+        // Rollback replay (valid unexpired signature with strictly lower serial) fails
+        let older_sig = sign_feed(feed_bytes, "community-drop", 41, 2_000_000_000, &kp.sk);
+        assert!(matches!(
+            verify_feed_signature(
+                feed_bytes,
+                &older_sig,
+                &pk_hex,
+                "community-drop",
+                Some(42),
+                1_900_000_000
+            ),
+            Err(FeedError::RollbackDetected {
+                serial: 41,
+                last_serial: 42
+            })
         ));
 
         // Expired signature fails
         assert!(matches!(
-            verify_feed_signature(feed_bytes, &sig_text, &pk_hex, 2_000_000_000),
+            verify_feed_signature(
+                feed_bytes,
+                &sig_text,
+                &pk_hex,
+                "community-drop",
+                None,
+                2_000_000_000
+            ),
             Err(FeedError::SignatureExpired { .. })
         ));
 
@@ -655,7 +854,14 @@ fe80::/16 ; v6 link-local -> skipped
         let other = KeyPair::from_seed(Seed::new([0x99; 32]));
         let other_pk = encode_hex(other.pk.as_ref());
         assert!(matches!(
-            verify_feed_signature(feed_bytes, &sig_text, &other_pk, 1_900_000_000),
+            verify_feed_signature(
+                feed_bytes,
+                &sig_text,
+                &other_pk,
+                "community-drop",
+                None,
+                1_900_000_000
+            ),
             Err(FeedError::InvalidSignature(_))
         ));
     }

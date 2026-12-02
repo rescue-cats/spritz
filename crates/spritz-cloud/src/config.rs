@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use spritz_proto::feed::{
-    parse_ed25519_public_key, FeedPolicy, DEFAULT_MAX_FEED_BYTES, DEFAULT_MAX_FEED_ENTRIES,
-    DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX, HARD_MIN_V6_PREFIX,
+    parse_ed25519_public_key, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
+    DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
+    HARD_MIN_V6_PREFIX,
 };
 
 pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
@@ -29,6 +30,7 @@ struct RawGlobal {
     output_dir: Option<PathBuf>,
     request_timeout: Option<String>,
     default_interval: Option<String>,
+    ca_cert: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,14 +41,13 @@ struct RawFeedSource {
     url: String,
     signature_url: Option<String>,
     public_key: Option<String>,
+    feed_id: Option<String>,
     interval: Option<String>,
     filename: Option<String>,
     min_v4_prefix: Option<u8>,
     min_v6_prefix: Option<u8>,
     max_entries: Option<usize>,
     max_file_bytes: Option<usize>,
-    #[serde(default)]
-    allow_insecure_http: bool,
     bearer_token: Option<String>,
 }
 
@@ -69,6 +70,7 @@ pub struct FeedSourceConfig {
 pub struct CloudConfig {
     pub output_dir: PathBuf,
     pub request_timeout: Duration,
+    pub ca_cert: Option<PathBuf>,
     pub feeds: Vec<FeedSourceConfig>,
 }
 
@@ -76,10 +78,16 @@ impl CloudConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read cloud config '{}': {e}", path.display()))?;
-        Self::from_toml_str(&raw)
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        Self::parse_toml_inner(&raw, base_dir)
     }
 
+    #[cfg(test)]
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
+        Self::parse_toml_inner(input, None)
+    }
+
+    fn parse_toml_inner(input: &str, base_dir: Option<&Path>) -> Result<Self, String> {
         let parsed: RawCloudConfig =
             toml::from_str(input).map_err(|e| format!("failed to parse cloud TOML config: {e}"))?;
 
@@ -90,6 +98,24 @@ impl CloudConfig {
         if output_dir.as_os_str().is_empty() {
             return Err("global.output_dir cannot be empty".into());
         }
+
+        let ca_cert = match parsed.global.ca_cert {
+            Some(p) => {
+                if p.as_os_str().is_empty() {
+                    return Err("global.ca_cert cannot be empty".into());
+                }
+                let resolved = if p.is_relative() {
+                    match base_dir {
+                        Some(base) => base.join(p),
+                        None => p,
+                    }
+                } else {
+                    p
+                };
+                Some(resolved)
+            }
+            None => None,
+        };
 
         let request_timeout = match parsed.global.request_timeout.as_deref() {
             Some(s) => parse_duration_nonzero(s, "global.request_timeout")?,
@@ -106,17 +132,9 @@ impl CloudConfig {
                 continue;
             }
             validate_safe_name(&name, "feed name")?;
-            validate_url(
-                &raw.url,
-                raw.allow_insecure_http,
-                &format!("feeds.{name}.url"),
-            )?;
+            validate_https_url(&raw.url, &format!("feeds.{name}.url"))?;
             if let Some(ref sig_url) = raw.signature_url {
-                validate_url(
-                    sig_url,
-                    raw.allow_insecure_http,
-                    &format!("feeds.{name}.signature_url"),
-                )?;
+                validate_https_url(sig_url, &format!("feeds.{name}.signature_url"))?;
             }
             if raw.public_key.is_some() && raw.signature_url.is_none() {
                 return Err(format!(
@@ -132,6 +150,8 @@ impl CloudConfig {
                 }
                 None => None,
             };
+            let feed_id = raw.feed_id.unwrap_or_else(|| name.clone());
+            validate_feed_id(&feed_id).map_err(|e| format!("feeds.{name}.feed_id: {e}"))?;
 
             let interval = match raw.interval.as_deref() {
                 Some(s) => parse_duration_nonzero(s, &format!("feeds.{name}.interval"))?,
@@ -174,6 +194,7 @@ impl CloudConfig {
                 interval,
                 output_path: output_dir.join(filename),
                 policy: FeedPolicy {
+                    feed_id: Some(feed_id),
                     min_v4_prefix,
                     min_v6_prefix,
                     max_entries,
@@ -188,6 +209,7 @@ impl CloudConfig {
         Ok(CloudConfig {
             output_dir,
             request_timeout,
+            ca_cert,
             feeds,
         })
     }
@@ -223,16 +245,16 @@ fn validate_filename(s: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_url(url: &str, allow_http: bool, field: &str) -> Result<(), String> {
+fn validate_https_url(url: &str, field: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    if trimmed.starts_with("https://") && trimmed.len() > "https://".len() {
-        return Ok(());
-    }
-    if allow_http && trimmed.starts_with("http://") && trimmed.len() > "http://".len() {
+    if trimmed.starts_with("https://")
+        && trimmed.len() > "https://".len()
+        && !trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
         return Ok(());
     }
     Err(format!(
-        "{field} must be an https:// URL (set allow_insecure_http = true for plain http://)"
+        "{field} must be a valid https:// URL (plain http:// is never allowed)"
     ))
 }
 
@@ -309,11 +331,19 @@ interval = "6h"
         );
         assert_eq!(cfg.feeds[0].interval, Duration::from_secs(6 * 3600));
 
-        // Reject plain HTTP unless explicitly opted in
+        // Always reject plain HTTP (and reject removed allow_insecure_http key)
         assert!(CloudConfig::from_toml_str(
             r#"
 [feeds.bad]
 url = "http://example.invalid/drop.txt"
+"#
+        )
+        .is_err());
+        assert!(CloudConfig::from_toml_str(
+            r#"
+[feeds.bad]
+url = "http://example.invalid/drop.txt"
+allow_insecure_http = true
 "#
         )
         .is_err());

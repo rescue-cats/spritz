@@ -3,14 +3,18 @@
 # Validate with: spritz-cloud check -c /etc/spritz/cloud.toml
 #
 # `spritz-cloud` runs with ZERO Linux capabilities (no CAP_NET_ADMIN, no root).
-# It fetches HTTPS threat feeds and writes them atomically into `output_dir`, where
-# `spritz` validates prefix floors, special ranges, and optional Ed25519 signatures
+# It strictly requires HTTPS (plain http:// and HTTPS->HTTP redirects are always rejected),
+# blocks SSRF to loopback/link-local/cloud metadata addresses, and writes validated feeds
+# atomically into `output_dir`, where `spritz` re-validates prefix floors, special ranges,
+# and optional Ed25519 signatures (with feed_id binding & monotonic serial anti-rollback)
 # before loading them into `feed_v4` / `feed_v6` nftables interval sets.
 
 [global]
 output_dir = "/var/lib/spritz/feeds"
 request_timeout = "30s"
 default_interval = "6h"
+# Optional custom PEM CA bundle for internal enterprise HTTPS mirrors:
+# ca_cert = "/etc/spritz/internal-ca.pem"
 
 # Example: Spamhaus DROP IPv4 blocklist (enable both here and in /etc/spritz/spritz.toml)
 [feeds.spamhaus-drop]
@@ -26,5 +30,6 @@ max_entries = 100000
 # url = "https://feeds.example.com/community.list"
 # signature_url = "https://feeds.example.com/community.list.sig"
 # public_key = "<64-char-hex-ed25519-public-key>"
+# feed_id = "spritz-community"  # optional; defaults to the section name
 # bearer_token = "<optional-api-token>"
 # interval = "1h"

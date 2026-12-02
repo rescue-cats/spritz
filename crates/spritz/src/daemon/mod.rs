@@ -329,7 +329,10 @@ pub fn run_daemon(
                         log_format = new_log_format;
                         has_log_sources = !new_sources.is_empty();
                         tailers = spawn_tailers(&new_cfg, new_sources, log_format);
-                        feed_manager = FeedManager::new(new_cfg.feeds.clone(), log_format);
+                        let mut new_feed_manager =
+                            FeedManager::new(new_cfg.feeds.clone(), log_format);
+                        new_feed_manager.carry_over_serials(&feed_manager);
+                        feed_manager = new_feed_manager;
                         if let Some((v4, v6)) = feed_manager.reload_all(log_format, true) {
                             nft_writer.refresh_feeds(v4, v6);
                         }

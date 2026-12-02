@@ -1,6 +1,7 @@
 mod config;
 mod sync;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +76,7 @@ fn execute(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Check { config } => {
             let cfg = CloudConfig::from_file(&config)?;
+            let _ = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
             println!(
                 "Cloud config OK: output_dir={} feeds={} timeout={}s",
                 cfg.output_dir.display(),
@@ -93,7 +95,7 @@ fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), Stri
     if cfg.feeds.is_empty() {
         return Err("no enabled feeds found in cloud config".into());
     }
-    let agent = build_agent(cfg.request_timeout);
+    let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
     let mut matched = 0usize;
     let mut failures = 0usize;
 
@@ -153,7 +155,7 @@ fn run_daemon(config_path: &Path) -> Result<(), String> {
     signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&reload_requested))
         .map_err(|e| format!("failed to register SIGHUP handler: {e}"))?;
 
-    let mut agent = build_agent(cfg.request_timeout);
+    let mut agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
     let mut caches: Vec<FeedHttpCache> = vec![FeedHttpCache::default(); cfg.feeds.len()];
     let mut next_due: Vec<Instant> = vec![Instant::now(); cfg.feeds.len()];
 
@@ -167,15 +169,63 @@ fn run_daemon(config_path: &Path) -> Result<(), String> {
         if reload_requested.swap(false, Ordering::AcqRel) {
             match CloudConfig::from_file(config_path) {
                 Ok(new_cfg) if !new_cfg.feeds.is_empty() => {
-                    cfg = new_cfg;
-                    agent = build_agent(cfg.request_timeout);
-                    caches = vec![FeedHttpCache::default(); cfg.feeds.len()];
-                    next_due = vec![Instant::now(); cfg.feeds.len()];
-                    eprintln!(
-                        "[spritz-cloud] reloaded '{}' (feeds={})",
-                        config_path.display(),
-                        cfg.feeds.len()
-                    );
+                    match build_agent(new_cfg.request_timeout, new_cfg.ca_cert.as_deref()) {
+                        Ok(new_agent) => {
+                            // Preserve monotonic anti-rollback serials for surviving feeds whose
+                            // identity (name, url, feed_id, public_key) did not change, while
+                            // clearing HTTP ETag/Last-Modified so SIGHUP forces a fresh sync.
+                            let prev_serials: HashMap<
+                                (String, String, Option<String>, Option<String>),
+                                u64,
+                            > = cfg
+                                .feeds
+                                .iter()
+                                .zip(caches)
+                                .filter_map(|(f, c)| {
+                                    c.last_serial.map(|s| {
+                                        (
+                                            (
+                                                f.name.clone(),
+                                                f.url.clone(),
+                                                f.policy.feed_id.clone(),
+                                                f.policy.public_key_hex.clone(),
+                                            ),
+                                            s,
+                                        )
+                                    })
+                                })
+                                .collect();
+                            caches = new_cfg
+                                .feeds
+                                .iter()
+                                .map(|f| {
+                                    let key = (
+                                        f.name.clone(),
+                                        f.url.clone(),
+                                        f.policy.feed_id.clone(),
+                                        f.policy.public_key_hex.clone(),
+                                    );
+                                    FeedHttpCache {
+                                        last_serial: prev_serials.get(&key).copied(),
+                                        ..FeedHttpCache::default()
+                                    }
+                                })
+                                .collect();
+                            cfg = new_cfg;
+                            agent = new_agent;
+                            next_due = vec![Instant::now(); cfg.feeds.len()];
+                            eprintln!(
+                                "[spritz-cloud] reloaded '{}' (feeds={})",
+                                config_path.display(),
+                                cfg.feeds.len()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
+                            );
+                        }
+                    }
                 }
                 Ok(_) => {
                     eprintln!(

@@ -1,21 +1,29 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spritz_proto::feed::{parse_feed_str, signature_path_for, verify_feed_signature};
+use ureq::config::Config as UreqConfig;
+use ureq::http::Uri;
+use ureq::tls::{parse_pem, Certificate, PemItem, RootCerts, TlsConfig};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::Agent;
 
 use crate::config::FeedSourceConfig;
 
 const MAX_SIG_DOWNLOAD_BYTES: usize = 4096;
+const MAX_CA_CERT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Clone)]
 pub struct FeedHttpCache {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub last_serial: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,14 +36,150 @@ pub enum SyncOutcome {
     },
 }
 
-pub fn build_agent(timeout: Duration) -> Agent {
-    let config = Agent::config_builder()
+/// DNS/IP resolver that blocks SSRF against host-local loopback, cloud metadata / link-local,
+/// unspecified, and multicast/reserved address ranges (including across HTTP redirects).
+#[derive(Debug)]
+struct SafeResolver {
+    inner: DefaultResolver,
+    allow_loopback: bool,
+}
+
+impl SafeResolver {
+    fn production() -> Self {
+        Self {
+            inner: DefaultResolver::default(),
+            allow_loopback: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_loopback_for_test(allow_loopback: bool) -> Self {
+        Self {
+            inner: DefaultResolver::default(),
+            allow_loopback,
+        }
+    }
+}
+
+impl Resolver for SafeResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &UreqConfig,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        if uri.scheme_str() != Some("https") {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing non-HTTPS URI '{uri}'"),
+            )));
+        }
+        let addrs = self.inner.resolve(uri, config, timeout)?;
+        for addr in &addrs {
+            if is_blocked_ssrf_ip(addr.ip(), self.allow_loopback) {
+                return Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to connect to blocked address '{}' for '{uri}'",
+                        addr.ip()
+                    ),
+                )));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ssrf_v4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ssrf_v4(mapped, allow_loopback);
+            }
+            let octets = v6.octets();
+            if v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            // Link-local fe80::/10
+            octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
+        }
+    }
+}
+
+fn is_blocked_ssrf_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
+    let o = v4.octets();
+    // 0.0.0.0/8 (unspecified / "this" network)
+    if o[0] == 0 {
+        return true;
+    }
+    // 127.0.0.0/8 (loopback)
+    if o[0] == 127 {
+        return !allow_loopback;
+    }
+    // 169.254.0.0/16 (link-local / cloud metadata IMDS)
+    if o[0] == 169 && o[1] == 254 {
+        return true;
+    }
+    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved / broadcast)
+    o[0] >= 224
+}
+
+fn load_ca_certs_pem(path: &Path) -> Result<Vec<Certificate<'static>>, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("failed to open ca_cert '{}': {e}", path.display()))?;
+    let pem_bytes = read_bounded(file, MAX_CA_CERT_BYTES)
+        .map_err(|e| format!("failed to read ca_cert '{}': {e}", path.display()))?;
+    let mut certs = Vec::new();
+    for item in parse_pem(&pem_bytes) {
+        let item =
+            item.map_err(|e| format!("invalid PEM data in ca_cert '{}': {e}", path.display()))?;
+        if let PemItem::Certificate(cert) = item {
+            certs.push(cert);
+        }
+    }
+    if certs.is_empty() {
+        return Err(format!(
+            "no X.509 CERTIFICATE blocks found in ca_cert '{}'",
+            path.display()
+        ));
+    }
+    Ok(certs)
+}
+
+pub fn build_agent(timeout: Duration, ca_cert: Option<&Path>) -> Result<Agent, String> {
+    build_agent_with_resolver(timeout, ca_cert, SafeResolver::production())
+}
+
+fn build_agent_with_resolver(
+    timeout: Duration,
+    ca_cert: Option<&Path>,
+    resolver: SafeResolver,
+) -> Result<Agent, String> {
+    let mut builder = Agent::config_builder()
+        .https_only(true)
         .timeout_global(Some(timeout))
         .max_redirects(3)
         .user_agent(format!("spritz-cloud/{}", env!("CARGO_PKG_VERSION")))
-        .http_status_as_error(false)
-        .build();
-    config.into()
+        .http_status_as_error(false);
+
+    if let Some(ca_path) = ca_cert {
+        let certs = load_ca_certs_pem(ca_path)?;
+        let tls = TlsConfig::builder()
+            .root_certs(RootCerts::new_with_certs(&certs))
+            .build();
+        builder = builder.tls_config(tls);
+    }
+
+    let config = builder.build();
+    Ok(Agent::with_parts(
+        config,
+        DefaultConnector::default(),
+        resolver,
+    ))
 }
 
 /// Fetch one configured feed over HTTPS with optional conditional GET headers, validate its
@@ -45,6 +189,20 @@ pub fn sync_feed(
     feed: &FeedSourceConfig,
     cache: &mut FeedHttpCache,
 ) -> Result<SyncOutcome, String> {
+    if !feed.url.trim().starts_with("https://") {
+        return Err(format!(
+            "refusing non-HTTPS feed URL '{}' (plain http:// is never allowed)",
+            feed.url
+        ));
+    }
+    if let Some(ref sig_url) = feed.signature_url {
+        if !sig_url.trim().starts_with("https://") {
+            return Err(format!(
+                "refusing non-HTTPS signature URL '{sig_url}' (plain http:// is never allowed)"
+            ));
+        }
+    }
+
     let mut req = agent.get(&feed.url);
     if let Some(ref token) = feed.bearer_token {
         req = req.header("Authorization", &format!("Bearer {token}"));
@@ -58,7 +216,7 @@ pub fn sync_feed(
 
     let resp = req
         .call()
-        .map_err(|e| format!("HTTP request to '{}' failed: {e}", feed.url))?;
+        .map_err(|e| format!("HTTPS request to '{}' failed: {e}", feed.url))?;
 
     let status = resp.status().as_u16();
     if status == 304 {
@@ -83,6 +241,7 @@ pub fn sync_feed(
         .map_err(|e| format!("failed reading body from '{}': {e}", feed.url))?;
 
     // Optional detached Ed25519 signature fetch & verification before writing anything to disk.
+    let mut verified_serial: Option<u64> = None;
     let sig_bytes = if let Some(ref sig_url) = feed.signature_url {
         let mut sreq = agent.get(sig_url);
         if let Some(ref token) = feed.bearer_token {
@@ -90,7 +249,7 @@ pub fn sync_feed(
         }
         let sresp = sreq
             .call()
-            .map_err(|e| format!("HTTP request to signature '{sig_url}' failed: {e}"))?;
+            .map_err(|e| format!("HTTPS request to signature '{sig_url}' failed: {e}"))?;
         let sstatus = sresp.status().as_u16();
         if !(200..300).contains(&sstatus) {
             return Err(format!(
@@ -106,7 +265,16 @@ pub fn sync_feed(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            verify_feed_signature(&feed_bytes, sig_text, pk, now_unix)?;
+            let expected_feed_id = feed.policy.feed_id.as_deref().unwrap_or(&feed.name);
+            let verified = verify_feed_signature(
+                &feed_bytes,
+                sig_text,
+                pk,
+                expected_feed_id,
+                cache.last_serial,
+                now_unix,
+            )?;
+            verified_serial = Some(verified.serial);
         }
         Some(sb)
     } else {
@@ -138,6 +306,9 @@ pub fn sync_feed(
 
     cache.etag = new_etag;
     cache.last_modified = new_lm;
+    if let Some(serial) = verified_serial {
+        cache.last_serial = Some(serial);
+    }
 
     Ok(SyncOutcome::Updated {
         v4_cidrs: parsed.v4.len(),
@@ -204,25 +375,160 @@ mod tests {
     use std::thread;
 
     use ed25519_compact::{KeyPair, Seed};
-    use spritz_proto::feed::{encode_hex, load_feed_file, sign_feed};
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use spritz_proto::feed::{encode_hex, load_feed_file_with_min_serial, sign_feed};
+
+    // Test-only ECDSA P-256 CA + leaf (SAN=IP:127.0.0.1,DNS:localhost, valid 2020..2125).
+    const TEST_CA_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----
+MIIBdzCCAR6gAwIBAgIUbXpNUrC8vWEUPDkCysVo8C3HngwwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOc3ByaXR6LXRlc3QtY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjEy
+NTAxMDEwMDAwMDBaMBkxFzAVBgNVBAMMDnNwcml0ei10ZXN0LWNhMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAErxrKRhge8L4a3c0hYPXkkVWuHumzJqRC+wWyVPE1
+yPjCTEhpIfQsvXwi8HVqkRy9Wox0EWNCvs6SYCgvJSq/a6NCMEAwDwYDVR0TAQH/
+BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFJDSRTqeZZMBsh76HsPD
+0yrJM7GeMAoGCCqGSM49BAMCA0cAMEQCIBoN5oPdoVansjF1jMtL0VQGx4tYghaN
+cI+umBFevWTLAiAcS6BGfirT3Kt8w+D3OaW4zb7mKPRP/yqENcmzvAyFVA==
+-----END CERTIFICATE-----
+";
+
+    const TEST_LEAF_CERT_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----
+MIIBwzCCAWqgAwIBAgIUSumBuGhSafBC0y1VrSQFyLeD9DcwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOc3ByaXR6LXRlc3QtY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjEy
+NTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABESFWduqxppxMLvkQtrV8JXbyTYRi44sBfLZIn2Xhz+3K/6y
+kklFkSeR/kuA89EzZOg41TXnDbpa1cx3R2x3fC+jgZIwgY8wDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw
+EYcEfwAAAYIJbG9jYWxob3N0MB0GA1UdDgQWBBSgPjB7Wg2V2usF2QIHyuJzDXaQ
+ZTAfBgNVHSMEGDAWgBSQ0kU6nmWTAbIe+h7Dw9MqyTOxnjAKBggqhkjOPQQDAgNH
+ADBEAiBGKl8cVJzxnRwLUSQ8vhtah8xBrwlscc4Lde4EKnOaKQIgEABjuKflKhTH
+lhFx07K2zbdx6ToY1X+TNLFymTYv5O8=
+-----END CERTIFICATE-----
+";
+
+    const TEST_LEAF_KEY_PEM: &[u8] = b"\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgONByuJ6i+yRFEwn0
+uI77qFmF5q2ODZdd0duL5Hc/paqhRANCAAREhVnbqsaacTC75ELa1fCV28k2EYuO
+LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
+-----END PRIVATE KEY-----
+";
+
+    fn test_server_tls_config() -> Arc<rustls::ServerConfig> {
+        let cert = CertificateDer::from_pem_slice(TEST_LEAF_CERT_PEM).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_LEAF_KEY_PEM).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        Arc::new(cfg)
+    }
 
     #[test]
-    fn syncs_signed_feed_handles_304_and_rejects_poisoned_update() {
+    fn ssrf_ip_filter_blocks_loopback_metadata_unspecified_multicast_and_allows_public_and_lan() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.169.254",
+            "169.254.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_blocked_ssrf_ip(ip, false),
+                "expected {blocked} to be blocked"
+            );
+        }
+
+        for allowed in [
+            "1.1.1.1",
+            "198.51.100.10",
+            "10.0.0.5",
+            "172.17.0.2",
+            "192.168.1.50",
+            "2606:4700:4700::1111",
+            "fd00::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !is_blocked_ssrf_ip(ip, false),
+                "expected {allowed} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn production_agent_blocks_ssrf_loopback_and_cloud_metadata_and_plain_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        fs::write(&ca_path, TEST_CA_PEM).unwrap();
+
+        let agent = build_agent(Duration::from_secs(3), Some(&ca_path)).unwrap();
+        let mut cache = FeedHttpCache::default();
+
+        for (target_url, expected_substr) in [
+            ("http://198.51.100.10/feed.list", "plain http://"),
+            ("https://127.0.0.1:18443/feed.list", "blocked address"),
+            ("https://[::1]:18443/feed.list", "blocked address"),
+            (
+                "https://169.254.169.254/latest/meta-data/",
+                "blocked address",
+            ),
+        ] {
+            let feed = FeedSourceConfig {
+                name: "ssrf".into(),
+                url: target_url.into(),
+                signature_url: None,
+                interval: Duration::from_secs(60),
+                output_path: dir.path().join("ssrf.list"),
+                policy: spritz_proto::feed::FeedPolicy::default(),
+                bearer_token: None,
+            };
+            let err = sync_feed(&agent, &feed, &mut cache).unwrap_err();
+            assert!(
+                err.contains(expected_substr),
+                "expected '{expected_substr}' for {target_url}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn syncs_signed_https_feed_handles_304_blocks_downgrade_cross_feed_rollback_and_poison() {
         let kp = KeyPair::from_seed(Seed::new([0x33; 32]));
         let pk_hex = encode_hex(kp.pk.as_ref());
-        let good_body = b"198.51.100.0/24 ; test\n2001:db8:bad::/48\n".to_vec();
         let future_exp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs()
             + 3600;
-        let good_sig = sign_feed(&good_body, future_exp, &kp.sk).into_bytes();
+
+        let good_body = b"198.51.100.0/24 ; test\n2001:db8:bad::/48\n".to_vec();
+        let good_sig = sign_feed(&good_body, "test", 10, future_exp, &kp.sk).into_bytes();
 
         let bad_body = b"0.0.0.0/0\n".to_vec();
-        let bad_sig = sign_feed(&bad_body, future_exp, &kp.sk).into_bytes();
+        let bad_sig = sign_feed(&bad_body, "test", 11, future_exp, &kp.sk).into_bytes();
+
+        let swapped_sig = sign_feed(&good_body, "other-feed", 12, future_exp, &kp.sk).into_bytes();
+        let rollback_sig = sign_feed(&good_body, "test", 9, future_exp, &kp.sk).into_bytes();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let tls_cfg = test_server_tls_config();
         let stage = Arc::new(AtomicUsize::new(0));
         let stage_srv = Arc::clone(&stage);
 
@@ -230,79 +536,116 @@ mod tests {
         let good_sig_srv = good_sig.clone();
         let bad_body_srv = bad_body.clone();
         let bad_sig_srv = bad_sig.clone();
+        let swapped_sig_srv = swapped_sig.clone();
+        let rollback_sig_srv = rollback_sig.clone();
 
+        // Stages handled over real TLS:
+        // 0: GET /feed.list (200) + GET /feed.list.sig (200, serial=10) -> 2 requests
+        // 1: GET /feed.list with If-None-Match (304) -> 1 request
+        // 2: GET /feed.list (200, 0.0.0.0/0) + GET /feed.list.sig (200, serial=11) -> 2 requests
+        // 3: GET /feed.list (200) + GET /feed.list.sig (200, feed=other-feed, serial=12) -> 2 requests
+        // 4: GET /feed.list (200) + GET /feed.list.sig (200, serial=9 rollback) -> 2 requests
+        // 5: GET /feed.list (302 -> http://127.0.0.1/downgraded.list) -> 1 request
         let srv = thread::spawn(move || {
-            for stream in listener.incoming().take(5) {
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for stream in listener.incoming().take(10) {
+                let mut tcp = stream.unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+
                 let mut req_line = String::new();
-                reader.read_line(&mut req_line).unwrap();
                 let mut saw_inm = false;
-                loop {
-                    let mut h = String::new();
-                    reader.read_line(&mut h).unwrap();
-                    if h == "\r\n" || h.is_empty() {
-                        break;
-                    }
-                    if h.to_ascii_lowercase().starts_with("if-none-match: \"v1\"") {
-                        saw_inm = true;
+                {
+                    let mut reader = BufReader::new(&mut tls);
+                    reader.read_line(&mut req_line).unwrap();
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        if h == "\r\n" || h.is_empty() {
+                            break;
+                        }
+                        if h.to_ascii_lowercase().starts_with("if-none-match: \"v1\"") {
+                            saw_inm = true;
+                        }
                     }
                 }
 
                 let cur_stage = stage_srv.load(Ordering::Relaxed);
                 if req_line.starts_with("GET /feed.list ") {
-                    if cur_stage == 1 && saw_inm {
-                        stream
-                            .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n")
+                    match cur_stage {
+                        1 if saw_inm => {
+                            tls.write_all(
+                                b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
                             .unwrap();
-                    } else if cur_stage == 2 {
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: {}\r\n\r\n",
-                            bad_body_srv.len()
-                        );
-                        stream.write_all(header.as_bytes()).unwrap();
-                        stream.write_all(&bad_body_srv).unwrap();
-                    } else {
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n",
-                            good_body_srv.len()
-                        );
-                        stream.write_all(header.as_bytes()).unwrap();
-                        stream.write_all(&good_body_srv).unwrap();
+                        }
+                        2 => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v2\"\r\nContent-Length: {}\r\n\r\n",
+                                bad_body_srv.len()
+                            );
+                            tls.write_all(header.as_bytes()).unwrap();
+                            tls.write_all(&bad_body_srv).unwrap();
+                        }
+                        5 => {
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://{addr}/downgraded.list\r\nContent-Length: 0\r\n\r\n"
+                            );
+                            tls.write_all(resp.as_bytes()).unwrap();
+                        }
+                        _ => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n",
+                                good_body_srv.len()
+                            );
+                            tls.write_all(header.as_bytes()).unwrap();
+                            tls.write_all(&good_body_srv).unwrap();
+                        }
                     }
                 } else if req_line.starts_with("GET /feed.list.sig ") {
-                    let body = if cur_stage == 2 {
-                        &bad_sig_srv
-                    } else {
-                        &good_sig_srv
+                    let body = match cur_stage {
+                        2 => &bad_sig_srv,
+                        3 => &swapped_sig_srv,
+                        4 => &rollback_sig_srv,
+                        _ => &good_sig_srv,
                     };
-                    let header =
-                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-                    stream.write_all(header.as_bytes()).unwrap();
-                    stream.write_all(body).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    tls.write_all(header.as_bytes()).unwrap();
+                    tls.write_all(body).unwrap();
                 }
+                tls.flush().unwrap();
             }
         });
 
         let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        fs::write(&ca_path, TEST_CA_PEM).unwrap();
         let out_path = dir.path().join("test.list");
         let feed = FeedSourceConfig {
             name: "test".into(),
-            url: format!("http://{addr}/feed.list"),
-            signature_url: Some(format!("http://{addr}/feed.list.sig")),
+            url: format!("https://{addr}/feed.list"),
+            signature_url: Some(format!("https://{addr}/feed.list.sig")),
             interval: Duration::from_secs(60),
             output_path: out_path.clone(),
             policy: spritz_proto::feed::FeedPolicy {
+                feed_id: Some("test".into()),
                 public_key_hex: Some(pk_hex),
                 ..Default::default()
             },
             bearer_token: None,
         };
 
-        let agent = build_agent(Duration::from_secs(5));
+        let agent = build_agent_with_resolver(
+            Duration::from_secs(5),
+            Some(&ca_path),
+            SafeResolver::with_loopback_for_test(true),
+        )
+        .unwrap();
         let mut cache = FeedHttpCache::default();
 
-        // 1. Initial sync downloads, verifies Ed25519 signature, and writes atomically
+        // 1. Initial HTTPS sync downloads, verifies Ed25519 signature + feed_id + serial, writes atomically
         let r1 = sync_feed(&agent, &feed, &mut cache).unwrap();
         assert_eq!(
             r1,
@@ -313,21 +656,50 @@ mod tests {
             }
         );
         assert_eq!(cache.etag.as_deref(), Some("\"v1\""));
-        let loaded = load_feed_file(&out_path, &feed.policy, SystemTime::now()).unwrap();
+        assert_eq!(cache.last_serial, Some(10));
+        let loaded =
+            load_feed_file_with_min_serial(&out_path, &feed.policy, Some(10), SystemTime::now())
+                .unwrap();
         assert_eq!(loaded.v4.len(), 1);
         assert_eq!(loaded.v6.len(), 1);
+        assert_eq!(loaded.signature_serial, Some(10));
 
         // 2. Conditional GET returns 304 Not Modified
         stage.store(1, Ordering::Relaxed);
         let r2 = sync_feed(&agent, &feed, &mut cache).unwrap();
         assert_eq!(r2, SyncOutcome::NotModified);
 
-        // 3. Poisoned `/0` update (even validly signed!) is rejected BEFORE touching disk
+        // 3. Poisoned `/0` update (even validly signed with serial=11!) is rejected BEFORE touching disk
         stage.store(2, Ordering::Relaxed);
         let err = sync_feed(&agent, &feed, &mut cache).unwrap_err();
         assert!(err.contains("broader than allowed minimum"), "got: {err}");
+        // Serial watermark must NOT advance for rejected updates!
+        assert_eq!(cache.last_serial, Some(10));
+
+        // 4. Cross-feed substitution (valid signature for feed='other-feed') is rejected
+        stage.store(3, Ordering::Relaxed);
+        let err = sync_feed(&agent, &feed, &mut cache).unwrap_err();
+        assert!(err.contains("feed_id mismatch"), "got: {err}");
+        assert_eq!(cache.last_serial, Some(10));
+
+        // 5. Rollback replay (valid unexpired signature with serial=9 < 10) is rejected
+        stage.store(4, Ordering::Relaxed);
+        let err = sync_feed(&agent, &feed, &mut cache).unwrap_err();
+        assert!(err.contains("rollback detected"), "got: {err}");
+        assert_eq!(cache.last_serial, Some(10));
+
+        // 6. HTTPS -> HTTP 302 downgrade redirect is hard-rejected by https_only(true)
+        stage.store(5, Ordering::Relaxed);
+        let err = sync_feed(&agent, &feed, &mut cache).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("https"),
+            "expected HTTPS-only error on HTTP redirect downgrade, got: {err}"
+        );
+
         // Previous healthy file on disk remains completely intact!
-        let still_good = load_feed_file(&out_path, &feed.policy, SystemTime::now()).unwrap();
+        let still_good =
+            load_feed_file_with_min_serial(&out_path, &feed.policy, Some(10), SystemTime::now())
+                .unwrap();
         assert_eq!(still_good.v4.len(), 1);
         assert_eq!(still_good.v6.len(), 1);
 
