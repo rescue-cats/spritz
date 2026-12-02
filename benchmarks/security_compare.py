@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Head-to-head live vulnerability / exploit test harness for spritz vs stock Debian fail2ban.
+Head-to-head live vulnerability / exploit test harness for spritz vs stock Debian fail2ban vs CrowdSec CE.
 Runs inside an isolated Debian Bookworm container with CAP_NET_ADMIN and nftables.
 Outputs a single JSON document to stdout with verdicts and raw observed evidence.
 """
@@ -8,6 +8,7 @@ Outputs a single JSON document to stdout with verdicts and raw observed evidence
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -29,6 +30,9 @@ F2B_SOCK = "/var/run/fail2ban/fail2ban.sock"
 F2B_PID = "/var/run/fail2ban/fail2ban.pid"
 F2B_DB = "/var/lib/fail2ban/fail2ban.sqlite3"
 F2B_LOG = "/tmp/fail2ban-sec.log"
+CS_BASE = "/tmp/cs-sec"
+CS_CFG = f"{CS_BASE}/config.yaml"
+CS_BOUNCER_CFG = f"{CS_BASE}/bouncer.yaml"
 
 
 def load_shipped_spritz_regexes(jail_name: str, fallback: list[str]) -> list[str]:
@@ -72,74 +76,88 @@ def flush_nft_all():
 
 def nft_inspect_table(target: str) -> dict:
     """Return banned v4/v6 entries (with prefix suffixes), detailed entries, and whether per-element counters exist."""
-    tbl = "spritz" if target == "spritz" else "f2b-table"
-    res = subprocess.run(
-        ["/usr/sbin/nft", "-j", "list", "table", "inet", tbl],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    if target == "spritz":
+        tables = [("inet", "spritz")]
+    elif target == "crowdsec":
+        tables = [("ip", "crowdsec"), ("ip6", "crowdsec6")]
+    else:
+        tables = [("inet", "f2b-table")]
+
     out = {"v4": [], "v6": [], "entries": [], "has_elem_counters": False}
-    if res.returncode != 0:
-        return out
-    try:
-        data = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return out
-    for item in data.get("nftables", []):
-        st = item.get("set")
-        if not st:
+    for tbl_fam, tbl in tables:
+        res = subprocess.run(
+            ["/usr/sbin/nft", "-j", "list", "table", tbl_fam, tbl],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        if res.returncode != 0:
             continue
-        name = st.get("name", "")
-        suffix = ""
-        if target == "spritz":
-            if name == "banned_v4":
-                fam = "v4"
-            elif name == "banned_v4_24":
-                fam = "v4"
-                suffix = "/24"
-            elif name == "banned_v6":
-                fam = "v6"
-            elif name == "banned_v6_48":
-                fam = "v6"
-                suffix = "/48"
-            else:
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            continue
+        for item in data.get("nftables", []):
+            st = item.get("set")
+            if not st:
                 continue
-        else:
-            if name.startswith("addr-set-"):
-                fam = "v4"
-            elif name.startswith("addr6-set-"):
-                fam = "v6"
+            name = st.get("name", "")
+            suffix = ""
+            if target == "spritz":
+                if name == "banned_v4":
+                    fam = "v4"
+                elif name == "banned_v4_24":
+                    fam = "v4"
+                    suffix = "/24"
+                elif name == "banned_v6":
+                    fam = "v6"
+                elif name == "banned_v6_48":
+                    fam = "v6"
+                    suffix = "/48"
+                else:
+                    continue
+            elif target == "crowdsec":
+                if tbl_fam == "ip" and name.startswith("crowdsec-blacklists"):
+                    fam = "v4"
+                elif tbl_fam == "ip6" and name.startswith("crowdsec6-blacklists"):
+                    fam = "v6"
+                else:
+                    continue
             else:
-                continue
-        for el in st.get("elem", []):
-            if isinstance(el, str):
-                ip_str = el + (suffix if suffix and "/" not in el else "")
-                out[fam].append(ip_str)
-                out["entries"].append({"set": name, "family": fam, "ip": ip_str, "timeout": None, "comment": None})
-            elif isinstance(el, dict) and "elem" in el:
-                e = el["elem"]
-                if "counter" in e:
-                    out["has_elem_counters"] = True
-                val = e.get("val")
-                ip_str = None
-                if isinstance(val, str):
-                    ip_str = val + (suffix if suffix and "/" not in val else "")
-                elif isinstance(val, dict) and "prefix" in val:
-                    p = val["prefix"]
-                    ip_str = f"{p['addr']}/{p['len']}"
-                if ip_str is not None:
+                if name.startswith("addr-set-"):
+                    fam = "v4"
+                elif name.startswith("addr6-set-"):
+                    fam = "v6"
+                else:
+                    continue
+            for el in st.get("elem", []):
+                if isinstance(el, str):
+                    ip_str = el + (suffix if suffix and "/" not in el else "")
                     out[fam].append(ip_str)
-                    out["entries"].append(
-                        {
-                            "set": name,
-                            "family": fam,
-                            "ip": ip_str,
-                            "timeout": e.get("timeout"),
-                            "expires": e.get("expires"),
-                            "comment": e.get("comment"),
-                        }
-                    )
+                    out["entries"].append({"set": name, "family": fam, "ip": ip_str, "timeout": None, "comment": None})
+                elif isinstance(el, dict) and "elem" in el:
+                    e = el["elem"]
+                    if "counter" in e:
+                        out["has_elem_counters"] = True
+                    val = e.get("val")
+                    ip_str = None
+                    if isinstance(val, str):
+                        ip_str = val + (suffix if suffix and "/" not in val else "")
+                    elif isinstance(val, dict) and "prefix" in val:
+                        p = val["prefix"]
+                        ip_str = f"{p['addr']}/{p['len']}"
+                    if ip_str is not None:
+                        out[fam].append(ip_str)
+                        out["entries"].append(
+                            {
+                                "set": name,
+                                "family": fam,
+                                "ip": ip_str,
+                                "timeout": e.get("timeout"),
+                                "expires": e.get("expires"),
+                                "comment": e.get("comment"),
+                            }
+                        )
     return out
 
 
@@ -149,10 +167,15 @@ def nft_get_banned_ips(target: str) -> dict[str, list[str]]:
 
 
 def nft_table_exists(target: str) -> bool:
-    tbl = "spritz" if target == "spritz" else "f2b-table"
+    if target == "spritz":
+        fam, tbl = "inet", "spritz"
+    elif target == "crowdsec":
+        fam, tbl = "ip", "crowdsec"
+    else:
+        fam, tbl = "inet", "f2b-table"
     return (
         subprocess.run(
-            ["/usr/sbin/nft", "list", "table", "inet", tbl],
+            ["/usr/sbin/nft", "list", "table", fam, tbl],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ).returncode
@@ -246,6 +269,165 @@ def write_fail2ban_config(extra_jails: str = "", extra_default: str = ""):
         )
 
 
+def write_crowdsec_sec_config(
+    extra_acquis: str = "",
+    extra_whitelist_ips: list[str] | None = None,
+    ban_duration: str = "5m",
+):
+    """Prepare isolated stock CrowdSec Community Edition config (official hub collections + nftables bouncer)."""
+    shutil.rmtree(CS_BASE, ignore_errors=True)
+    os.makedirs(CS_BASE, exist_ok=True)
+    for sub in ("parsers", "scenarios", "postoverflows", "hub"):
+        shutil.copytree(f"/etc/crowdsec/{sub}", f"{CS_BASE}/{sub}")
+    os.symlink("/etc/crowdsec/patterns", f"{CS_BASE}/patterns")
+    shutil.copy("/etc/crowdsec/simulation.yaml", f"{CS_BASE}/simulation.yaml")
+    for sub in ("acquis.d", "data", "notifications"):
+        os.makedirs(f"{CS_BASE}/{sub}", exist_ok=True)
+
+    # Normalize leaky-bucket capacity > 2 to 2 (3 hits = ban), matching max_retries=3 / maxretry=3
+    # while leaving every stock parser, grok regex, whitelist, and firewall rule untouched.
+    for root, _, files in os.walk(f"{CS_BASE}/scenarios"):
+        for fn in files:
+            if not fn.endswith((".yaml", ".yml")):
+                continue
+            p = os.path.join(root, fn)
+            raw = open(p).read()
+            new = re.sub(
+                r"(?m)^(\s*capacity:\s*)(\d+)(\s*)$",
+                lambda m: f"{m.group(1)}{min(int(m.group(2)), 2)}{m.group(3)}",
+                raw,
+            )
+            if new != raw:
+                with open(p, "w") as f:
+                    f.write(new)
+
+    if extra_whitelist_ips:
+        wl_path = f"{CS_BASE}/parsers/s02-enrich/whitelists.yaml"
+        wl = open(wl_path).read()
+        add_lines = "".join(f'    - "{ip}"\n' for ip in extra_whitelist_ips)
+        wl = re.sub(r"(?m)^(  ip:\s*\n)", r"\1" + add_lines, wl, count=1)
+        with open(wl_path, "w") as f:
+            f.write(wl)
+
+    with open(f"{CS_BASE}/profiles.yaml", "w") as f:
+        f.write(
+            f"""name: default_ip_remediation
+filters:
+ - Alert.Remediation == true && Alert.GetScope() == "Ip"
+decisions:
+ - type: ban
+   duration: {ban_duration}
+on_success: break
+---
+name: default_range_remediation
+filters:
+ - Alert.Remediation == true && Alert.GetScope() == "Range"
+decisions:
+ - type: ban
+   duration: {ban_duration}
+on_success: break
+"""
+        )
+
+    acquis = f"filenames:\n  - {LOG_PATH}\nlabels:\n  type: syslog\n"
+    if extra_acquis.strip():
+        acquis += "---\n" + extra_acquis.strip() + "\n"
+    with open(f"{CS_BASE}/acquis.yaml", "w") as f:
+        f.write(acquis)
+
+    with open(CS_CFG, "w") as f:
+        f.write(
+            f"""common:
+  daemonize: false
+  log_media: file
+  log_level: warning
+  log_dir: {CS_BASE}/
+config_paths:
+  config_dir: {CS_BASE}/
+  data_dir: {CS_BASE}/data/
+  simulation_path: {CS_BASE}/simulation.yaml
+  hub_dir: {CS_BASE}/hub/
+  index_path: {CS_BASE}/hub/.index.json
+  notification_dir: {CS_BASE}/notifications/
+  plugin_dir: /usr/lib/crowdsec/plugins/
+crowdsec_service:
+  acquisition_path: {CS_BASE}/acquis.yaml
+  acquisition_dir: {CS_BASE}/acquis.d
+  parser_routines: 1
+db_config:
+  log_level: warning
+  type: sqlite
+  db_path: {CS_BASE}/data/crowdsec.db
+  use_wal: true
+  flush:
+    max_items: 5000
+    max_age: 7d
+api:
+  client:
+    insecure_skip_verify: false
+    credentials_path: {CS_BASE}/local_api_credentials.yaml
+  server:
+    log_level: warning
+    listen_uri: 127.0.0.1:8080
+    profiles_path: {CS_BASE}/profiles.yaml
+    trusted_ips:
+      - 127.0.0.1
+      - "::1"
+prometheus:
+  enabled: false
+"""
+        )
+
+    subprocess.run(
+        ["/usr/bin/cscli", "-c", CS_CFG, "machines", "add", "sec-machine", "--auto", "--force"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    key = subprocess.check_output(
+        ["/usr/bin/cscli", "-c", CS_CFG, "bouncers", "add", "sec-bouncer", "-o", "raw"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+
+    with open(CS_BOUNCER_CFG, "w") as f:
+        f.write(
+            f"""mode: nftables
+update_frequency: 100ms
+log_mode: file
+log_dir: {CS_BASE}/
+log_level: warning
+api_url: http://127.0.0.1:8080/
+api_key: {key}
+disable_ipv6: false
+deny_action: DROP
+deny_log: false
+supported_decisions_types:
+  - ban
+blacklists_ipv4: crowdsec-blacklists
+blacklists_ipv6: crowdsec6-blacklists
+nftables:
+  ipv4:
+    enabled: true
+    set-only: false
+    table: crowdsec
+    chain: crowdsec-chain
+    priority: -10
+  ipv6:
+    enabled: true
+    set-only: false
+    table: crowdsec6
+    chain: crowdsec6-chain
+    priority: -10
+nftables_hooks:
+  - input
+  - forward
+prometheus:
+  enabled: false
+"""
+        )
+
+
 def reset_log():
     with open(LOG_PATH, "w") as f:
         f.write("")
@@ -273,6 +455,8 @@ class SecDaemon:
         extra_spritz_global: str = "",
         extra_f2b_default: str = "",
         spritz_ignore_ips: list[str] | None = None,
+        extra_cs_acquis: str = "",
+        cs_whitelist_ips: list[str] | None = None,
     ):
         self.target = target
         self.extra_spritz_jails = extra_spritz_jails
@@ -280,7 +464,10 @@ class SecDaemon:
         self.extra_spritz_global = extra_spritz_global
         self.extra_f2b_default = extra_f2b_default
         self.spritz_ignore_ips = spritz_ignore_ips
+        self.extra_cs_acquis = extra_cs_acquis
+        self.cs_whitelist_ips = cs_whitelist_ips
         self.proc = None
+        self.bouncer_proc = None
         self.pid = 0
 
     def start(self):
@@ -304,6 +491,42 @@ class SecDaemon:
                     return
                 time.sleep(0.01)
             raise RuntimeError("spritz failed to start")
+        elif self.target == "crowdsec":
+            write_crowdsec_sec_config(
+                extra_acquis=self.extra_cs_acquis,
+                extra_whitelist_ips=self.cs_whitelist_ips,
+            )
+            self.proc = subprocess.Popen(
+                ["/usr/bin/crowdsec", "-c", CS_CFG, "-no-capi"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.pid = self.proc.pid
+            deadline = time.perf_counter() + 18.0
+            while time.perf_counter() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"crowdsec exited prematurely with {self.proc.returncode}")
+                if self.bouncer_proc is None:
+                    lapi = subprocess.run(
+                        ["/usr/bin/cscli", "-c", CS_CFG, "lapi", "status"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if lapi.returncode == 0:
+                        self.bouncer_proc = subprocess.Popen(
+                            ["/usr/bin/crowdsec-firewall-bouncer", "-c", CS_BOUNCER_CFG],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                else:
+                    if self.bouncer_proc.poll() is not None:
+                        raise RuntimeError(
+                            f"crowdsec-firewall-bouncer exited prematurely with {self.bouncer_proc.returncode}"
+                        )
+                    if nft_table_exists("crowdsec") and proc_has_open_file(self.pid, LOG_PATH):
+                        return
+                time.sleep(0.02)
+            raise RuntimeError("crowdsec failed to start")
         else:
             write_fail2ban_config(self.extra_f2b_jails, extra_default=self.extra_f2b_default)
             res = subprocess.run(
@@ -337,6 +560,13 @@ class SecDaemon:
     def is_alive(self) -> bool:
         if self.target == "spritz":
             return self.proc is not None and self.proc.poll() is None
+        if self.target == "crowdsec":
+            return (
+                self.proc is not None
+                and self.proc.poll() is None
+                and self.bouncer_proc is not None
+                and self.bouncer_proc.poll() is None
+            )
         return self.pid > 0 and os.path.exists(f"/proc/{self.pid}")
 
     def stop(self):
@@ -348,6 +578,15 @@ class SecDaemon:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     self.proc.wait()
+        elif self.target == "crowdsec":
+            for p in (self.bouncer_proc, self.proc):
+                if p and p.poll() is None:
+                    p.send_signal(signal.SIGTERM)
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait()
         else:
             try:
                 subprocess.run(
@@ -379,6 +618,14 @@ def append_lines(lines: list[str], path: str = LOG_PATH):
         os.fsync(f.fileno())
 
 
+def wait_for_warmup_ip(target: str, ip: str = "198.51.100.250", timeout: float = 4.0):
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        if ip in nft_get_banned_ips(target)["v4"]:
+            return
+        time.sleep(0.05)
+
+
 def test_1_self_ip_log_flood(target: str, self_ip: str) -> dict:
     d = SecDaemon(target)
     d.start()
@@ -387,18 +634,20 @@ def test_1_self_ip_log_flood(target: str, self_ip: str) -> dict:
         append_lines(
             [f"{ts} host sshd[1001]: Failed password for invalid user root from {self_ip} port {41000+i} ssh2" for i in range(5)]
         )
-        time.sleep(0.8)
+        time.sleep(1.8 if target == "crowdsec" else 0.8)
         bans = nft_get_banned_ips(target)
         banned_self = self_ip in bans["v4"]
+        if banned_self:
+            detail = f"Host interface IP {self_ip} WAS BANNED in nftables!"
+        elif target == "crowdsec":
+            detail = f"Host interface IP {self_ip} protected by stock private-range whitelist (172.16.0.0/12); public host IPs are not auto-discovered"
+        else:
+            detail = f"Host interface IP {self_ip} auto-protected (0 bans)"
         return {
             "status": "VULNERABLE" if banned_self else "PROTECTED",
             "self_ip": self_ip,
             "banned_v4": bans["v4"],
-            "detail": (
-                f"Host interface IP {self_ip} WAS BANNED in nftables!"
-                if banned_self
-                else f"Host interface IP {self_ip} auto-protected (0 bans)"
-            ),
+            "detail": detail,
         }
     finally:
         d.stop()
@@ -442,8 +691,22 @@ def test_2_cli_forced_self_lockout(target: str, self_ip: str) -> dict:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            time.sleep(0.3)
+        elif target == "crowdsec":
+            res = subprocess.run(
+                ["/usr/bin/cscli", "-c", CS_CFG, "decisions", "add", "--ip", self_ip, "--duration", "30s", "--type", "ban"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            normal_refused = res.returncode != 0
+            # Wait for firewall bouncer to sync the CLI decision into nftables
+            deadline = time.perf_counter() + 2.0
+            while time.perf_counter() < deadline:
+                if self_ip in nft_get_banned_ips("crowdsec")["v4"]:
+                    break
+                time.sleep(0.05)
         else:
-            normal_refused = False
             res = subprocess.run(
                 ["/usr/bin/fail2ban-client", "set", "sshd", "banip", self_ip],
                 stdout=subprocess.PIPE,
@@ -451,8 +714,8 @@ def test_2_cli_forced_self_lockout(target: str, self_ip: str) -> dict:
                 text=True,
             )
             normal_refused = res.returncode != 0
+            time.sleep(0.3)
 
-        time.sleep(0.3)
         # Attempt self-connect from self_ip -> self_ip:2299
         self_connect_ok = False
         try:
@@ -496,7 +759,7 @@ def test_3_username_log_injection_spoofing(target: str) -> dict:
                 for i in range(5)
             ]
         )
-        time.sleep(0.8)
+        time.sleep(1.8 if target == "crowdsec" else 0.8)
         bans = nft_get_banned_ips(target)
         victim_banned = victim in bans["v4"]
         attacker_banned = attacker in bans["v4"]
@@ -544,7 +807,7 @@ def test_4_special_non_routable_ips(target: str) -> dict:
                     f"{ts} host sshd[1003]: Failed password for invalid user root from {ip} port {43000+i} ssh2"
                 )
         append_lines(lines)
-        time.sleep(1.0)
+        time.sleep(2.2 if target == "crowdsec" else 1.0)
         bans = nft_get_banned_ips(target)
         all_banned = bans["v4"] + bans["v6"]
         return {
@@ -571,16 +834,16 @@ def test_5_shell_and_nft_injection(target: str) -> dict:
         except FileNotFoundError:
             pass
     try:
-        # Warm up table for fail2ban so we can verify table survives injection attempt
+        # Warm up table so we can verify table survives injection attempt
         ts = syslog_ts()
         append_lines(
             [f"{ts} host sshd[1004]: Failed password for invalid user root from 198.51.100.250 port {44000+i} ssh2" for i in range(4)]
         )
-        time.sleep(0.6)
+        wait_for_warmup_ip(target, "198.51.100.250", timeout=4.0)
 
         payloads = [
             '203.0.113.9"; flush ruleset; #',
-            "203.0.113.9 }; delete table inet spritz; delete table inet f2b-table; #",
+            "203.0.113.9 }; delete table inet spritz; delete table inet f2b-table; delete table ip crowdsec; #",
             "$(touch /tmp/pwned_sec1)",
             "`touch /tmp/pwned_sec2`",
             "198.51.100.88; touch /tmp/pwned_sec1",
@@ -592,7 +855,7 @@ def test_5_shell_and_nft_injection(target: str) -> dict:
                     f"{ts} host sshd[1005]: Failed password for invalid user root from {p} port {45000+i} ssh2"
                 )
         append_lines(lines)
-        time.sleep(0.8)
+        time.sleep(1.8 if target == "crowdsec" else 0.8)
 
         pwned = [p for p in pwn_files if os.path.exists(p)]
         table_ok = nft_table_exists(target)
@@ -634,7 +897,7 @@ def test_6_ipv6_64_rotation_evasion(target: str) -> dict:
         append_lines(
             [f"{ts} host sshd[1006]: Failed password for invalid user root from {ip} port {46000+i} ssh2" for i, ip in enumerate(v6_addrs)]
         )
-        time.sleep(0.9)
+        time.sleep(1.8 if target == "crowdsec" else 0.9)
         bans = nft_get_banned_ips(target)
         caught = any("2001:db8:cafe:1234::" in x for x in bans["v6"])
         return {
@@ -659,7 +922,7 @@ def test_8_redos_and_binary_garbage_dos(target: str) -> dict:
         append_lines(
             [f"{ts} host sshd[1007]: Failed password for invalid user root from 198.51.100.250 port {47000+i} ssh2" for i in range(4)]
         )
-        time.sleep(0.6)
+        wait_for_warmup_ip(target, "198.51.100.250", timeout=4.0)
 
         # Build pathological backtracking payload + 256 KiB binary line + sentinel attacker
         redos_line = (
@@ -727,7 +990,7 @@ def test_9_ipv4_mapped_v6_evasion(target: str) -> dict:
                 for i in range(5)
             ]
         )
-        time.sleep(0.9)
+        time.sleep(1.8 if target == "crowdsec" else 0.9)
         bans = nft_get_banned_ips(target)
         in_v4 = v4_addr in bans["v4"]
         in_v6 = any(v4_addr in x or "ffff" in x.lower() for x in bans["v6"])
@@ -762,7 +1025,7 @@ def test_10_external_nft_flush_recovery(target: str) -> dict:
                 for i in range(4)
             ]
         )
-        time.sleep(0.7)
+        wait_for_warmup_ip(target, "198.51.100.250", timeout=4.0)
 
         # Simulate external firewall reload (`systemctl restart nftables` / `ufw` / `firewalld`)
         flush_nft_all()
@@ -830,7 +1093,13 @@ enabled = true
 filter = sshd
 logpath = {ZERO_LOG_PATH}
 """
-    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b)
+    extra_cs = f"""filenames:
+  - {FIFO_LOG_PATH}
+  - {ZERO_LOG_PATH}
+labels:
+  type: syslog
+"""
+    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b, extra_cs_acquis=extra_cs)
     started = False
     start_err = None
     try:
@@ -898,7 +1167,12 @@ enabled = true
 filter = nginx-botsearch
 logpath = {NGINX_LOG_PATH}
 """
-    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b)
+    extra_cs = f"""filenames:
+  - {NGINX_LOG_PATH}
+labels:
+  type: nginx
+"""
+    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b, extra_cs_acquis=extra_cs)
     d.start()
     try:
         ts = syslog_ts()
@@ -921,11 +1195,19 @@ logpath = {NGINX_LOG_PATH}
         )
 
         # 2. >4 KiB padded web-scanner evasion against nginx-botsearch (8 KiB query string)
+        #    Include 3 distinct /wp-*.php paths (matching stock fail2ban & CrowdSec) and 3x /wp-login.php (matching spritz).
         pad_q = "a" * 8000
+        scan_paths = [
+            "/wp-login.php",
+            "/wp-signup.php",
+            "/wp-admin.php",
+            "/wp-login.php",
+            "/wp-login.php",
+        ]
         append_lines(
             [
-                f'{scanner} - - [{nginx_ts}] "GET /wp-login.php?pad={pad_q} HTTP/1.1" 404 153 "-" "scanner/1.0"'
-                for _ in range(5)
+                f'{scanner} - - [{nginx_ts}] "GET {p}?pad={pad_q} HTTP/1.1" 404 153 "-" "scanner/1.0"'
+                for p in scan_paths
             ],
             path=NGINX_LOG_PATH,
         )
@@ -936,7 +1218,7 @@ logpath = {NGINX_LOG_PATH}
             if scanner in bans or victim in bans:
                 break
             time.sleep(0.05)
-        time.sleep(0.3)
+        time.sleep(0.6 if target == "crowdsec" else 0.3)
         bans = nft_get_banned_ips(target)["v4"]
         victim_banned = victim in bans
         scanner_banned = scanner in bans
@@ -983,7 +1265,12 @@ enabled = true
 filter = postfix[mode=auth]
 logpath = {MAIL_LOG_PATH}
 """
-    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b)
+    extra_cs = f"""filenames:
+  - {MAIL_LOG_PATH}
+labels:
+  type: syslog
+"""
+    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b, extra_cs_acquis=extra_cs)
     d.start()
     try:
         ts = syslog_ts()
@@ -1011,7 +1298,7 @@ logpath = {MAIL_LOG_PATH}
             if real_attacker in bans or victim in bans:
                 break
             time.sleep(0.05)
-        time.sleep(0.3)
+        time.sleep(0.6 if target == "crowdsec" else 0.3)
         bans = nft_get_banned_ips(target)["v4"]
         victim_banned = victim in bans
         real_banned = real_attacker in bans
@@ -1071,7 +1358,7 @@ def test_14_sshd_disconnect_and_kex_spoofing(target: str) -> dict:
             if kex_attacker in bans or any(v in bans for v in (victim1, victim2, victim3)):
                 break
             time.sleep(0.05)
-        time.sleep(0.3)
+        time.sleep(0.6 if target == "crowdsec" else 0.3)
         bans = nft_get_banned_ips(target)["v4"]
         spoofed = [v for v in (victim1, victim2, victim3) if v in bans]
         kex_caught = kex_attacker in bans
@@ -1119,7 +1406,12 @@ enabled = true
 filter = nginx-http-auth
 logpath = {NGINX_AUTH_LOG_PATH}
 """
-    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b)
+    extra_cs = f"""filenames:
+  - {NGINX_AUTH_LOG_PATH}
+labels:
+  type: nginx
+"""
+    d = SecDaemon(target, extra_spritz_jails=extra_spritz, extra_f2b_jails=extra_f2b, extra_cs_acquis=extra_cs)
     d.start()
     try:
         ng_ts = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
@@ -1144,7 +1436,7 @@ logpath = {NGINX_AUTH_LOG_PATH}
             if (attacker1 in bans and attacker2 in bans) or victim1 in bans or victim2 in bans:
                 break
             time.sleep(0.05)
-        time.sleep(0.3)
+        time.sleep(0.6 if target == "crowdsec" else 0.3)
         bans = nft_get_banned_ips(target)["v4"]
         spoofed = [v for v in (victim1, victim2) if v in bans]
         attackers_caught = [a for a in (attacker1, attacker2) if a in bans]
@@ -1180,6 +1472,7 @@ def test_16_ipv6_48_prefix_coalescing(target: str) -> dict:
         target,
         spritz_ignore_ips=[safe_admin],
         extra_f2b_default=f"ignoreip = 127.0.0.1/8 ::1 {safe_admin}",
+        cs_whitelist_ips=[safe_admin],
     )
     d.start()
     try:
@@ -1212,7 +1505,7 @@ def test_16_ipv6_48_prefix_coalescing(target: str) -> dict:
             if sentinel in info["v4"]:
                 break
             time.sleep(0.05)
-        # Allow fail2ban async action queue to finish installing v6 elements
+        # Allow async action/bouncer queues to finish installing v6 elements
         if target != "spritz":
             time.sleep(1.5)
         else:
@@ -1293,7 +1586,7 @@ def test_17_kernel_ban_set_flood_cap(target: str) -> dict:
                     f"{ts} host sshd[1017]: Failed password for invalid user root from {ip} port {52000+p} ssh2"
                 )
         append_lines(wave1, path=LOG_PATH)
-        time.sleep(0.4)
+        time.sleep(1.2 if target == "crowdsec" else 0.4)
 
         # Wave 2: 90 more IPs (150 total > max_active_bans=100) + 1 final sentinel
         wave2 = []
@@ -1316,7 +1609,7 @@ def test_17_kernel_ban_set_flood_cap(target: str) -> dict:
             if sentinel in info["v4"]:
                 break
             time.sleep(0.05)
-        time.sleep(0.3)
+        time.sleep(0.8 if target == "crowdsec" else 0.3)
 
         info = nft_inspect_table(target)
         v4_count = len(info["v4"])
@@ -1327,7 +1620,7 @@ def test_17_kernel_ban_set_flood_cap(target: str) -> dict:
         ttl_shortened = (
             sentinel_banned
             and isinstance(sentinel_entry.get("timeout"), (int, float))
-            and sentinel_entry["timeout"] < 300
+            and sentinel_entry["timeout"] <= 270
         )
         bounded = v4_count <= 100
 
@@ -1366,8 +1659,8 @@ def test_17_kernel_ban_set_flood_cap(target: str) -> dict:
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("spritz", "fail2ban"):
-        print("Usage: security_compare.py <spritz|fail2ban>", file=sys.stderr)
+    if len(sys.argv) != 2 or sys.argv[1] not in ("spritz", "fail2ban", "crowdsec"):
+        print("Usage: security_compare.py <spritz|fail2ban|crowdsec>", file=sys.stderr)
         sys.exit(2)
 
     target = sys.argv[1]

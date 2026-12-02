@@ -39,25 +39,25 @@ IP / PREFIX                            REASON           EXPIRES      TIMEOUT
 - **Resilient & stateless**: Active bans survive daemon restarts, package upgrades, and `SIGHUP` reloads without interruption; external `nft flush ruleset` is auto-recovered; opt-in zero-DB progressive ban escalation (`ban_time_multiplier`) scales repeat offenders automatically.
 - **Fast, safe log ingestion**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, and optional `jails_dir` drop-in files ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 
-## Benchmarks (`spritz` vs `fail2ban`)
+## Benchmarks (`spritz` vs `fail2ban` vs `CrowdSec`)
 
-Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` + `nftables` all-ports drop) with apples-to-apples single-pattern SSH rules. Full methodology and raw data: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) · [`benchmarks/SECURITY_COMPARISON.md`](benchmarks/SECURITY_COMPARISON.md).
+Head-to-head Docker benchmarks against Debian Bookworm `fail2ban` (`pyinotify` + `nftables` all-ports drop) and `CrowdSec` Community Edition (`crowdsec` + `crowdsec-firewall-bouncer-nftables`, CAPI disabled, `update_frequency: 500ms`) with apples-to-apples single-pattern SSH rules. Full methodology and raw data: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) · [`benchmarks/SECURITY_COMPARISON.md`](benchmarks/SECURITY_COMPARISON.md).
 
-| Workload | `spritz` | `fail2ban` | Difference |
-|---|---:|---:|---|
-| Binary / package footprint | 3.39 MiB | 22.84 MiB | **6.7x smaller** |
-| Minimal runtime Docker image | 14.07 MiB | 118.81 MiB | **8.4x smaller** |
-| Cold startup (median) | 22.35 ms | 435.94 ms | **19.5x faster** |
-| Idle RAM (`VmRSS`) | 3.19 MiB | 17.44 MiB | **5.5x less RAM** |
-| Single-IP ban latency (p50) | 15.30 ms | 157.70 ms | **10.3x faster** |
-| 100k noise log ingestion | 1.94M lines/s | 28.5k lines/s | **68.1x faster** |
-| 200-ban attack burst (wall / CPU) | 0.036s / 20 ms | 2.525s / 2,800 ms | **70.7x faster / 140x less CPU** |
-| 50k spoofed-IP flood (wall / peak RSS) | 0.143s / 9.44 MiB | 5.818s / 69.16 MiB | **40.6x faster / 7.3x less RAM** |
-| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 780.0 ms | **Zero userspace CPU** |
-| Offline regex (100k lines, 10k matches) | 0.072s (1.40M lines/s) | 5.114s (19.6k lines/s) | **71.4x faster** |
-| 2k high-cardinality bans (wall / CPU) | 0.159s / 70 ms | 17.830s / 21,970 ms | **112.1x faster / 314x less CPU** |
-| IPv6 `/48` rotation flood (256 `/64`s) | 0.020s / **1 kernel elem** | 2.362s / 256 elems | **119x faster / 256x fewer elems** |
-| Live 17-vector exploit suite | **17/17 protected** | **7/17 protected** | 7 vulnerable, 3 partial |
+| Workload | `spritz` | `fail2ban` | `CrowdSec` | `spritz` Advantage |
+|---|---:|---:|---:|---|
+| Binary / package footprint | 3.39 MiB | 22.84 MiB | 345.35 MiB | **6.7x** vs f2b · **101.9x** vs CS |
+| Minimal runtime Docker image | 14.07 MiB | 118.81 MiB | 499.37 MiB | **8.4x** vs f2b · **35.5x** vs CS |
+| Cold startup (median) | 14.56 ms | 229.49 ms | 1,309.32 ms | **15.8x** vs f2b · **89.9x** vs CS |
+| Idle RAM (`VmRSS`) | 3.22 MiB | 17.64 MiB | 180.42 MiB | **5.5x** vs f2b · **56.0x** vs CS |
+| Single-IP ban latency (p50) | 10.22 ms | 154.16 ms | 949.64 ms | **15.1x** vs f2b · **92.9x** vs CS |
+| 100k noise log ingestion | 3.67M lines/s | 39.6k lines/s | 20.9k lines/s | **92.6x** vs f2b · **175.5x** vs CS |
+| 200-ban attack burst (wall / CPU) | 0.025s / 10 ms | 2.084s / 1,980 ms | 1.798s / 2,070 ms | **85.1x** vs f2b · **73.4x** vs CS |
+| 50k spoofed-IP flood (wall / peak RSS) | 0.080s / 9.44 MiB | 3.828s / 69.18 MiB | 6.721s / 1,036.21 MiB | **7.3x** less RAM vs f2b · **109.8x** vs CS |
+| 100-ban expiration (5s TTL) CPU | 0.0 ms (kernel TTL) | 430.0 ms | 30.0 ms | **Zero userspace CPU** |
+| Offline regex (100k lines, 10k matches) | 0.037s (2.70M/s) | 2.526s (39.6k/s) | 6.133s (16.3k/s) | **68.1x** vs f2b · **165.3x** vs CS |
+| 2k high-cardinality bans (wall / CPU) | 0.096s / 30 ms | 9.906s / 12,080 ms | 1.820s / 2,880 ms | **103.5x** vs f2b · **19.0x** vs CS |
+| IPv6 `/48` rotation flood (256 `/64`s) | 0.010s / **1 elem** | 1.660s / 256 elems | 0.804s / 256 elems | **256x fewer kernel elems** |
+| Live 17-vector exploit suite | **17/17 protected** | **7/17 protected** | **9/17 protected** | f2b: 7 vuln / 3 partial · CS: 6 vuln / 2 partial |
 
 ## Quick Start
 
@@ -148,10 +148,10 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/build-docker.sh [--extract | --all-targets]  # Build static musl release & Alpine image
 ./scripts/test-docker.sh                               # Release unit, exploit & live nftables E2E tests
 ./scripts/test-deb-docker.sh                           # Build .deb & test signed APT install/upgrade/purge
-./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban
+./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban & CrowdSec
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
 ./scripts/security-check-docker.sh                     # Live 17-vector security gate (17/17 protected)
-./scripts/security-compare-docker.sh                   # Live 17-vector comparison vs fail2ban
+./scripts/security-compare-docker.sh                   # Live 17-vector comparison vs fail2ban & CrowdSec
 ```
 
 ## Documentation & Stability
