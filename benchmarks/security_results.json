@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-02T04:48:07Z",
+  "generated_at_utc": "2026-12-02T14:32:45Z",
   "environment": {
     "kernel": "6.17.0-40-generic",
     "arch": "x86_64",
@@ -65,8 +65,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 11.41,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 11.41 ms"
+        "recovery_ms": 8.91,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 8.91 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -146,6 +146,15 @@
         "ttl_shortened": true,
         "detail": "Bounded 151-IP flood to 100/100 kernel elements via soonest-to-expire eviction; sentinel 198.51.100.117 banned with shortened TTL (30s < 300s), comment shed, and 0 per-element counters"
       },
+      "signed_feed_substitution_and_rollback": {
+        "status": "PROTECTED",
+        "initial_https_loaded": true,
+        "blocked_rollback_replay": true,
+        "blocked_cross_feed_swap": true,
+        "cloud_rejected_both": true,
+        "core_rejected_both": true,
+        "detail": "Over HTTPS, both spritz-cloud and spritz core rejected validly signed cross-feed substitution (feed_id mismatch) and unexpired rollback replay (serial 9 < 10) while keeping active feeds intact"
+      },
       "cross_service_and_established": {
         "status": "PROTECTED",
         "ban_installed": true,
@@ -222,8 +231,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 218.07,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 218.07 ms"
+        "recovery_ms": 166.89,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 166.89 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -295,6 +304,10 @@
         "comment_shed": true,
         "ttl_shortened": false,
         "detail": "UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (151 elements > 100 cap); no flood-pressure TTL shortening"
+      },
+      "signed_feed_substitution_and_rollback": {
+        "status": "N/A",
+        "detail": "Not applicable: stock fail2ban has no built-in external threat-feed or signed blocklist sync mechanism"
       },
       "cross_service_and_established": {
         "status": "VULNERABLE",
@@ -370,8 +383,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 954.43,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 954.43 ms"
+        "recovery_ms": 955.24,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 955.24 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -441,12 +454,19 @@
       },
       "kernel_ban_set_flood_cap": {
         "status": "VULNERABLE",
-        "kernel_v4_elements": 151,
+        "kernel_v4_elements": 144,
         "has_elem_counters": false,
-        "sentinel_banned": true,
-        "comment_shed": true,
+        "sentinel_banned": false,
+        "comment_shed": false,
         "ttl_shortened": false,
-        "detail": "UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (151 elements > 100 cap); no flood-pressure TTL shortening"
+        "detail": "UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (144 elements > 100 cap); new attacker 198.51.100.117 was NOT banned; no flood-pressure TTL shortening"
+      },
+      "signed_feed_substitution_and_rollback": {
+        "status": "VULNERABLE",
+        "initial_https_loaded": true,
+        "rollback_accepted": true,
+        "cross_feed_accepted": true,
+        "detail": "UNSIGNED FEED SUBSTITUTION & ROLLBACK ACCEPTED: CAPI links.blocklists[] carry no cryptographic signature, feed_id binding, or monotonic serial; CrowdSec accepted rollback replay 198.51.100.50 (older Last-Modified) into crowdsec-blacklists-lists-feed-a AND cross-feed swap 198.51.100.99 into crowdsec-blacklists-lists-feed-b"
       },
       "cross_service_and_established": {
         "status": "PROTECTED",
