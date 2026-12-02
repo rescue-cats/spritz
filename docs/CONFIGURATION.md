@@ -219,29 +219,32 @@ To automatically sync public or signed HTTPS feeds and optionally forward local 
 
 ### Alert Webhooks (`[webhooks.<name>]` in `cloud.toml`)
 
-Enabled `[webhooks.<name>]` targets require `[global].signal_socket` to be configured in both `spritz.toml` and `cloud.toml`. Deliveries run asynchronously from a bounded in-memory queue (never blocking feed syncs or `spritz` core) using the same HTTPS-only + SSRF-blocking HTTP client.
+Enabled `[webhooks.<name>]` targets require `[global].signal_socket` to be configured in both `spritz.toml` and `cloud.toml`. Deliveries run asynchronously from a bounded in-memory queue (never blocking feed syncs or `spritz` core) using the same HTTPS-only + SSRF-blocking HTTP client (with `RedirectAuthHeaders::Never`). You can verify any configured webhook before enabling it with `spritz-cloud test-webhook <name> -c /etc/spritz/cloud.toml`.
 
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Toggle webhook without deleting config. |
 | `url` | *(required)* | Strict `https://` destination URL (`http://` and SSRF destinations are rejected). |
-| `format` | `"json"` | Payload format: `"json"` (versioned `spritz-proto::ipc` JSON), `"slack"` (`{"text": ...}`), or `"discord"` (`{"content": ...}`). |
+| `format` | `"json"` | Payload format: `"json"` (versioned `spritz-proto::ipc` JSON), `"slack"` (`{"text": ...}`), `"discord"` (`{"content": ...}`), or `"ntfy"` (plain-text body with `Title`, `Priority`, and `Tags` headers). |
 | `events` | `["ban"]` | Non-empty list of event types to deliver (`"ban"`, `"status"`). |
 | `jails` | `[]` | Optional jail name filter for `ban` events (empty matches all jails). |
 | `min_strike` | `1` | Minimum escalation strike count required to fire a `ban` webhook (`>= 1`). |
 | `max_per_minute` | `30` | Per-webhook 60-second sliding-window rate limit (`1..=600`). |
-| `bearer_token` | *(none)* | Optional `Authorization: Bearer <token>` header. |
+| `bearer_token` | *(none)* | Optional `Authorization: Bearer <token>` header (mutually exclusive with `bearer_token_file`). |
+| `bearer_token_file` | *(none)* | Path to a regular UTF-8 secret file (max 4 KiB, reloaded on `SIGHUP`, world-readable warning in `check`). Also supported on `[feeds.<name>]` and `[upstream]`. |
 
 ### Batched HTTPS Upstream Signal Uploader (`[upstream]` in `cloud.toml`)
 
-Opt-in `[upstream]` collects validated `AF_UNIX` `signal_socket` events inside zero-capability `spritz-cloud`, batches them in a bounded queue (oldest-event shedding under prolonged outages so memory stays strictly capped), and posts versioned `spritz-proto::ipc::SignalBatch` JSON envelopes (`{"v": 1, "sent_at_unix": ..., "node_id": ..., "events": [...]}`) over the same HTTPS-only + SSRF-blocking transport with exponential retry backoff and graceful shutdown flushing.
+Opt-in `[upstream]` collects validated `AF_UNIX` `signal_socket` events inside zero-capability `spritz-cloud`, batches them in a bounded queue (oldest-event shedding under prolonged outages so memory stays strictly capped), and posts versioned `spritz-proto::ipc::SignalBatch` JSON envelopes (`{"v": 1, "sent_at_unix": ..., "node_id": ..., "events": [...]}`) over the same HTTPS-only + SSRF-blocking transport with a stable per-batch `Idempotency-Key` across retries, `Retry-After` clamping on `429`/`503`, poison-batch dropping on `400`/`413`/`422`, exponential retry backoff, and graceful shutdown flushing. See [`docs/PROTOCOL.md`](PROTOCOL.md) for the complete wire specification.
 
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Toggle upstream signal batching without deleting config. |
 | `url` | *(required)* | Strict `https://` collector endpoint (`http://` and SSRF destinations are rejected). |
 | `node_id` | *(none)* | Optional node identifier (`1..=64` ASCII alphanumeric, `-`, `_`, `.`). Omit for anonymous signal sharing. |
-| `bearer_token` | *(none)* | Optional `Authorization: Bearer <token>` header. |
+| `bearer_token` | *(none)* | Optional `Authorization: Bearer <token>` header (mutually exclusive with `bearer_token_file`). |
+| `bearer_token_file` | *(none)* | Path to a regular UTF-8 secret file (max 4 KiB, reloaded on `SIGHUP`). |
+| `compress` | `"none"` | Upload payload encoding: `"none"` (plain UTF-8 JSON) or `"gzip"` (`Content-Encoding: gzip`). |
 | `events` | `["ban"]` | Non-empty list of event types to batch (`"ban"`, `"status"`). |
 | `jails` | `[]` | Optional jail name filter for `ban` events (empty matches all jails). |
 | `min_strike` | `1` | Minimum escalation strike count required to include a `ban` event (`>= 1`). |
@@ -273,4 +276,4 @@ sudo spritz check --strict                 # Validate config, regex safety, and 
 
 Starting with `v1.0.0`, `spritz` follows Semantic Versioning (`MAJOR.MINOR.PATCH`):
 - **Covered by SemVer 1.0:** CLI subcommands/flags/exit codes, `spritz.toml` keys/defaults, `status --json` fields, `status --prometheus` metric/label names, and `--log-format json` core fields (`ts`, `level`, `event`, `ban` fields). New optional fields or metrics may be added in minor releases.
-- **Not covered by SemVer:** Internal Rust modules exposed in `src/lib.rs` (present solely for integration tests) and human-readable text log formatting.
+- **Not covered by SemVer:** Internal Rust modules under `crates/*/src/` (present solely for binary/integration tests) and human-readable text log formatting.

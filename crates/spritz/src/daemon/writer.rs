@@ -87,10 +87,13 @@ impl ActiveBanState {
                 return true;
             }
         }
+        // If an enclosing `/48` or `/24` prefix ban is already active in the kernel, suppress
+        // child `/64`/`/32` insertions for its remaining lifetime so buffered or ongoing rotation
+        // floods cannot re-populate child sets right after promotion.
         let parent = key.parent_v6_48().or_else(|| key.parent_v4_24());
         if let Some(p) = parent {
             if let Some(&parent_until) = self.bans.get(&p) {
-                if parent_until > now && new_until.map(|u| u <= parent_until).unwrap_or(true) {
+                if parent_until > now {
                     return true;
                 }
             }
@@ -1441,13 +1444,15 @@ fail_regexes = ['from <HOST>$']
         assert_eq!(writer.active_bans.len(), 1);
         assert!(writer.active_bans.bans.contains_key(&parent_48));
 
-        // 3. Subsequent /64 inside the promoted /48 with <= remaining TTL is skipped (covered).
+        // 3. Subsequent /64 inside the promoted /48 (even arriving later with a newer deadline)
+        // is skipped while the parent /48 remains active so rotation floods cannot re-pollute banned_v6.
         writer.apply_ban_triggers(&[BanTrigger {
             key: IpKey::from_ip("2001:db8:aaaa:99::1".parse().unwrap()),
             jail_idx: 0,
-            now: t0 + Duration::from_secs(1),
+            now: t0 + Duration::from_secs(5),
         }]);
         assert!(writer.pending_bans.is_empty());
+        assert_eq!(writer.active_bans.len(), 1);
 
         // 4. 4 /64s inside 2001:db8:beef::/48 MUST NOT coalesce because 2001:db8:beef:ffff::1 is ignored.
         let ignored_parent_batch: Vec<BanTrigger> = (1..=4u16)

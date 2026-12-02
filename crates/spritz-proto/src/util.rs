@@ -38,12 +38,26 @@ impl fmt::Display for RegularFileError {
 
 impl std::error::Error for RegularFileError {}
 
+struct RegularFileRead {
+    bytes: Vec<u8>,
+    mtime: Option<SystemTime>,
+    mode: Option<u32>,
+}
+
 /// Safely open a file with `O_NONBLOCK | O_CLOEXEC`, verify `S_ISREG` (rejecting FIFOs, sockets,
 /// and device nodes while preserving symlinks to regular files), and read at most `max_bytes`.
 pub fn read_regular_file_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, Option<SystemTime>), RegularFileError> {
+    let read = read_regular_file_bounded_inner(path, max_bytes)?;
+    Ok((read.bytes, read.mtime))
+}
+
+fn read_regular_file_bounded_inner(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<RegularFileRead, RegularFileError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -66,6 +80,13 @@ pub fn read_regular_file_bounded(
         });
     }
     let mtime = meta.modified().ok();
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     let mut limited = file.take(max_bytes as u64 + 1);
     limited
@@ -77,7 +98,11 @@ pub fn read_regular_file_bounded(
             max_bytes,
         });
     }
-    Ok((buf, mtime))
+    Ok(RegularFileRead {
+        bytes: buf,
+        mtime,
+        mode,
+    })
 }
 
 /// Safely read a bounded UTF-8 regular file (config, drop-in, etc.), returning contextual errors.
@@ -86,7 +111,18 @@ pub fn read_regular_utf8_file_bounded(
     max_bytes: usize,
     kind: &str,
 ) -> Result<String, String> {
-    let (bytes, _) = read_regular_file_bounded(path, max_bytes).map_err(|e| match e {
+    let (content, _) = read_regular_utf8_file_bounded_with_mode(path, max_bytes, kind)?;
+    Ok(content)
+}
+
+/// Safely read a bounded UTF-8 regular file and return its POSIX permission mode (`0o7777` bits)
+/// obtained from the exact same `fstat` call on the opened file descriptor (zero path-reopen TOCTOU).
+pub fn read_regular_utf8_file_bounded_with_mode(
+    path: &Path,
+    max_bytes: usize,
+    kind: &str,
+) -> Result<(String, Option<u32>), String> {
+    let read = read_regular_file_bounded_inner(path, max_bytes).map_err(|e| match e {
         RegularFileError::Io(msg) => format!("failed to read {kind} '{}': {msg}", path.display()),
         RegularFileError::NonRegularFile(_) => {
             format!("refusing to read non-regular {kind} '{}'", path.display())
@@ -96,8 +132,9 @@ pub fn read_regular_utf8_file_bounded(
             path.display()
         ),
     })?;
-    String::from_utf8(bytes)
-        .map_err(|e| format!("{kind} '{}' is not valid UTF-8: {e}", path.display()))
+    let text = String::from_utf8(read.bytes)
+        .map_err(|e| format!("{kind} '{}' is not valid UTF-8: {e}", path.display()))?;
+    Ok((text, read.mode))
 }
 
 /// Parse a non-zero human-readable duration (`>= 1s` and `<= MAX_DURATION_SECS`) compatible with

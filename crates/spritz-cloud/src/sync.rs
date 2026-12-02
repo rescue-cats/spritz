@@ -74,6 +74,23 @@ impl SafeResolver {
     }
 }
 
+/// Redact URL userinfo (`user:pass@`), path, query, and fragment before writing to logs,
+/// errors, stdout, or `state_path`, retaining only `scheme://host[:port]` (or `<redacted-url>`
+/// if the input cannot be parsed as a URI with scheme and host).
+pub(crate) fn redact_url_for_log(raw: &str) -> String {
+    let without_fragment = raw.trim().split('#').next().unwrap_or("");
+    let Ok(uri) = without_fragment.parse::<Uri>() else {
+        return "<redacted-url>".to_string();
+    };
+    let (Some(scheme), Some(host)) = (uri.scheme_str(), uri.host()) else {
+        return "<redacted-url>".to_string();
+    };
+    match uri.port_u16() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
 impl Resolver for SafeResolver {
     fn resolve(
         &self,
@@ -81,10 +98,11 @@ impl Resolver for SafeResolver {
         config: &UreqConfig,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let redacted = redact_url_for_log(&uri.to_string());
         if uri.scheme_str() != Some("https") {
             return Err(ureq::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("refusing non-HTTPS URI '{uri}'"),
+                format!("refusing non-HTTPS URI '{redacted}'"),
             )));
         }
         let addrs = self.inner.resolve(uri, config, timeout)?;
@@ -93,7 +111,7 @@ impl Resolver for SafeResolver {
                 return Err(ureq::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
-                        "refusing to connect to blocked address '{}' for '{uri}'",
+                        "refusing to connect to blocked address '{}' for '{redacted}'",
                         addr.ip()
                     ),
                 )));
@@ -124,18 +142,28 @@ fn load_ca_certs_pem(path: &Path) -> Result<Vec<Certificate<'static>>, String> {
 }
 
 pub fn build_agent(timeout: Duration, ca_cert: Option<&Path>) -> Result<Agent, String> {
-    build_agent_with_resolver(timeout, ca_cert, SafeResolver::production())
+    build_agent_with_resolver(timeout, ca_cert, SafeResolver::production(), 3)
+}
+
+/// Build an HTTPS-only, SSRF-hardened agent with HTTP redirects disabled (`max_redirects = 0`).
+/// Used for `POST` endpoints (`[webhooks.*]` and `[upstream]`) so `301`/`302`/`303` cannot
+/// silently convert `POST` into `GET` and discard payloads, and `307`/`308` cannot re-POST
+/// alerts or telemetry batches to an unconfigured host.
+pub fn build_no_redirect_agent(timeout: Duration, ca_cert: Option<&Path>) -> Result<Agent, String> {
+    build_agent_with_resolver(timeout, ca_cert, SafeResolver::production(), 0)
 }
 
 fn build_agent_with_resolver(
     timeout: Duration,
     ca_cert: Option<&Path>,
     resolver: SafeResolver,
+    max_redirects: u32,
 ) -> Result<Agent, String> {
     let mut builder = Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(timeout))
-        .max_redirects(3)
+        .max_redirects(max_redirects)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .user_agent(format!("spritz-cloud/{}", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false);
 
@@ -162,16 +190,17 @@ pub fn sync_feed(
     feed: &FeedSourceConfig,
     cache: &mut FeedHttpCache,
 ) -> Result<SyncOutcome, String> {
+    let redacted_url = redact_url_for_log(&feed.url);
     if !feed.url.trim().starts_with("https://") {
         return Err(format!(
-            "refusing non-HTTPS feed URL '{}' (plain http:// is never allowed)",
-            feed.url
+            "refusing non-HTTPS feed URL '{redacted_url}' (plain http:// is never allowed)"
         ));
     }
     if let Some(ref sig_url) = feed.signature_url {
         if !sig_url.trim().starts_with("https://") {
+            let redacted_sig_url = redact_url_for_log(sig_url);
             return Err(format!(
-                "refusing non-HTTPS signature URL '{sig_url}' (plain http:// is never allowed)"
+                "refusing non-HTTPS signature URL '{redacted_sig_url}' (plain http:// is never allowed)"
             ));
         }
     }
@@ -189,14 +218,14 @@ pub fn sync_feed(
 
     let resp = req
         .call()
-        .map_err(|e| format!("HTTPS request to '{}' failed: {e}", feed.url))?;
+        .map_err(|e| format!("HTTPS request to '{redacted_url}' failed: {e}"))?;
 
     let status = resp.status().as_u16();
     if status == 304 {
         return Ok(SyncOutcome::NotModified);
     }
     if !(200..300).contains(&status) {
-        return Err(format!("HTTP {} while fetching '{}'", status, feed.url));
+        return Err(format!("HTTP {status} while fetching '{redacted_url}'"));
     }
 
     let new_etag = resp
@@ -211,26 +240,27 @@ pub fn sync_feed(
         .map(String::from);
 
     let feed_bytes = read_bounded(resp.into_body().into_reader(), feed.policy.max_file_bytes)
-        .map_err(|e| format!("failed reading body from '{}': {e}", feed.url))?;
+        .map_err(|e| format!("failed reading body from '{redacted_url}': {e}"))?;
 
     // Optional detached Ed25519 signature fetch & verification before writing anything to disk.
     let mut verified_serial: Option<u64> = None;
     let sig_bytes = if let Some(ref sig_url) = feed.signature_url {
+        let redacted_sig_url = redact_url_for_log(sig_url);
         let mut sreq = agent.get(sig_url);
         if let Some(ref token) = feed.bearer_token {
             sreq = sreq.header("Authorization", &format!("Bearer {token}"));
         }
         let sresp = sreq
             .call()
-            .map_err(|e| format!("HTTPS request to signature '{sig_url}' failed: {e}"))?;
+            .map_err(|e| format!("HTTPS request to signature '{redacted_sig_url}' failed: {e}"))?;
         let sstatus = sresp.status().as_u16();
         if !(200..300).contains(&sstatus) {
             return Err(format!(
-                "HTTP {sstatus} while fetching signature '{sig_url}'"
+                "HTTP {sstatus} while fetching signature '{redacted_sig_url}'"
             ));
         }
         let sb = read_bounded(sresp.into_body().into_reader(), MAX_SIG_DOWNLOAD_BYTES)
-            .map_err(|e| format!("failed reading signature from '{sig_url}': {e}"))?;
+            .map_err(|e| format!("failed reading signature from '{redacted_sig_url}': {e}"))?;
         if !feed.policy.public_keys_hex.is_empty() {
             let sig_text = std::str::from_utf8(&sb)
                 .map_err(|_| "downloaded signature is not valid UTF-8".to_string())?;
@@ -345,7 +375,7 @@ pub fn atomic_write_file_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::{IpAddr, TcpListener};
@@ -395,7 +425,7 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
 -----END PRIVATE KEY-----
 ";
 
-    fn test_server_tls_config() -> Arc<rustls::ServerConfig> {
+    pub(crate) fn test_server_tls_config() -> Arc<rustls::ServerConfig> {
         let cert = CertificateDer::from_pem_slice(TEST_LEAF_CERT_PEM).unwrap();
         let key = PrivateKeyDer::from_pem_slice(TEST_LEAF_KEY_PEM).unwrap();
         let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -407,6 +437,59 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
         .with_single_cert(vec![cert], key)
         .unwrap();
         Arc::new(cfg)
+    }
+
+    pub(crate) fn build_loopback_test_agent(dir: &Path) -> Agent {
+        let ca_path = dir.path_or_self().join("test-ca.pem");
+        fs::write(&ca_path, TEST_CA_PEM).unwrap();
+        build_agent_with_resolver(
+            Duration::from_secs(5),
+            Some(&ca_path),
+            SafeResolver::with_loopback_for_test(true),
+            3,
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn build_loopback_no_redirect_test_agent(dir: &Path) -> Agent {
+        let ca_path = dir.path_or_self().join("test-ca.pem");
+        fs::write(&ca_path, TEST_CA_PEM).unwrap();
+        build_agent_with_resolver(
+            Duration::from_secs(5),
+            Some(&ca_path),
+            SafeResolver::with_loopback_for_test(true),
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn redact_url_for_log_strips_userinfo_path_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_log("https://ntfy.sh/my-secret-topic?auth=tok123#frag"),
+            "https://ntfy.sh"
+        );
+        assert_eq!(
+            redact_url_for_log("https://user:pass@hooks.slack.com:8443/services/T1/B2/SECRET"),
+            "https://hooks.slack.com:8443"
+        );
+        assert_eq!(
+            redact_url_for_log("https://[::1]:8443/v1/signals?k=v"),
+            "https://[::1]:8443"
+        );
+        assert_eq!(
+            redact_url_for_log("not a valid url with spaces"),
+            "<redacted-url>"
+        );
+    }
+
+    trait PathExt {
+        fn path_or_self(&self) -> &Path;
+    }
+    impl PathExt for Path {
+        fn path_or_self(&self) -> &Path {
+            self
+        }
     }
 
     #[test]
@@ -620,6 +703,7 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
             Duration::from_secs(5),
             Some(&ca_path),
             SafeResolver::with_loopback_for_test(true),
+            3,
         )
         .unwrap();
         let mut cache = FeedHttpCache::default();
@@ -689,5 +773,140 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
         assert_eq!(still_good.v6.len(), 1);
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn authenticated_feed_sends_bearer_and_strips_auth_across_redirects() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = build_loopback_test_agent(dir.path());
+        let tls_cfg = test_server_tls_config();
+
+        // Origin server + redirect target server (different port = cross-origin)
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+
+        let tls_origin = Arc::clone(&tls_cfg);
+        let tls_target = Arc::clone(&tls_cfg);
+        let leaked_auth = Arc::new(AtomicUsize::new(0));
+        let leaked_auth_srv = Arc::clone(&leaked_auth);
+
+        // Origin handles 2 requests:
+        // 1) /auth-ok -> requires Bearer tok-v22, returns 200
+        // 2) /redirect -> requires Bearer tok-v22, returns 302 to target server
+        let origin_srv = thread::spawn(move || {
+            for stream in origin.incoming().take(2) {
+                let mut tcp = stream.unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&tls_origin)).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req_line = String::new();
+                let mut auth_header = String::new();
+                {
+                    let mut reader = BufReader::new(&mut tls);
+                    reader.read_line(&mut req_line).unwrap();
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        if h == "\r\n" || h.is_empty() {
+                            break;
+                        }
+                        if h.to_ascii_lowercase().starts_with("authorization:") {
+                            auth_header = h.trim().to_string();
+                        }
+                    }
+                }
+                if auth_header != "authorization: Bearer tok-v22"
+                    && auth_header != "Authorization: Bearer tok-v22"
+                {
+                    tls.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .unwrap();
+                    continue;
+                }
+                if req_line.starts_with("GET /auth-ok ") {
+                    let body = b"198.51.100.42/32\n";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    tls.write_all(hdr.as_bytes()).unwrap();
+                    tls.write_all(body).unwrap();
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{}/final.list\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        target_addr.port()
+                    );
+                    tls.write_all(hdr.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let target_srv = thread::spawn(move || {
+            for stream in target.incoming().take(1) {
+                let mut tcp = stream.unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&tls_target)).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req_line = String::new();
+                {
+                    let mut reader = BufReader::new(&mut tls);
+                    reader.read_line(&mut req_line).unwrap();
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        if h == "\r\n" || h.is_empty() {
+                            break;
+                        }
+                        if h.to_ascii_lowercase().starts_with("authorization:") {
+                            leaked_auth_srv.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let body = b"203.0.113.99/32\n";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                tls.write_all(hdr.as_bytes()).unwrap();
+                tls.write_all(body).unwrap();
+            }
+        });
+
+        // 1. Direct authenticated feed succeeds
+        let mut cache = FeedHttpCache::default();
+        let feed_ok = FeedSourceConfig {
+            name: "priv".into(),
+            url: format!("https://127.0.0.1:{}/auth-ok", origin_addr.port()),
+            signature_url: None,
+            interval: Duration::from_secs(60),
+            output_path: dir.path().join("priv.list"),
+            policy: spritz_proto::feed::FeedPolicy::default(),
+            bearer_token: Some("tok-v22".into()),
+        };
+        let out = sync_feed(&agent, &feed_ok, &mut cache).unwrap();
+        assert!(matches!(out, SyncOutcome::Updated { v4_cidrs: 1, .. }));
+
+        // 2. Redirected authenticated feed MUST strip Authorization header before hitting redirect target
+        let mut cache2 = FeedHttpCache::default();
+        let feed_redir = FeedSourceConfig {
+            name: "redir".into(),
+            url: format!("https://127.0.0.1:{}/redirect", origin_addr.port()),
+            signature_url: None,
+            interval: Duration::from_secs(60),
+            output_path: dir.path().join("redir.list"),
+            policy: spritz_proto::feed::FeedPolicy::default(),
+            bearer_token: Some("tok-v22".into()),
+        };
+        let out2 = sync_feed(&agent, &feed_redir, &mut cache2).unwrap();
+        assert!(matches!(out2, SyncOutcome::Updated { v4_cidrs: 1, .. }));
+
+        origin_srv.join().unwrap();
+        target_srv.join().unwrap();
+        assert_eq!(
+            leaked_auth.load(Ordering::Relaxed),
+            0,
+            "Authorization header leaked across HTTP redirect!"
+        );
     }
 }

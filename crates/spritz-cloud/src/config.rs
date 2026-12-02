@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,7 +11,10 @@ use spritz_proto::feed::{
     HARD_MIN_V6_PREFIX,
 };
 use spritz_proto::ipc::{validate_node_id, MAX_SIGNAL_BATCH_EVENTS};
-use spritz_proto::util::{parse_duration_nonzero, read_regular_utf8_file_bounded};
+use spritz_proto::util::{
+    parse_duration_nonzero, read_regular_utf8_file_bounded,
+    read_regular_utf8_file_bounded_with_mode,
+};
 
 pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
 pub const DEFAULT_FEEDS_DIR: &str = "/var/lib/spritz/feeds";
@@ -21,6 +25,7 @@ pub const DEFAULT_UPSTREAM_FLUSH_SECS: u64 = 30;
 pub const DEFAULT_UPSTREAM_MAX_BATCH: usize = 50;
 const MAX_WEBHOOK_PER_MINUTE: u32 = 600;
 const MAX_CLOUD_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOKEN_FILE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +42,26 @@ pub enum WebhookFormat {
     Json,
     Slack,
     Discord,
+    Ntfy,
+}
+
+impl WebhookFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WebhookFormat::Json => "json",
+            WebhookFormat::Slack => "slack",
+            WebhookFormat::Discord => "discord",
+            WebhookFormat::Ntfy => "ntfy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamCompression {
+    #[default]
+    None,
+    Gzip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -66,6 +91,9 @@ struct RawUpstream {
     url: String,
     node_id: Option<String>,
     bearer_token: Option<String>,
+    bearer_token_file: Option<PathBuf>,
+    #[serde(default)]
+    compress: UpstreamCompression,
     #[serde(default)]
     events: Vec<WebhookEventKind>,
     #[serde(default)]
@@ -90,6 +118,7 @@ struct RawWebhook {
     min_strike: Option<u32>,
     max_per_minute: Option<u32>,
     bearer_token: Option<String>,
+    bearer_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -123,13 +152,14 @@ struct RawFeedSource {
     max_entries: Option<usize>,
     max_file_bytes: Option<usize>,
     bearer_token: Option<String>,
+    bearer_token_file: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FeedSourceConfig {
     pub name: String,
     pub url: String,
@@ -140,7 +170,30 @@ pub struct FeedSourceConfig {
     pub bearer_token: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for FeedSourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FeedSourceConfig")
+            .field("name", &self.name)
+            .field("url", &crate::sync::redact_url_for_log(&self.url))
+            .field(
+                "signature_url",
+                &self
+                    .signature_url
+                    .as_deref()
+                    .map(crate::sync::redact_url_for_log),
+            )
+            .field("interval", &self.interval)
+            .field("output_path", &self.output_path)
+            .field("policy", &self.policy)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct WebhookConfig {
     pub name: String,
     pub url: String,
@@ -152,16 +205,54 @@ pub struct WebhookConfig {
     pub bearer_token: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookConfig")
+            .field("name", &self.name)
+            .field("url", &crate::sync::redact_url_for_log(&self.url))
+            .field("format", &self.format)
+            .field("events", &self.events)
+            .field("jails", &self.jails)
+            .field("min_strike", &self.min_strike)
+            .field("max_per_minute", &self.max_per_minute)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct UpstreamConfig {
     pub url: String,
     pub node_id: Option<String>,
     pub bearer_token: Option<String>,
+    pub compress: UpstreamCompression,
     pub events: Vec<WebhookEventKind>,
     pub jails: Vec<String>,
     pub min_strike: u32,
     pub flush_interval: Duration,
     pub max_batch_size: usize,
+}
+
+impl fmt::Debug for UpstreamConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamConfig")
+            .field("url", &crate::sync::redact_url_for_log(&self.url))
+            .field("node_id", &self.node_id)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("compress", &self.compress)
+            .field("events", &self.events)
+            .field("jails", &self.jails)
+            .field("min_strike", &self.min_strike)
+            .field("flush_interval", &self.flush_interval)
+            .field("max_batch_size", &self.max_batch_size)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +267,15 @@ pub struct CloudConfig {
     pub feeds: Vec<FeedSourceConfig>,
     pub webhooks: Vec<WebhookConfig>,
     pub upstream: Option<UpstreamConfig>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookTestContext {
+    pub request_timeout: Duration,
+    pub ca_cert: Option<PathBuf>,
+    pub webhook: WebhookConfig,
+    pub warnings: Vec<String>,
 }
 
 impl CloudConfig {
@@ -185,9 +285,58 @@ impl CloudConfig {
         Self::parse_toml_inner(&raw, base_dir)
     }
 
+    /// Load a single `[webhooks.<name>]` definition for `spritz-cloud test-webhook`, allowing
+    /// operators to test a configured webhook even while `enabled = false` or before wiring
+    /// `global.signal_socket`.
+    pub fn load_for_webhook_test(
+        path: &Path,
+        webhook_name: &str,
+    ) -> Result<WebhookTestContext, String> {
+        let raw = read_regular_utf8_file_bounded(path, MAX_CLOUD_CONFIG_BYTES, "cloud config")?;
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        Self::parse_webhook_for_test_inner(&raw, base_dir, webhook_name)
+    }
+
     #[cfg(test)]
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
         Self::parse_toml_inner(input, None)
+    }
+
+    fn parse_webhook_for_test_inner(
+        input: &str,
+        base_dir: Option<&Path>,
+        webhook_name: &str,
+    ) -> Result<WebhookTestContext, String> {
+        let parsed: RawCloudConfig =
+            toml::from_str(input).map_err(|e| format!("failed to parse cloud TOML config: {e}"))?;
+        let ca_cert = resolve_optional_path(parsed.global.ca_cert, base_dir, "global.ca_cert")?;
+        let request_timeout = match parsed.global.request_timeout.as_deref() {
+            Some(s) => parse_duration_nonzero(s, "global.request_timeout")?,
+            None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        };
+        let Some(raw) =
+            parsed.webhooks.into_iter().find_map(
+                |(k, v)| {
+                    if k == webhook_name {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                },
+            )
+        else {
+            return Err(format!(
+                "webhook '{webhook_name}' not found in [webhooks.*]"
+            ));
+        };
+        let mut warnings = Vec::new();
+        let webhook = parse_webhook_entry(webhook_name.to_string(), raw, base_dir, &mut warnings)?;
+        Ok(WebhookTestContext {
+            request_timeout,
+            ca_cert,
+            webhook,
+            warnings,
+        })
     }
 
     fn parse_toml_inner(input: &str, base_dir: Option<&Path>) -> Result<Self, String> {
@@ -202,23 +351,7 @@ impl CloudConfig {
             return Err("global.output_dir cannot be empty".into());
         }
 
-        let ca_cert = match parsed.global.ca_cert {
-            Some(p) => {
-                if p.as_os_str().is_empty() {
-                    return Err("global.ca_cert cannot be empty".into());
-                }
-                let resolved = if p.is_relative() {
-                    match base_dir {
-                        Some(base) => base.join(p),
-                        None => p,
-                    }
-                } else {
-                    p
-                };
-                Some(resolved)
-            }
-            None => None,
-        };
+        let ca_cert = resolve_optional_path(parsed.global.ca_cert, base_dir, "global.ca_cert")?;
 
         let request_timeout = match parsed.global.request_timeout.as_deref() {
             Some(s) => parse_duration_nonzero(s, "global.request_timeout")?,
@@ -257,6 +390,7 @@ impl CloudConfig {
             None => None,
         };
 
+        let mut warnings = Vec::new();
         let mut feeds = Vec::new();
         for (name, raw) in parsed.feeds {
             if !raw.enabled {
@@ -267,6 +401,13 @@ impl CloudConfig {
             if let Some(ref sig_url) = raw.signature_url {
                 validate_https_url(sig_url, &format!("feeds.{name}.signature_url"))?;
             }
+            let bearer_token = resolve_bearer_token(
+                raw.bearer_token,
+                raw.bearer_token_file,
+                base_dir,
+                &format!("feeds.{name}"),
+                &mut warnings,
+            )?;
             if raw.public_key.is_some() && !raw.public_keys.is_empty() {
                 return Err(format!(
                     "feeds.{name}: specify either 'public_key' or 'public_keys', not both"
@@ -341,7 +482,7 @@ impl CloudConfig {
                     max_age: None,
                     public_keys_hex: raw_keys,
                 },
-                bearer_token: raw.bearer_token,
+                bearer_token,
             });
         }
 
@@ -350,40 +491,7 @@ impl CloudConfig {
             if !raw.enabled {
                 continue;
             }
-            validate_feed_id(&name).map_err(|e| format!("invalid webhook name '{name}': {e}"))?;
-            validate_https_url(&raw.url, &format!("webhooks.{name}.url"))?;
-            if let Some(ref token) = raw.bearer_token {
-                if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
-                    return Err(format!(
-                        "webhooks.{name}.bearer_token must be non-empty without control characters"
-                    ));
-                }
-            }
-            let events = if raw.events.is_empty() {
-                vec![WebhookEventKind::Ban]
-            } else {
-                raw.events
-            };
-            let min_strike = raw.min_strike.unwrap_or(1);
-            if min_strike == 0 {
-                return Err(format!("webhooks.{name}.min_strike must be >= 1"));
-            }
-            let max_per_minute = raw.max_per_minute.unwrap_or(DEFAULT_WEBHOOK_MAX_PER_MINUTE);
-            if !(1..=MAX_WEBHOOK_PER_MINUTE).contains(&max_per_minute) {
-                return Err(format!(
-                    "webhooks.{name}.max_per_minute must be in 1..={MAX_WEBHOOK_PER_MINUTE}"
-                ));
-            }
-            webhooks.push(WebhookConfig {
-                name,
-                url: raw.url,
-                format: raw.format,
-                events,
-                jails: raw.jails,
-                min_strike,
-                max_per_minute,
-                bearer_token: raw.bearer_token,
-            });
+            webhooks.push(parse_webhook_entry(name, raw, base_dir, &mut warnings)?);
         }
 
         if !webhooks.is_empty() && signal_socket.is_none() {
@@ -399,14 +507,13 @@ impl CloudConfig {
                 if let Some(ref node_id) = raw.node_id {
                     validate_node_id(node_id).map_err(|e| format!("upstream.node_id: {e}"))?;
                 }
-                if let Some(ref token) = raw.bearer_token {
-                    if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
-                        return Err(
-                            "upstream.bearer_token must be non-empty without control characters"
-                                .into(),
-                        );
-                    }
-                }
+                let bearer_token = resolve_bearer_token(
+                    raw.bearer_token,
+                    raw.bearer_token_file,
+                    base_dir,
+                    "upstream",
+                    &mut warnings,
+                )?;
                 let events = if raw.events.is_empty() {
                     vec![WebhookEventKind::Ban]
                 } else {
@@ -435,7 +542,8 @@ impl CloudConfig {
                 Some(UpstreamConfig {
                     url: raw.url,
                     node_id: raw.node_id,
-                    bearer_token: raw.bearer_token,
+                    bearer_token,
+                    compress: raw.compress,
                     events,
                     jails: raw.jails,
                     min_strike,
@@ -457,8 +565,122 @@ impl CloudConfig {
             feeds,
             webhooks,
             upstream,
+            warnings,
         })
     }
+}
+
+fn resolve_optional_path(
+    path: Option<PathBuf>,
+    base_dir: Option<&Path>,
+    field: &str,
+) -> Result<Option<PathBuf>, String> {
+    match path {
+        Some(p) => {
+            if p.as_os_str().is_empty() {
+                return Err(format!("{field} cannot be empty"));
+            }
+            let resolved = if p.is_relative() {
+                match base_dir {
+                    Some(base) => base.join(p),
+                    None => p,
+                }
+            } else {
+                p
+            };
+            Ok(Some(resolved))
+        }
+        None => Ok(None),
+    }
+}
+
+fn validate_bearer_token_value(token: &str, field: &str) -> Result<(), String> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{field} must be non-empty printable ASCII without whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_bearer_token(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+    base_dir: Option<&Path>,
+    section: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    if inline.is_some() && file.is_some() {
+        return Err(format!(
+            "{section}: specify either 'bearer_token' or 'bearer_token_file', not both"
+        ));
+    }
+    if let Some(token) = inline {
+        validate_bearer_token_value(&token, &format!("{section}.bearer_token"))?;
+        return Ok(Some(token));
+    }
+    if let Some(resolved) =
+        resolve_optional_path(file, base_dir, &format!("{section}.bearer_token_file"))?
+    {
+        let label = format!("{section}.bearer_token_file");
+        let (raw, mode) =
+            read_regular_utf8_file_bounded_with_mode(&resolved, MAX_TOKEN_FILE_BYTES, &label)?;
+        let token = raw.trim_end_matches(['\r', '\n']);
+        validate_bearer_token_value(token, &label)?;
+        if let Some(mode) = mode {
+            if mode & 0o004 != 0 {
+                warnings.push(format!(
+                    "{label} '{}' is world-readable (mode {:04o}); restrict permissions with chmod 0600 or 0640",
+                    resolved.display(),
+                    mode
+                ));
+            }
+        }
+        return Ok(Some(token.to_string()));
+    }
+    Ok(None)
+}
+
+fn parse_webhook_entry(
+    name: String,
+    raw: RawWebhook,
+    base_dir: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<WebhookConfig, String> {
+    validate_feed_id(&name).map_err(|e| format!("invalid webhook name '{name}': {e}"))?;
+    validate_https_url(&raw.url, &format!("webhooks.{name}.url"))?;
+    let bearer_token = resolve_bearer_token(
+        raw.bearer_token,
+        raw.bearer_token_file,
+        base_dir,
+        &format!("webhooks.{name}"),
+        warnings,
+    )?;
+    let events = if raw.events.is_empty() {
+        vec![WebhookEventKind::Ban]
+    } else {
+        raw.events
+    };
+    let min_strike = raw.min_strike.unwrap_or(1);
+    if min_strike == 0 {
+        return Err(format!("webhooks.{name}.min_strike must be >= 1"));
+    }
+    let max_per_minute = raw.max_per_minute.unwrap_or(DEFAULT_WEBHOOK_MAX_PER_MINUTE);
+    if !(1..=MAX_WEBHOOK_PER_MINUTE).contains(&max_per_minute) {
+        return Err(format!(
+            "webhooks.{name}.max_per_minute must be in 1..={MAX_WEBHOOK_PER_MINUTE}"
+        ));
+    }
+    Ok(WebhookConfig {
+        name,
+        url: raw.url,
+        format: raw.format,
+        events,
+        jails: raw.jails,
+        min_strike,
+        max_per_minute,
+        bearer_token,
+    })
 }
 
 fn validate_filename(s: &str, field: &str) -> Result<(), String> {
@@ -627,5 +849,149 @@ max_batch_size = 5000
 "#
         )
         .is_err());
+    }
+
+    #[test]
+    fn resolves_bearer_token_files_warns_world_readable_and_rejects_bad_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let feed_tok = dir.path().join("feed.tok");
+        let wh_tok = dir.path().join("wh.tok");
+        let up_tok = dir.path().join("up.tok");
+        std::fs::write(&feed_tok, "feed-secret-123\n").unwrap();
+        std::fs::write(&wh_tok, "wh-secret-456\r\n").unwrap();
+        std::fs::write(&up_tok, "up-secret-789\n").unwrap();
+        std::fs::set_permissions(&feed_tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&wh_tok, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&up_tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cfg_path = dir.path().join("cloud.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[global]
+output_dir = "/tmp/feeds"
+signal_socket = "/run/spritz/signals.sock"
+
+[feeds.private-hub]
+url = "https://hub.example.invalid/feeds/private.list"
+bearer_token_file = "feed.tok"
+
+[webhooks.ops-ntfy]
+url = "https://ntfy.example.invalid/spritz-alerts"
+format = "ntfy"
+bearer_token_file = "wh.tok"
+
+[webhooks.disabled-test]
+enabled = false
+url = "https://ntfy.example.invalid/disabled-topic"
+format = "ntfy"
+bearer_token_file = "feed.tok"
+
+[upstream]
+enabled = true
+url = "https://hub.example.invalid/v1/signals"
+node_id = "edge-01"
+compress = "gzip"
+bearer_token_file = "up.tok"
+"#,
+        )
+        .unwrap();
+
+        let cfg = CloudConfig::from_file(&cfg_path).unwrap();
+        assert_eq!(
+            cfg.feeds[0].bearer_token.as_deref(),
+            Some("feed-secret-123")
+        );
+        assert_eq!(cfg.webhooks.len(), 1);
+        assert_eq!(cfg.webhooks[0].format, WebhookFormat::Ntfy);
+        assert_eq!(
+            cfg.webhooks[0].bearer_token.as_deref(),
+            Some("wh-secret-456")
+        );
+        let up = cfg.upstream.as_ref().unwrap();
+        assert_eq!(up.bearer_token.as_deref(), Some("up-secret-789"));
+        assert_eq!(up.compress, UpstreamCompression::Gzip);
+        assert_eq!(cfg.warnings.len(), 1);
+        assert!(cfg.warnings[0].contains("world-readable"));
+
+        // Debug output MUST redact bearer tokens and URL paths/queries
+        let dbg_out = format!("{cfg:?}");
+        assert!(dbg_out.contains("<redacted>"), "{dbg_out}");
+        for secret in [
+            "feed-secret-123",
+            "wh-secret-456",
+            "up-secret-789",
+            "spritz-alerts",
+            "/v1/signals",
+        ] {
+            assert!(
+                !dbg_out.contains(secret),
+                "Debug leaked '{secret}': {dbg_out}"
+            );
+        }
+
+        // load_for_webhook_test loads even disabled webhooks without requiring signal_socket
+        let test_ctx = CloudConfig::load_for_webhook_test(&cfg_path, "disabled-test").unwrap();
+        assert_eq!(test_ctx.webhook.name, "disabled-test");
+        assert_eq!(test_ctx.webhook.format, WebhookFormat::Ntfy);
+        assert_eq!(
+            test_ctx.webhook.bearer_token.as_deref(),
+            Some("feed-secret-123")
+        );
+        assert!(CloudConfig::load_for_webhook_test(&cfg_path, "missing").is_err());
+
+        // Reject mutual exclusivity (inline bearer_token + bearer_token_file)
+        let both_path = dir.path().join("both.toml");
+        std::fs::write(
+            &both_path,
+            r#"
+[feeds.bad]
+url = "https://hub.example.invalid/feed.list"
+bearer_token = "inline"
+bearer_token_file = "feed.tok"
+"#,
+        )
+        .unwrap();
+        assert!(CloudConfig::from_file(&both_path).is_err());
+
+        // Reject CRLF header-injection token file
+        let crlf_tok = dir.path().join("crlf.tok");
+        std::fs::write(&crlf_tok, "good\r\nX-Injected: evil\n").unwrap();
+        let crlf_cfg = dir.path().join("crlf.toml");
+        std::fs::write(
+            &crlf_cfg,
+            r#"
+[feeds.bad]
+url = "https://hub.example.invalid/feed.list"
+bearer_token_file = "crlf.tok"
+"#,
+        )
+        .unwrap();
+        assert!(CloudConfig::from_file(&crlf_cfg).is_err());
+
+        // Reject empty token file
+        let empty_tok = dir.path().join("empty.tok");
+        std::fs::write(&empty_tok, "\n").unwrap();
+        let empty_cfg = dir.path().join("empty.toml");
+        std::fs::write(
+            &empty_cfg,
+            r#"
+[feeds.bad]
+url = "https://hub.example.invalid/feed.list"
+bearer_token_file = "empty.tok"
+"#,
+        )
+        .unwrap();
+        assert!(CloudConfig::from_file(&empty_cfg).is_err());
+
+        // Reject whitespace and non-ASCII (e.g. UTF-8 BOM) in bearer tokens
+        for bad_val in ["tok with space", "\u{feff}tok-bom", "tok\u{00e9}"] {
+            assert!(
+                validate_bearer_token_value(bad_val, "test.bearer_token").is_err(),
+                "expected rejection for token {bad_val:?}"
+            );
+        }
     }
 }
