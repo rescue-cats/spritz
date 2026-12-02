@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.100-bookworm AS builder
+FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
 
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
@@ -37,7 +37,7 @@ COPY spritz.toml.example ./spritz.toml.example
 RUN cargo test --release --locked --target "$(cat /tmp/musl-target)"
 
 # Cross-compilation stage: builds fully static Linux musl release binaries (x86_64 & aarch64)
-FROM rust:1.100-bookworm AS cross-builder
+FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS cross-builder
 
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
@@ -68,7 +68,7 @@ RUN mkdir -p /out && \
     done
 
 # Minimal Alpine runtime image with nftables (runs the fully static musl binary)
-FROM alpine:3.24 AS runtime
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
 
 RUN apk add --no-cache nftables ca-certificates
 
@@ -79,7 +79,7 @@ ENTRYPOINT ["/usr/local/bin/spritz"]
 CMD ["run", "-c", "/etc/spritz/spritz.toml"]
 
 # E2E & benchmark harness image: stays on debian:bookworm-slim for apples-to-apples nftables comparisons against fail2ban
-FROM debian:bookworm-slim AS e2e
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS e2e
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends nftables iproute2 ca-certificates python3 \
