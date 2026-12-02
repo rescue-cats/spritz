@@ -1,5 +1,6 @@
 mod config;
 mod sync;
+mod webhook;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use ureq::Agent;
 
 use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
 use sync::{atomic_write_file_mode, build_agent, sync_feed, FeedHttpCache, SyncOutcome};
+use webhook::{WebhookDispatcherHandle, WebhookEventSender};
 
 const VERSION: &str = match option_env!("SPRITZ_VERSION") {
     Some(v) => {
@@ -151,7 +153,7 @@ fn log_format_from_u8(val: u8) -> LogFormat {
     }
 }
 
-fn emit_log(
+pub(crate) fn emit_log(
     log_format: LogFormat,
     level: &str,
     event: &str,
@@ -218,9 +220,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             let cfg = CloudConfig::from_file(&config)?;
             let _ = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
             println!(
-                "Cloud config OK: output_dir={} feeds={} timeout={}s signal_socket={}",
+                "Cloud config OK: output_dir={} feeds={} webhooks={} timeout={}s signal_socket={}",
                 cfg.output_dir.display(),
                 cfg.feeds.len(),
+                cfg.webhooks.len(),
                 cfg.request_timeout.as_secs(),
                 cfg.signal_socket
                     .as_ref()
@@ -460,7 +463,11 @@ struct ActiveIpcListener {
 }
 
 impl ActiveIpcListener {
-    fn spawn(path: PathBuf, log_format: Arc<AtomicU8>) -> Result<Self, String> {
+    fn spawn(
+        path: PathBuf,
+        log_format: Arc<AtomicU8>,
+        webhook_tx: Option<WebhookEventSender>,
+    ) -> Result<Self, String> {
         let listener = SignalListener::bind(path.clone(), SIGNAL_SOCKET_MODE)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
@@ -472,6 +479,9 @@ impl ActiveIpcListener {
                         Ok(Some(event)) => {
                             let fmt = log_format_from_u8(log_format.load(Ordering::Relaxed));
                             log_ipc_event(fmt, &event);
+                            if let Some(ref tx) = webhook_tx {
+                                let _ = tx.try_send(event);
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -567,6 +577,7 @@ struct CloudRuntime {
     agent: Agent,
     log_format: LogFormat,
     shared_log_format: Arc<AtomicU8>,
+    webhook_dispatcher: WebhookDispatcherHandle,
     ipc_listener: Option<ActiveIpcListener>,
     caches: Vec<FeedHttpCache>,
     next_due: Vec<Instant>,
@@ -582,12 +593,16 @@ impl CloudRuntime {
             return Err("no enabled feeds or signal_socket found in cloud config".into());
         }
         let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+        let webhook_agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
         let log_format = log_format_override.unwrap_or(cfg.log_format);
         let shared_log_format = Arc::new(AtomicU8::new(log_format_to_u8(log_format)));
+        let webhook_dispatcher =
+            WebhookDispatcherHandle::spawn(webhook_agent, cfg.webhooks.clone(), log_format);
         let ipc_listener = match cfg.signal_socket.clone() {
             Some(sock) => Some(ActiveIpcListener::spawn(
                 sock,
                 Arc::clone(&shared_log_format),
+                webhook_dispatcher.event_sender(),
             )?),
             None => None,
         };
@@ -602,6 +617,7 @@ impl CloudRuntime {
             agent,
             log_format,
             shared_log_format,
+            webhook_dispatcher,
             ipc_listener,
             caches,
             next_due: vec![Instant::now(); count],
@@ -657,8 +673,30 @@ impl CloudRuntime {
                 return;
             }
         };
+        let new_webhook_agent = match build_agent(
+            new_cfg.request_timeout,
+            new_cfg.ca_cert.as_deref(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                emit_log(
+                    self.log_format,
+                    "error",
+                    "cloud_reload_error",
+                    || {
+                        format!(
+                                "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
+                            )
+                    },
+                    || json!({ "error": e }),
+                );
+                return;
+            }
+        };
 
         let new_log_format = log_format_override.unwrap_or(new_cfg.log_format);
+        self.webhook_dispatcher
+            .reload(new_webhook_agent, new_cfg.webhooks.clone(), new_log_format);
         // Rebind signal_socket only when its configured path actually changed.
         let socket_changed = self.ipc_listener.as_ref().map(|l| l.path.as_path())
             != new_cfg.signal_socket.as_deref();
@@ -667,7 +705,11 @@ impl CloudRuntime {
                 old_ipc.shutdown();
             }
             if let Some(sock) = new_cfg.signal_socket.clone() {
-                match ActiveIpcListener::spawn(sock, Arc::clone(&self.shared_log_format)) {
+                match ActiveIpcListener::spawn(
+                    sock,
+                    Arc::clone(&self.shared_log_format),
+                    self.webhook_dispatcher.event_sender(),
+                ) {
                     Ok(listener) => self.ipc_listener = Some(listener),
                     Err(e) => {
                         emit_log(
@@ -747,6 +789,7 @@ impl CloudRuntime {
         if let Some(ipc) = self.ipc_listener.take() {
             ipc.shutdown();
         }
+        self.webhook_dispatcher.shutdown();
     }
 }
 
