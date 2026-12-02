@@ -232,6 +232,28 @@ Enabled `[webhooks.<name>]` targets require `[global].signal_socket` to be confi
 | `max_per_minute` | `30` | Per-webhook 60-second sliding-window rate limit (`1..=600`). |
 | `bearer_token` | *(none)* | Optional `Authorization: Bearer <token>` header. |
 
+### Batched HTTPS Upstream Signal Uploader (`[upstream]` in `cloud.toml`)
+
+Opt-in `[upstream]` collects validated `AF_UNIX` `signal_socket` events inside zero-capability `spritz-cloud`, batches them in a bounded queue (oldest-event shedding under prolonged outages so memory stays strictly capped), and posts versioned `spritz-proto::ipc::SignalBatch` JSON envelopes (`{"v": 1, "sent_at_unix": ..., "node_id": ..., "events": [...]}`) over the same HTTPS-only + SSRF-blocking transport with exponential retry backoff and graceful shutdown flushing.
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `true` | Toggle upstream signal batching without deleting config. |
+| `url` | *(required)* | Strict `https://` collector endpoint (`http://` and SSRF destinations are rejected). |
+| `node_id` | *(none)* | Optional node identifier (`1..=64` ASCII alphanumeric, `-`, `_`, `.`). Omit for anonymous signal sharing. |
+| `bearer_token` | *(none)* | Optional `Authorization: Bearer <token>` header. |
+| `events` | `["ban"]` | Non-empty list of event types to batch (`"ban"`, `"status"`). |
+| `jails` | `[]` | Optional jail name filter for `ban` events (empty matches all jails). |
+| `min_strike` | `1` | Minimum escalation strike count required to include a `ban` event (`>= 1`). |
+| `flush_interval` | `"30s"` | Maximum time between batch flushes when events are queued. |
+| `max_batch_size` | `50` | Maximum events per HTTPS POST (`1..=500`). |
+
+### `spritz-cloud` Health & Prometheus Textfile Observability
+
+Like `spritz` core, `spritz-cloud` opens **zero inbound TCP ports**. Configure optional `[global]` file paths in `/etc/spritz/cloud.toml` for atomic observability:
+- `state_path = "/run/spritz/cloud-status.json"` — atomically written JSON health snapshot (`0640`), inspectable via `spritz-cloud status [-c /etc/spritz/cloud.toml] [--state <path>] [--json | --prometheus]`.
+- `metrics_path = "/var/lib/node_exporter/textfile_collector/spritz-cloud.prom"` — atomically written Prometheus textfile (`0644`) exporting `spritz_cloud_up`, `spritz_cloud_feed_{v4,v6}_cidrs`, `spritz_cloud_feed_last_sync_timestamp_seconds`, `spritz_cloud_feed_consecutive_failures`, `spritz_cloud_feed_sync_total`, `spritz_cloud_ipc_events_total`, `spritz_cloud_webhook_deliveries_total`, and `spritz_cloud_upstream_{batches_total,events_sent_total,events_dropped_total,consecutive_failures}`.
+
 ---
 
 ## Curated Jail Profiles (`spritz init` & `spritz jail`)

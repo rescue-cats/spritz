@@ -74,23 +74,24 @@ sudo apt-get update && sudo apt-get install -y spritz
 sudo systemctl enable --now spritz
 ```
 
-### RHEL / Fedora / AlmaLinux / Rocky (RPM)
+### RHEL / Fedora / AlmaLinux / Rocky (DNF / RPM)
 
-Download the `.rpm` package (`x86_64` & `aarch64`) from [Releases](https://github.com/rescue-cats/spritz/releases) and install with `dnf`:
+Install from the GPG-signed RPM repository (`x86_64` & `aarch64`), or download `.rpm` packages directly from [Releases](https://github.com/rescue-cats/spritz/releases):
 
 ```bash
-sudo dnf install -y ./spritz-*.rpm
-# Optional zero-capability HTTPS feed sync & webhook companion:
-# sudo dnf install -y ./spritz-cloud-*.rpm
+sudo curl -fsSL https://rescue-cats.github.io/spritz/rpm/spritz.repo -o /etc/yum.repos.d/spritz.repo
+sudo dnf install -y spritz
+# Optional zero-capability HTTPS feed sync, webhook & upstream companion:
+# sudo dnf install -y spritz-cloud
 sudo systemctl enable --now spritz
 ```
 
 ### Containers (GHCR, `linux/amd64` & `linux/arm64`)
 
-Pre-built minimal Alpine images are published to GitHub Container Registry for each release:
+Pre-built minimal Alpine images are published to GitHub Container Registry for each release, with hardened deployment templates in [`deploy/docker-compose.yml`](deploy/docker-compose.yml) and [`deploy/kubernetes-daemonset.yaml`](deploy/kubernetes-daemonset.yaml):
 
 - `ghcr.io/rescue-cats/spritz:latest` (`CAP_NET_ADMIN` + `nftables`, standalone offline core)
-- `ghcr.io/rescue-cats/spritz-cloud:latest` (non-root, zero-capability HTTPS feed sync & webhook sidecar)
+- `ghcr.io/rescue-cats/spritz-cloud:latest` (non-root, zero-capability HTTPS feed sync, webhook & upstream sidecar)
 
 ### Static Binary (Any Linux + Systemd)
 
@@ -159,7 +160,8 @@ spritz ban 203.0.113.42 -t 1h -r manual                                         
 spritz unban 203.0.113.42                                                            # Remove a ban
 spritz flush                                                                         # Clear active bans
 spritz teardown                                                                      # Remove table inet spritz
-spritz-cloud check | sync | run -c /etc/spritz/cloud.toml                            # Optional zero-cap HTTPS feed sync & IPC
+spritz-cloud check | sync | run -c /etc/spritz/cloud.toml                            # Optional zero-cap HTTPS feed sync, webhooks & upstream
+spritz-cloud status [-c /etc/spritz/cloud.toml] [--json | --prometheus]              # Inspect feed sync, IPC, webhook & upstream health
 spritz-cloud keygen | sign | verify                                                  # Ed25519 feed signing & offline verification
 ```
 
@@ -171,10 +173,10 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/build-docker.sh [--extract | --all-targets]  # Build static musl release & Alpine image
 ./scripts/test-docker.sh                               # Release unit, exploit & live nftables E2E tests
 ./scripts/test-deb-docker.sh                           # Build .deb & test signed APT install/upgrade/purge
-./scripts/test-rpm-docker.sh                           # Build .rpm & test dnf install/upgrade/remove in AlmaLinux 9
+./scripts/test-rpm-docker.sh                           # Build .rpm & test GPG-signed DNF repo install/upgrade/remove in AlmaLinux 9
 ./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban & CrowdSec
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
-./scripts/security-check-docker.sh                     # Live 19-vector security gate (19/19 protected)
+./scripts/security-check-docker.sh                     # Live 22-vector security gate (22/22 protected)
 ./scripts/security-compare-docker.sh                   # Live 18-vector comparison vs fail2ban & CrowdSec
 ```
 

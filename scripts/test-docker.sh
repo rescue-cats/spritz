@@ -1133,6 +1133,8 @@ output_dir = "/var/lib/spritz/feeds"
 request_timeout = "5s"
 ca_cert = "/tmp/feed-e2e/tls/ca.pem"
 signal_socket = "/run/spritz/signals.sock"
+state_path = "/run/spritz/cloud-status.json"
+metrics_path = "/run/spritz/spritz-cloud.prom"
 
 [feeds.signed-drop]
 url = "https://${SELF_IP}:18443/signed-drop.list"
@@ -1148,6 +1150,15 @@ jails = ["dummy"]
 min_strike = 1
 max_per_minute = 30
 bearer_token = "e2e-webhook-token"
+
+[upstream]
+enabled = true
+url = "https://${SELF_IP}:18443/upstream"
+node_id = "e2e-edge-01"
+bearer_token = "e2e-upstream-token"
+events = ["ban", "status"]
+flush_interval = "1s"
+max_batch_size = 10
 EOF
   chown spritz-cloud:root /etc/spritz/cloud.toml
   chmod 0600 /etc/spritz/cloud.toml
@@ -1417,6 +1428,56 @@ matched_wh = [rec for rec in webhook_records if "198.51.100.77" in rec.get("body
 assert matched_wh["path"] == "/webhook", f"unexpected webhook path: {matched_wh}"
 assert matched_wh["auth"] == "Bearer e2e-webhook-token", f"missing bearer auth on webhook: {matched_wh}"
 assert "dummy" in matched_wh["body"]["text"], f"missing jail name in Slack webhook text: {matched_wh}"
+
+# 9b. Verify batched HTTPS [upstream] signal upload AND spritz-cloud observability (status + Prometheus textfile)
+deadline = time.monotonic() + 6.0
+upstream_records = []
+while time.monotonic() < deadline:
+    r = dexec("cat", "/tmp/feed-e2e/webhooks.jsonl")
+    if r.returncode == 0 and r.stdout.strip():
+        all_recs = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        upstream_records = [rec for rec in all_recs if rec.get("path") == "/upstream"]
+        if any(
+            any(ev.get("type") == "ban" and ev.get("target") == "198.51.100.77" for ev in rec.get("body", {}).get("events", []))
+            for rec in upstream_records
+        ):
+            break
+    time.sleep(0.15)
+else:
+    raise AssertionError(f"expected live HTTPS upstream batch with 198.51.100.77, got upstream={upstream_records} cloud_log={cloud_log}")
+matched_up = [
+    rec for rec in upstream_records
+    if any(ev.get("type") == "ban" and ev.get("target") == "198.51.100.77" for ev in rec.get("body", {}).get("events", []))
+][0]
+assert matched_up["auth"] == "Bearer e2e-upstream-token", f"missing bearer auth on upstream: {matched_up}"
+assert matched_up["body"].get("v") == 1, f"unexpected upstream batch version: {matched_up}"
+assert matched_up["body"].get("node_id") == "e2e-edge-01", f"unexpected upstream node_id: {matched_up}"
+
+# Wait for periodic telemetry flush (every 2s) and verify `spritz-cloud status` + Prometheus textfile
+deadline = time.monotonic() + 5.0
+cloud_st = None
+while time.monotonic() < deadline:
+    r = dexec("/usr/local/bin/spritz-cloud", "status", "-c", "/etc/spritz/cloud.toml", "--json")
+    if r.returncode == 0 and r.stdout.strip():
+        cloud_st = json.loads(r.stdout)
+        if (
+            cloud_st.get("ipc", {}).get("ban_events_total", 0) >= 1
+            and cloud_st.get("webhooks", {}).get("ops-slack", {}).get("delivered_total", 0) >= 1
+            and (cloud_st.get("upstream") or {}).get("events_sent_total", 0) >= 1
+        ):
+            break
+    time.sleep(0.25)
+else:
+    raise AssertionError(f"spritz-cloud status did not observe IPC/webhook/upstream counters: {cloud_st}")
+
+assert cloud_st["feeds"]["signed-drop"]["sync_updated_total"] >= 1, f"missing feed sync metric: {cloud_st}"
+r_txt = dexec("/usr/local/bin/spritz-cloud", "status", "-c", "/etc/spritz/cloud.toml")
+assert r_txt.returncode == 0 and "signed-drop" in r_txt.stdout and "e2e-edge-01" in r_txt.stdout, r_txt.stdout
+r_prom = dexec("/usr/local/bin/spritz-cloud", "status", "-c", "/etc/spritz/cloud.toml", "--prometheus")
+assert r_prom.returncode == 0 and "spritz_cloud_upstream_events_sent_total" in r_prom.stdout, r_prom.stdout
+prom_file = dexec("cat", "/run/spritz/spritz-cloud.prom").stdout
+assert 'spritz_cloud_feed_sync_total{feed="signed-drop",outcome="updated"}' in prom_file, prom_file
+assert 'spritz_cloud_webhook_deliveries_total{webhook="ops-slack",outcome="ok"}' in prom_file, prom_file
 
 # 10. Verify `spritz-cloud keygen`, `sign`, and multi-key `verify` CLI workflow end-to-end
 r1 = dexec("/usr/local/bin/spritz-cloud", "keygen", "--out", "/tmp/feed-e2e/rot1.seed")

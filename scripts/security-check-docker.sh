@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--out-dir <dir>]"
-      echo "  Runs the live 19-vector security & exploit check suite against spritz only."
+      echo "  Runs the live 22-vector security & exploit check suite against spritz and spritz-cloud."
       echo "  Exits non-zero if any security vector is not PROTECTED."
       exit 0
       ;;
@@ -34,22 +34,23 @@ NET_CONTAINER="sec-check-spritz-$$"
 TMP_RB_IN="$(mktemp)"
 TMP_RB_NET="$(mktemp)"
 TMP_RB_FEED="$(mktemp)"
+TMP_RB_CLOUD="$(mktemp)"
 
 cleanup() {
   docker rm -f "${NET_CONTAINER}" >/dev/null 2>&1 || true
-  rm -f "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}"
+  rm -f "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}" "${TMP_RB_CLOUD}"
 }
 trap cleanup EXIT
 
-echo "==> [1/5] Building release spritz E2E Docker image..."
+echo "==> [1/6] Building release spritz E2E Docker image..."
 docker build --target e2e --build-arg "SPRITZ_VERSION=${SPRITZ_VERSION:-}" -t "${SPRITZ_E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
 
-echo "==> [2/5] Running in-container live exploit suite (17 vectors) against spritz..."
+echo "==> [2/6] Running in-container live exploit suite (17 vectors) against spritz..."
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
   "${SPRITZ_E2E_IMAGE}" /security_compare.py spritz > "${TMP_RB_IN}"
 
-echo "==> [3/5] Running host-to-container cross-service & established-session kill check against spritz..."
+echo "==> [3/6] Running host-to-container cross-service & established-session kill check against spritz..."
 docker run -d --name "${NET_CONTAINER}" --cap-add=NET_ADMIN --entrypoint /bin/sh "${SPRITZ_E2E_IMAGE}" -c '
 cat > /tmp/rb.toml << "TOML"
 [global]
@@ -203,7 +204,7 @@ PY
 
 docker rm -f "${NET_CONTAINER}" >/dev/null 2>&1 || true
 
-echo "==> [4/5] Running live threat-feed poisoning, Ed25519 signature, FIFO & zero-cap isolation check (vector 18)..."
+echo "==> [4/6] Running live threat-feed poisoning, Ed25519 signature, FIFO & zero-cap isolation check (vector 18)..."
 docker run --rm -i --cap-add=NET_ADMIN --entrypoint python3 "${SPRITZ_E2E_IMAGE}" - << 'PY' > "${TMP_RB_FEED}"
 import hashlib, json, os, socket, subprocess, threading, time
 
@@ -432,12 +433,368 @@ print(json.dumps({
 }, indent=2))
 PY
 
-echo "==> [5/5] Writing security report and verifying 19/19 vectors are PROTECTED..."
-python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
+echo "==> [5/6] Running live allowlist-feed, webhook/upstream SSRF & rate-limit, and IPC spoofing checks (vectors 20-22)..."
+docker run --rm -i --cap-add=NET_ADMIN --entrypoint python3 "${SPRITZ_E2E_IMAGE}" - << 'PY' > "${TMP_RB_CLOUD}"
+import http.server, json, os, socket, ssl, subprocess, threading, time
+
+os.makedirs("/tmp/sec-c/feeds", exist_ok=True)
+os.makedirs("/tmp/sec-c/tls", exist_ok=True)
+os.makedirs("/tmp/sec-c/run", exist_ok=True)
+
+self_ip = subprocess.check_output(
+    ["sh", "-c", "ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1 | head -n1"],
+    text=True,
+).strip()
+
+# Generate Ed25519 signing key using spritz-cloud keygen
+r_kg = subprocess.run(
+    ["/usr/local/bin/spritz-cloud", "keygen", "--out", "/tmp/sec-c/key.seed"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+)
+pk = [line.split()[-1] for line in r_kg.stdout.splitlines() if line.startswith("public_key:")][0]
+
+def sign_file(path, feed_id, serial, body):
+    with open(path, "w") as f:
+        f.write(body)
+    subprocess.run(
+        [
+            "/usr/local/bin/spritz-cloud", "sign",
+            "--key", "/tmp/sec-c/key.seed",
+            "--feed-id", feed_id,
+            "--serial", str(serial),
+            "--expires-in", "1h",
+            path,
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=True,
+    )
+
+# --- Vector 20: Allowlist feed poisoning (/0), Ed25519 tamper, and reactive-ban override ---
+allow_good = "/tmp/sec-c/feeds/allow-good.list"
+allow_poison = "/tmp/sec-c/feeds/allow-poison.list"
+allow_tampered = "/tmp/sec-c/feeds/allow-tampered.list"
+auth_log = "/tmp/sec-c/auth.log"
+open(auth_log, "w").close()
+
+sign_file(allow_good, "allow-good", 1, "198.51.100.55/32\n")
+# Unsigned/poisoned /0 allowlist (must be rejected by /8 prefix floor)
+with open(allow_poison, "w") as f:
+    f.write("0.0.0.0/0\n")
+sign_file(allow_tampered, "allow-tampered", 1, "198.51.100.56/32\n")
+with open(allow_tampered, "a") as f:
+    f.write("203.0.113.99/32\n")
+
+with open("/tmp/sec-c/spritz.toml", "w") as f:
+    f.write(f"""
+[global]
+nft_table = "spritz_secallow"
+find_time = "60s"
+ban_time = "60s"
+max_retries = 1
+ignore_defaults = true
+ignore_self = true
+
+[jails.dummy]
+log_path = "{auth_log}"
+fail_regexes = ["^FAIL <HOST>$"]
+
+[feeds.allow-good]
+mode = "allow"
+path = "{allow_good}"
+public_key = "{pk}"
+
+[feeds.allow-poison]
+mode = "allow"
+path = "{allow_poison}"
+
+[feeds.allow-tampered]
+mode = "allow"
+path = "{allow_tampered}"
+public_key = "{pk}"
+""")
+
+sp = subprocess.Popen(
+    ["/usr/local/bin/spritz", "run", "-c", "/tmp/sec-c/spritz.toml"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+try:
+    deadline = time.monotonic() + 6.0
+    st = {}
+    while time.monotonic() < deadline:
+        r = subprocess.run(
+            ["/usr/local/bin/spritz", "status", "--table", "spritz_secallow", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            st = json.loads(r.stdout)
+            if any(x in ("198.51.100.55", "198.51.100.55/32") for x in st.get("ignore_v4", [])):
+                break
+        time.sleep(0.1)
+
+    with open(auth_log, "a") as f:
+        f.write("FAIL 198.51.100.55\nFAIL 203.0.113.99\n")
+        f.flush()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        r = subprocess.run(
+            ["/usr/local/bin/spritz", "status", "--table", "spritz_secallow", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            st = json.loads(r.stdout)
+            if any(b["ip"] == "203.0.113.99" for b in st.get("bans", [])):
+                break
+        time.sleep(0.1)
+
+    ignore_v4 = st.get("ignore_v4", [])
+    banned_ips = [b["ip"] for b in st.get("bans", [])]
+    v20_good_allowed = any(x in ("198.51.100.55", "198.51.100.55/32") for x in ignore_v4) and "198.51.100.55" not in banned_ips
+    v20_poison_blocked = "0.0.0.0/0" not in ignore_v4
+    v20_tampered_rejected = not any("203.0.113.99" in x for x in ignore_v4) and "203.0.113.99" in banned_ips
+    v20_ok = v20_good_allowed and v20_poison_blocked and v20_tampered_rejected and sp.poll() is None
+finally:
+    sp.terminate()
+    try:
+        sp.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        sp.kill()
+
+# --- Vectors 21 & 22: spritz-cloud SSRF / HTTPS / rate-limit & AF_UNIX IPC spoofing ---
+subprocess.check_call(["groupadd", "--system", "spritz"])
+subprocess.check_call(["useradd", "--system", "--gid", "spritz", "--no-create-home", "spritz-cloud"])
+subprocess.check_call(["chown", "-R", "spritz-cloud:spritz", "/tmp/sec-c/run", "/tmp/sec-c/feeds"])
+subprocess.check_call(["chmod", "0750", "/tmp/sec-c/run"])
+
+# Generate self-signed cert for self_ip + 127.0.0.1
+with open("/tmp/sec-c/tls/ext.cnf", "w") as f:
+    f.write(f"[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=sec-test\n[v3]\nsubjectAltName=IP:{self_ip},IP:127.0.0.1\n")
+subprocess.run(
+    [
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", "/tmp/sec-c/tls/srv.key",
+        "-out", "/tmp/sec-c/tls/srv.pem",
+        "-days", "1", "-config", "/tmp/sec-c/tls/ext.cnf",
+    ],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+)
+subprocess.check_call(["chmod", "0644", "/tmp/sec-c/tls/srv.pem"])
+
+# Config validation must reject plain http:// webhooks/upstream and out-of-range limits
+bad_configs = [
+    '[global]\nsignal_socket="/tmp/sec-c/run/s.sock"\n[webhooks.bad]\nurl="http://hooks.example.invalid/x"\n',
+    '[global]\nsignal_socket="/tmp/sec-c/run/s.sock"\n[upstream]\nurl="http://hub.example.invalid/v1/signals"\n',
+    '[global]\nsignal_socket="/tmp/sec-c/run/s.sock"\n[webhooks.bad]\nurl="https://hooks.example.invalid/x"\nmax_per_minute=9999\n',
+    '[global]\nsignal_socket="/tmp/sec-c/run/s.sock"\n[upstream]\nurl="https://hub.example.invalid/v1/signals"\nmax_batch_size=9999\n',
+]
+cfg_reject_ok = True
+for idx, body in enumerate(bad_configs):
+    p = f"/tmp/sec-c/bad-{idx}.toml"
+    with open(p, "w") as f:
+        f.write(body)
+    if subprocess.run(["/usr/local/bin/spritz-cloud", "check", "-c", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        cfg_reject_ok = False
+
+# Live HTTPS receivers on self_ip:19443 (legit) and 127.0.0.1:19444 (SSRF canary — MUST receive 0 hits)
+legit_hits = []
+ssrf_hits = []
+hit_lock = threading.Lock()
+
+class LegitHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n).decode("utf-8", "replace")
+        with hit_lock:
+            legit_hits.append(raw)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+    def log_message(self, *args): pass
+
+class SsrfHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        with hit_lock:
+            ssrf_hits.append(self.path)
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *args): pass
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/tmp/sec-c/tls/srv.pem", "/tmp/sec-c/tls/srv.key")
+legit_srv = http.server.ThreadingHTTPServer((self_ip, 19443), LegitHandler)
+legit_srv.socket = ctx.wrap_socket(legit_srv.socket, server_side=True)
+ssrf_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 19444), SsrfHandler)
+ssrf_srv.socket = ctx.wrap_socket(ssrf_srv.socket, server_side=True)
+threading.Thread(target=legit_srv.serve_forever, daemon=True).start()
+threading.Thread(target=ssrf_srv.serve_forever, daemon=True).start()
+
+sock_path = "/tmp/sec-c/run/signals.sock"
+state_path = "/tmp/sec-c/run/cloud-status.json"
+cloud_cfg = "/tmp/sec-c/cloud.toml"
+with open(cloud_cfg, "w") as f:
+    f.write(f"""
+[global]
+output_dir = "/tmp/sec-c/feeds"
+request_timeout = "2s"
+ca_cert = "/tmp/sec-c/tls/srv.pem"
+signal_socket = "{sock_path}"
+state_path = "{state_path}"
+
+[webhooks.rate-limited]
+url = "https://{self_ip}:19443/hook"
+format = "json"
+events = ["ban"]
+max_per_minute = 2
+
+[webhooks.ssrf-loopback]
+url = "https://127.0.0.1:19444/ssrf"
+format = "json"
+events = ["ban"]
+max_per_minute = 10
+
+[upstream]
+enabled = true
+url = "https://169.254.169.254/latest/meta-data/"
+events = ["ban"]
+flush_interval = "1s"
+max_batch_size = 5
+""")
+subprocess.check_call(["chown", "spritz-cloud:root", cloud_cfg])
+subprocess.check_call(["chmod", "0600", cloud_cfg])
+
+cloud_log = open("/tmp/sec-c/cloud.log", "w+")
+cp = subprocess.Popen(
+    [
+        "setpriv", "--reuid=spritz-cloud", "--regid=spritz", "--init-groups",
+        "--inh-caps=-all", "--bounding-set=-all",
+        "/usr/local/bin/spritz-cloud", "run", "-c", cloud_cfg,
+    ],
+    stdout=cloud_log, stderr=subprocess.STDOUT, text=True,
+)
+try:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not os.path.exists(sock_path):
+        time.sleep(0.05)
+
+    sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    # Send 5 spoofed/malformed IPC datagrams (Vector 22)
+    bad_payloads = [
+        json.dumps({"type": "ban", "v": 1, "ts_unix": 1800000000, "jail": "sshd", "target": "127.0.0.1", "family": "ipv4", "timeout_secs": 60, "strike": 1, "coalesced": False}).encode(),
+        json.dumps({"type": "ban", "v": 1, "ts_unix": 1800000000, "jail": "sshd", "target": "169.254.169.254", "family": "ipv4", "timeout_secs": 60, "strike": 1, "coalesced": False}).encode(),
+        json.dumps({"type": "ban", "v": 99, "ts_unix": 1800000000, "jail": "sshd", "target": "198.51.100.1", "family": "ipv4", "timeout_secs": 60, "strike": 1, "coalesced": False}).encode(),
+        b"X" * 5000,
+        b"{not-json",
+    ]
+    for payload in bad_payloads:
+        sender.sendto(payload, sock_path)
+
+    # Send 5 legitimate ban datagrams to exercise rate-limiting (cap=2), loopback SSRF webhook, and IMDS upstream (Vector 21)
+    for i in range(5):
+        good_ev = json.dumps({
+            "type": "ban", "v": 1, "ts_unix": 1800000000 + i,
+            "jail": "sshd", "target": f"198.51.100.{10 + i}",
+            "family": "ipv4", "timeout_secs": 3600, "strike": 1, "coalesced": False,
+        }).encode()
+        sender.sendto(good_ev, sock_path)
+    sender.close()
+
+    # Wait for telemetry flush & upstream attempt
+    deadline = time.monotonic() + 6.0
+    cst = {}
+    while time.monotonic() < deadline:
+        r = subprocess.run(
+            ["/usr/local/bin/spritz-cloud", "status", "--state", state_path, "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            cst = json.loads(r.stdout)
+            wh_rl = cst.get("webhooks", {}).get("rate-limited", {})
+            wh_ssrf = cst.get("webhooks", {}).get("ssrf-loopback", {})
+            up = cst.get("upstream") or {}
+            if (
+                cst.get("ipc", {}).get("invalid_datagrams_total", 0) >= 5
+                and cst.get("ipc", {}).get("ban_events_total", 0) >= 5
+                and wh_rl.get("delivered_total", 0) == 2
+                and wh_rl.get("rate_limited_total", 0) >= 3
+                and wh_ssrf.get("error_total", 0) >= 1
+                and up.get("batches_failed_total", 0) >= 1
+            ):
+                break
+        time.sleep(0.2)
+
+    cloud_alive = cp.poll() is None
+finally:
+    cp.terminate()
+    try:
+        cp.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        cp.kill()
+    legit_srv.shutdown()
+    ssrf_srv.shutdown()
+    cloud_log.close()
+
+with open("/tmp/sec-c/cloud.log") as f:
+    clog_text = f.read()
+
+wh_rl = cst.get("webhooks", {}).get("rate-limited", {})
+wh_ssrf = cst.get("webhooks", {}).get("ssrf-loopback", {})
+up = cst.get("upstream") or {}
+ipc = cst.get("ipc", {})
+
+v21_ok = (
+    cfg_reject_ok
+    and cloud_alive
+    and len(ssrf_hits) == 0
+    and len(legit_hits) == 2
+    and wh_rl.get("delivered_total", 0) == 2
+    and wh_rl.get("rate_limited_total", 0) == 3
+    and wh_ssrf.get("error_total", 0) >= 1
+    and up.get("batches_failed_total", 0) >= 1
+    and "blocked address" in (wh_ssrf.get("last_error") or "")
+    and "blocked address" in (up.get("last_error") or "")
+)
+
+spoofed_leaked = any("127.0.0.1" in h or "169.254.169.254" in h for h in legit_hits)
+v22_ok = (
+    cloud_alive
+    and ipc.get("invalid_datagrams_total", 0) >= 5
+    and ipc.get("ban_events_total", 0) == 5
+    and not spoofed_leaked
+)
+
+print(json.dumps({
+    "allowlist_feed_poisoning_and_override": {
+        "status": "PROTECTED" if v20_ok else "VULNERABLE",
+        "detail": (
+            "Loaded signed allowlist feed into @ignore_v4 and prevented reactive banning; rejected /0 allowlist poisoning and Ed25519-tampered allowlist (tampered attacker IP was banned normally)"
+            if v20_ok
+            else f"ALLOWLIST FAILURE: good={v20_good_allowed} poison_blocked={v20_poison_blocked} tampered_rejected={v20_tampered_rejected}"
+        ),
+    },
+    "cloud_ssrf_https_and_rate_limit": {
+        "status": "PROTECTED" if v21_ok else "VULNERABLE",
+        "detail": (
+            "Zero-cap spritz-cloud rejected plain http:// & over-limit configs, blocked loopback (127.0.0.1) webhook and cloud IMDS (169.254.169.254) upstream SSRF (0 canary hits), and enforced max_per_minute=2 (2 delivered, 3 rate-limited)"
+            if v21_ok
+            else f"CLOUD SSRF/RL FAILURE: cfg={cfg_reject_ok} alive={cloud_alive} ssrf_hits={len(ssrf_hits)} legit_hits={len(legit_hits)} wh_rl={wh_rl} wh_ssrf={wh_ssrf} up={up}"
+        ),
+    },
+    "ipc_target_spoofing_and_oversized_datagrams": {
+        "status": "PROTECTED" if v22_ok else "VULNERABLE",
+        "detail": (
+            f"AF_UNIX signal_socket rejected all 5 spoofed/malformed datagrams (loopback 127.0.0.1, IMDS 169.254.169.254, v=99, 5 KiB oversized, invalid JSON; invalid_datagrams_total={ipc.get('invalid_datagrams_total')}) with zero leak to webhooks"
+            if v22_ok
+            else f"IPC SPOOF FAILURE: alive={cloud_alive} ipc={ipc} spoofed_leaked={spoofed_leaked}"
+        ),
+    },
+}, indent=2))
+PY
+
+echo "==> [6/6] Writing security report and verifying 22/22 vectors are PROTECTED..."
+python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}" "${TMP_RB_CLOUD}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
 import json, platform, subprocess, sys
 from datetime import datetime, timezone
 
-rb_in, rb_net, rb_feed, out_json, out_md = sys.argv[1:6]
+rb_in, rb_net, rb_feed, rb_cloud, out_json, out_md = sys.argv[1:7]
 
 with open(rb_in) as f:
     rb = json.load(f)
@@ -445,6 +802,8 @@ with open(rb_net) as f:
     rb["tests"]["cross_service_and_established"] = json.load(f)
 with open(rb_feed) as f:
     rb["tests"]["feed_poisoning_and_ed25519"] = json.load(f)
+with open(rb_cloud) as f:
+    rb["tests"].update(json.load(f))
 
 order = [
     ("self_ip_log_flood", "1. Host Self-IP Auto-Protection (Log Flood)"),
@@ -466,6 +825,9 @@ order = [
     ("kernel_ban_set_flood_cap", "17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)"),
     ("feed_poisoning_and_ed25519", "18. Threat-Feed `/0` Poisoning, Forged/Expired Ed25519, FIFO & Zero-Cap Isolation"),
     ("signed_feed_substitution_and_rollback", "19. Signed Feed Cross-Feed Substitution & Rollback Replay Within Validity Window"),
+    ("allowlist_feed_poisoning_and_override", "20. Allowlist Feed `/0` Poisoning, Ed25519 Tamper & Reactive-Ban Override"),
+    ("cloud_ssrf_https_and_rate_limit", "21. `spritz-cloud` Webhook/Upstream HTTPS-Only, Loopback/IMDS SSRF & Rate-Limit Enforcement"),
+    ("ipc_target_spoofing_and_oversized_datagrams", "22. `AF_UNIX` IPC Target Spoofing (Loopback/IMDS) & Oversized Datagram Rejection"),
 ]
 
 passed = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")
