@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end Docker test for RPM (.rpm) packaging, dnf installation, upgrade conffile preservation,
-# and clean removal inside AlmaLinux 9:
+# End-to-end Docker test for RPM (.rpm) packaging, GPG-signed YUM/DNF repository hosting,
+# dnf installation, upgrade conffile preservation, and clean removal inside AlmaLinux 9:
 # 1. Builds static musl release binaries via Docker
 # 2. Packages spritz & spritz-cloud .rpm files via scripts/package-rpm.sh (native + cross-arch check)
-# 3. Installs both packages via dnf (resolving nftables, ca-certificates, shadow-utils)
-# 4. Verifies binaries, permissions, systemd unit/drop-in paths, and config validation
-# 5. Verifies %config(noreplace) preservation on dnf upgrade and clean dnf remove
+# 3. Builds a GPG-signed DNF repository via scripts/build-rpm-repo.sh (signed RPMs + repomd.xml.asc)
+# 4. Installs both packages via dnf from the signed repo (gpgcheck=1, repo_gpgcheck=1)
+# 5. Verifies binaries, permissions, systemd unit/drop-in paths, and config validation
+# 6. Verifies %config(noreplace) preservation on signed dnf upgrade and clean dnf remove
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILDER_IMAGE="spritz-builder:rpm-test"
@@ -42,9 +43,9 @@ docker run --rm \
   -e "CROSS_ARCH=${CROSS_ARCH}" \
   -e "CARGO_VER=${CARGO_VER}" \
   almalinux:9 /bin/bash -euo pipefail -c '
-    dnf install -y -q rpm-build >/dev/null
+    dnf install -y -q rpm-build rpm-sign createrepo_c gnupg2 >/dev/null
 
-    mkdir -p /tmp/pkg-src /tmp/rpms
+    mkdir -p /tmp/pkg-src /tmp/rpms /tmp/rpm-repo
     cp -a /src/scripts /src/contrib /src/docs /src/jails /src/spritz.toml.example /src/cloud.toml.example /src/README.md /src/CHANGELOG.md /src/LICENSE /tmp/pkg-src/
 
     # Build native spritz and spritz-cloud RPMs
@@ -96,8 +97,26 @@ docker run --rm \
 
     rpm -qpi "${CROSS_RPM}" | grep -Fq "Architecture: ${CROSS_ARCH}"
 
-    # Install both RPMs via dnf (resolves nftables, ca-certificates, shadow-utils)
-    dnf install -y -q "${SPRITZ_RPM}" "${CLOUD_RPM}" >/dev/null
+    # Generate an ephemeral GPG key and build a GPG-signed DNF repository
+    export GNUPGHOME="$(mktemp -d)"
+    chmod 700 "${GNUPGHOME}"
+    gpg --batch --passphrase "" --quick-generate-key "spritz RPM Test <test@spritz.invalid>" rsa3072 sign 1d
+    KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: "/^fpr:/ {print \$10; exit}")"
+
+    /tmp/pkg-src/scripts/build-rpm-repo.sh \
+      --repo-dir /tmp/rpm-repo \
+      --rpms-dir /tmp/rpms \
+      --gpg-key-id "${KEY_FPR}" \
+      --repo-url "file:///tmp/rpm-repo"
+
+    test -f "/tmp/rpm-repo/rpm/gpg.key"
+    test -f "/tmp/rpm-repo/rpm/spritz.repo"
+    test -f "/tmp/rpm-repo/rpm/${RPM_ARCH}/repodata/repomd.xml.asc"
+    cp /tmp/rpm-repo/rpm/spritz.repo /etc/yum.repos.d/spritz.repo
+    rpm --import /tmp/rpm-repo/rpm/gpg.key
+
+    # Install both RPMs from the GPG-signed DNF repository (gpgcheck=1 + repo_gpgcheck=1)
+    dnf install -y -q --disablerepo="*" --enablerepo="spritz,baseos,appstream" spritz spritz-cloud >/dev/null
 
     # Verify binaries, permissions, systemd unit paths, and config checks
     /usr/bin/spritz --version | grep -Fq "spritz ${CARGO_VER}"
@@ -119,27 +138,33 @@ docker run --rm \
     /usr/bin/spritz check -c /etc/spritz/spritz.toml --include-disabled --strict >/dev/null
     /usr/bin/spritz-cloud check -c /etc/spritz/cloud.toml >/dev/null
 
-    # Verify %config(noreplace) preservation on upgrade
+    # Verify %config(noreplace) preservation on signed DNF upgrade
     echo "# user-custom-marker" >> /etc/spritz/spritz.toml
     echo "# cloud-custom-marker" >> /etc/spritz/cloud.toml
+    mkdir -p /tmp/rpms-v2
     /tmp/pkg-src/scripts/package-rpm.sh \
       --package spritz \
       --version "${CARGO_VER}" \
       --release 2 \
       --arch "${RPM_ARCH}" \
       --binary /work/spritz \
-      --out-dir /tmp/rpms
+      --out-dir /tmp/rpms-v2
     /tmp/pkg-src/scripts/package-rpm.sh \
       --package spritz-cloud \
       --version "${CARGO_VER}" \
       --release 2 \
       --arch "${RPM_ARCH}" \
       --binary /work/spritz-cloud \
-      --out-dir /tmp/rpms
+      --out-dir /tmp/rpms-v2
 
-    dnf upgrade -y -q \
-      "/tmp/rpms/spritz-${RPM_VER}-2.${RPM_ARCH}.rpm" \
-      "/tmp/rpms/spritz-cloud-${RPM_VER}-2.${RPM_ARCH}.rpm" >/dev/null
+    /tmp/pkg-src/scripts/build-rpm-repo.sh \
+      --repo-dir /tmp/rpm-repo \
+      --rpms-dir /tmp/rpms-v2 \
+      --gpg-key-id "${KEY_FPR}" \
+      --repo-url "file:///tmp/rpm-repo"
+
+    dnf clean expire-cache -q
+    dnf upgrade -y -q --disablerepo="*" --enablerepo="spritz" spritz spritz-cloud >/dev/null
     grep -Fq "# user-custom-marker" /etc/spritz/spritz.toml
     grep -Fq "# cloud-custom-marker" /etc/spritz/cloud.toml
 
@@ -151,7 +176,7 @@ docker run --rm \
     test ! -e /usr/lib/systemd/system/spritz-cloud.service
     test ! -e /usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
 
-    echo "    Verified spritz + spritz-cloud .rpm builds (native + cross-arch), dnf install, privilege-separated permissions, %config(noreplace) preservation, and clean removal!"
+    echo "    Verified spritz + spritz-cloud .rpm builds (native + cross-arch), GPG-signed DNF repo, dnf install/upgrade, %config(noreplace) preservation, and clean removal!"
   '
 
 echo "RPM E2E TEST PASSED!"

@@ -18,10 +18,58 @@ use crate::util::{is_special_v4_net, is_special_v6_net};
 
 /// Current local `AF_UNIX` IPC wire protocol version.
 pub const IPC_PROTOCOL_VERSION: u8 = 1;
+/// Current upstream HTTPS signal batch schema version.
+pub const SIGNAL_BATCH_VERSION: u8 = 1;
+/// Hard ceiling on events carried in a single upstream HTTPS signal batch.
+pub const MAX_SIGNAL_BATCH_EVENTS: usize = 500;
 /// Hard ceiling on a single IPC datagram payload (compact JSON, fits comfortably in one datagram).
 pub const MAX_IPC_DATAGRAM_BYTES: usize = 4096;
 /// Default local Unix datagram socket path for `spritz` -> `spritz-cloud` signal/status delivery.
 pub const DEFAULT_SIGNAL_SOCKET_PATH: &str = "/run/spritz/signals.sock";
+
+/// Versioned batch envelope posted by zero-capability `spritz-cloud` to an optional HTTPS
+/// upstream collector / fleet aggregator (`[upstream]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalBatch {
+    pub v: u8,
+    pub sent_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub events: Vec<IpcEvent>,
+}
+
+pub fn validate_node_id(s: &str) -> Result<(), String> {
+    if s.is_empty()
+        || s.len() > 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "invalid node_id '{s}' (must be 1..=64 ASCII alphanumeric, '-', '_', or '.' chars)"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_signal_batch(batch: &SignalBatch) -> Result<(), String> {
+    if batch.v != SIGNAL_BATCH_VERSION {
+        return Err(format!("unsupported signal batch version {}", batch.v));
+    }
+    if let Some(ref node_id) = batch.node_id {
+        validate_node_id(node_id)?;
+    }
+    if batch.events.is_empty() || batch.events.len() > MAX_SIGNAL_BATCH_EVENTS {
+        return Err(format!(
+            "signal batch event count {} outside 1..={MAX_SIGNAL_BATCH_EVENTS}",
+            batch.events.len()
+        ));
+    }
+    for event in &batch.events {
+        validate_ipc_event(event)?;
+    }
+    Ok(())
+}
 
 /// Versioned local IPC events emitted non-blockingly by offline `spritz` core over `AF_UNIX`
 /// `SOCK_DGRAM` to zero-capability `spritz-cloud` (or any local consumer).
@@ -392,5 +440,66 @@ mod tests {
         drop(listener);
         assert!(!sock_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_signal_batch_envelope_and_rejects_bad_node_id_or_events() {
+        let ban = IpcEvent::Ban {
+            v: IPC_PROTOCOL_VERSION,
+            ts_unix: 1_800_000_000,
+            jail: "sshd".into(),
+            target: "198.51.100.77".into(),
+            family: "ipv4".into(),
+            timeout_secs: 3600,
+            strike: 1,
+            coalesced: false,
+        };
+        let batch = SignalBatch {
+            v: SIGNAL_BATCH_VERSION,
+            sent_at_unix: 1_800_000_005,
+            node_id: Some("edge-eu-01.prod".into()),
+            events: vec![ban.clone()],
+        };
+        validate_signal_batch(&batch).unwrap();
+        let raw = serde_json::to_vec(&batch).unwrap();
+        let decoded: SignalBatch = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, batch);
+
+        // Anonymous batch omits node_id in JSON
+        let anon = SignalBatch {
+            v: SIGNAL_BATCH_VERSION,
+            sent_at_unix: 1_800_000_005,
+            node_id: None,
+            events: vec![ban.clone()],
+        };
+        validate_signal_batch(&anon).unwrap();
+        assert!(!serde_json::to_string(&anon).unwrap().contains("node_id"));
+
+        // Reject empty batch, bad node_id, and bad inner event
+        let empty = SignalBatch {
+            v: SIGNAL_BATCH_VERSION,
+            sent_at_unix: 1,
+            node_id: None,
+            events: Vec::new(),
+        };
+        assert!(validate_signal_batch(&empty).is_err());
+        assert!(validate_node_id("bad node/id").is_err());
+
+        let bad_inner = SignalBatch {
+            v: SIGNAL_BATCH_VERSION,
+            sent_at_unix: 1,
+            node_id: Some("ok-node".into()),
+            events: vec![IpcEvent::Ban {
+                v: IPC_PROTOCOL_VERSION,
+                ts_unix: 1,
+                jail: "sshd".into(),
+                target: "169.254.169.254".into(),
+                family: "ipv4".into(),
+                timeout_secs: 60,
+                strike: 1,
+                coalesced: false,
+            }],
+        };
+        assert!(validate_signal_batch(&bad_inner).is_err());
     }
 }

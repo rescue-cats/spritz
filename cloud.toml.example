@@ -18,6 +18,10 @@ default_interval = "6h"
 # Optional local AF_UNIX SOCK_DGRAM listener socket for receiving ban signals and periodic
 # status snapshots emitted by offline `spritz` core (mode 0620, group `spritz` write-only):
 # signal_socket = "/run/spritz/signals.sock"
+# Optional atomic JSON status file read by `spritz-cloud status` (mode 0640):
+# state_path = "/run/spritz/cloud-status.json"
+# Optional atomic Prometheus textfile for node_exporter's textfile collector (mode 0644; zero HTTP port):
+# metrics_path = "/var/lib/node_exporter/textfile_collector/spritz-cloud.prom"
 # Optional custom PEM CA bundle for internal enterprise HTTPS mirrors:
 # ca_cert = "/etc/spritz/internal-ca.pem"
 
@@ -68,3 +72,23 @@ max_entries = 100000
 # min_strike = 1                # set >= 2 to alert only on repeat offenders
 # max_per_minute = 30           # 1..=600
 # # bearer_token = "<optional-authorization-bearer-token>"
+
+# =============================================================================
+# Optional Batched HTTPS Fleet / Upstream Signal Uploader (`[upstream]`)
+# =============================================================================
+# Batches validated `AF_UNIX` `signal_socket` events in bounded memory and posts
+# versioned `SignalBatch` JSON envelopes over strict HTTPS-only + SSRF-safe transport
+# with exponential backoff and graceful shutdown flushing.
+# Requires `[global].signal_socket = "/run/spritz/signals.sock"` in BOTH configs.
+#
+# [upstream]
+# enabled = false
+# url = "https://hub.example.com/v1/signals"
+# # Optional node identifier (1..=64 ASCII alnum / '-', '_', '.'); omit for anonymous sharing:
+# # node_id = "edge-eu-01.prod"
+# # bearer_token = "<optional-api-token>"
+# events = ["ban"]              # subset of ["ban", "status"] (default: ["ban"])
+# jails = []                    # empty = all jails; or restrict e.g. ["sshd"]
+# min_strike = 1                # set >= 2 to share only repeat offenders
+# flush_interval = "30s"        # maximum time before flushing a partial batch
+# max_batch_size = 50           # 1..=500 events per HTTPS POST

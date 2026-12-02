@@ -38,7 +38,7 @@ jobs:
       - name: Audit Cargo dependencies (RustSec)
         run: cargo audit
 
-      - name: Run live 19-vector spritz security gate
+      - name: Run live 22-vector spritz security gate
         run: |
           SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/security-check-docker.sh --out-dir dist/security
 
@@ -378,7 +378,7 @@ jobs:
             - Synced `Cargo.toml` and `Cargo.lock` to the released SemVer version (if applicable)
             - Updated `benchmarks/results.json`
             - Updated `benchmarks/RESULTS.md`
-            - Verified 19/19 `spritz` live security checks and `cargo audit` passed.
+            - Verified 22/22 `spritz` live security checks and `cargo audit` passed.
           add-paths: |
             Cargo.toml
             Cargo.lock
@@ -386,7 +386,7 @@ jobs:
             benchmarks/RESULTS.md
 
   publish-apt:
-    name: Publish Signed APT Repository (GitHub Pages)
+    name: Publish Signed APT & RPM Repositories (GitHub Pages)
     runs-on: ubuntu-latest
     needs: [security-check, build-binary, publish]
     permissions:
@@ -399,25 +399,25 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
 
-      - name: Download release binaries and .deb packages
+      - name: Download release binaries and .deb/.rpm packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-binary
           path: _artifacts/binary
 
-      - name: Update & push GPG-signed APT repository on gh-pages
+      - name: Update & push GPG-signed APT and RPM repositories on gh-pages
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ -z "${APT_GPG_PRIVATE_KEY}" ]]; then
-            echo "::notice::Skipping GitHub Pages APT repo publish: secret APT_GPG_PRIVATE_KEY is not configured. Configure APT_GPG_PRIVATE_KEY (and optional APT_GPG_PASSPHRASE) and enable GitHub Pages on the gh-pages branch to publish signed APT packages."
+            echo "::notice::Skipping GitHub Pages APT/RPM repo publish: secret APT_GPG_PRIVATE_KEY is not configured. Configure APT_GPG_PRIVATE_KEY (and optional APT_GPG_PASSPHRASE) and enable GitHub Pages on the gh-pages branch to publish signed APT & RPM packages."
             exit 0
           fi
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends apt-utils gnupg
+          sudo apt-get install -y -qq --no-install-recommends apt-utils gnupg rpm createrepo-c
 
           export GNUPGHOME="$(mktemp -d)"
           chmod 700 "${GNUPGHOME}"
@@ -453,13 +453,19 @@ jobs:
             --gpg-key-id "${KEY_FPR}" \
             --repo-url "${PAGES_URL}"
 
+          ./scripts/build-rpm-repo.sh \
+            --repo-dir _gh_pages \
+            --rpms-dir _artifacts/binary \
+            --gpg-key-id "${KEY_FPR}" \
+            --repo-url "${PAGES_URL}"
+
           git -C _gh_pages config user.name "github-actions[bot]"
           git -C _gh_pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C _gh_pages add -A
           if git -C _gh_pages diff --cached --quiet; then
-            echo "No APT repository changes to publish."
+            echo "No APT/RPM repository changes to publish."
           else
-            git -C _gh_pages commit -m "chore(apt): publish spritz ${RELEASE_TAG}"
+            git -C _gh_pages commit -m "chore(repos): publish spritz ${RELEASE_TAG} APT & RPM repos"
             git -C _gh_pages push origin gh-pages
           fi
 

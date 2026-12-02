@@ -1,5 +1,7 @@
 mod config;
+mod metrics;
 mod sync;
+mod upstream;
 mod webhook;
 
 use std::fs;
@@ -27,7 +29,9 @@ use spritz_proto::util::{
 use ureq::Agent;
 
 use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
+use metrics::{load_status_snapshot, render_human_status, render_prometheus, CloudTelemetry};
 use sync::{atomic_write_file_mode, build_agent, sync_feed, FeedHttpCache, SyncOutcome};
+use upstream::{UpstreamEventSender, UpstreamUploaderHandle};
 use webhook::{WebhookDispatcherHandle, WebhookEventSender};
 
 const VERSION: &str = match option_env!("SPRITZ_VERSION") {
@@ -83,6 +87,21 @@ enum Commands {
         /// Override daemon log output format (text or json)
         #[arg(long, value_enum)]
         log_format: Option<LogFormat>,
+    },
+    /// Inspect spritz-cloud feed sync, IPC, webhook, and upstream health from state_path
+    Status {
+        /// Path to cloud.toml configuration file (used to resolve global.state_path if --state is omitted)
+        #[arg(short, long, default_value = DEFAULT_CLOUD_CONFIG_PATH)]
+        config: PathBuf,
+        /// Explicit path to cloud status JSON file (overrides global.state_path)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Output status snapshot as JSON
+        #[arg(long, conflicts_with = "prometheus")]
+        json: bool,
+        /// Output Prometheus exposition metrics
+        #[arg(long, conflicts_with = "json")]
+        prometheus: bool,
     },
     /// Generate a fresh Ed25519 signing keypair for publishing signed threat feeds
     Keygen {
@@ -220,10 +239,15 @@ fn execute(cli: Cli) -> Result<(), String> {
             let cfg = CloudConfig::from_file(&config)?;
             let _ = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
             println!(
-                "Cloud config OK: output_dir={} feeds={} webhooks={} timeout={}s signal_socket={}",
+                "Cloud config OK: output_dir={} feeds={} webhooks={} upstream={} timeout={}s signal_socket={}",
                 cfg.output_dir.display(),
                 cfg.feeds.len(),
                 cfg.webhooks.len(),
+                if cfg.upstream.is_some() {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
                 cfg.request_timeout.as_secs(),
                 cfg.signal_socket
                     .as_ref()
@@ -234,6 +258,12 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Commands::Sync { config, feed } => run_sync_once(&config, feed.as_deref()),
         Commands::Run { config, log_format } => run_daemon(&config, log_format),
+        Commands::Status {
+            config,
+            state,
+            json,
+            prometheus,
+        } => run_status(&config, state.as_deref(), json, prometheus),
         Commands::Keygen { out, force } => run_keygen(out.as_deref(), force),
         Commands::Sign {
             key,
@@ -406,12 +436,44 @@ fn run_verify(
     Ok(())
 }
 
+fn run_status(
+    config_path: &Path,
+    explicit_state: Option<&Path>,
+    json_out: bool,
+    prometheus_out: bool,
+) -> Result<(), String> {
+    let state_path = match explicit_state {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let cfg = CloudConfig::from_file(config_path)?;
+            cfg.state_path.ok_or_else(|| {
+                format!(
+                    "global.state_path is not configured in '{}' (pass --state <path> or set global.state_path)",
+                    config_path.display()
+                )
+            })?
+        }
+    };
+    let snap = load_status_snapshot(&state_path)?;
+    if json_out {
+        let body = serde_json::to_string_pretty(&snap)
+            .map_err(|e| format!("failed to format status JSON: {e}"))?;
+        println!("{body}");
+    } else if prometheus_out {
+        print!("{}", render_prometheus(&snap));
+    } else {
+        print!("{}", render_human_status(&snap));
+    }
+    Ok(())
+}
+
 fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), String> {
     let cfg = CloudConfig::from_file(config_path)?;
     if cfg.feeds.is_empty() {
         return Err("no enabled feeds found in cloud config".into());
     }
     let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+    let telemetry = CloudTelemetry::new(VERSION, &cfg);
     let mut matched = 0usize;
     let mut failures = 0usize;
 
@@ -429,6 +491,7 @@ fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), Stri
                 v6_cidrs,
                 bytes,
             }) => {
+                telemetry.record_feed_updated(&feed.name, v4_cidrs, v6_cidrs, cache.last_serial);
                 println!(
                     "[spritz-cloud] synced feed '{}' -> '{}' (v4={v4_cidrs}, v6={v6_cidrs}, bytes={bytes})",
                     feed.name,
@@ -436,13 +499,21 @@ fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), Stri
                 );
             }
             Ok(SyncOutcome::NotModified) => {
+                telemetry.record_feed_not_modified(&feed.name);
                 println!("[spritz-cloud] feed '{}' unchanged (304)", feed.name);
             }
             Err(e) => {
                 failures += 1;
+                telemetry.record_feed_error(&feed.name, &e, 1);
                 eprintln!("[spritz-cloud] ERROR syncing feed '{}': {e}", feed.name);
             }
         }
+    }
+
+    if let Err(e) =
+        telemetry.flush_if_dirty(cfg.state_path.as_deref(), cfg.metrics_path.as_deref(), true)
+    {
+        eprintln!("[spritz-cloud] warn: failed to write status/metrics files: {e}");
     }
 
     if let Some(target) = only_feed {
@@ -467,6 +538,8 @@ impl ActiveIpcListener {
         path: PathBuf,
         log_format: Arc<AtomicU8>,
         webhook_tx: Option<WebhookEventSender>,
+        upstream_tx: Option<UpstreamEventSender>,
+        telemetry: Arc<CloudTelemetry>,
     ) -> Result<Self, String> {
         let listener = SignalListener::bind(path.clone(), SIGNAL_SOCKET_MODE)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -479,12 +552,26 @@ impl ActiveIpcListener {
                         Ok(Some(event)) => {
                             let fmt = log_format_from_u8(log_format.load(Ordering::Relaxed));
                             log_ipc_event(fmt, &event);
+                            match &event {
+                                IpcEvent::Ban { .. } => telemetry.record_ipc_ban(),
+                                IpcEvent::StatusSnapshot { active_bans, .. } => {
+                                    telemetry.record_ipc_status(*active_bans);
+                                }
+                            }
                             if let Some(ref tx) = webhook_tx {
-                                let _ = tx.try_send(event);
+                                if !tx.try_send(event.clone()) {
+                                    telemetry.record_webhook_queue_dropped();
+                                }
+                            }
+                            if let Some(ref tx) = upstream_tx {
+                                if !tx.try_send(event) {
+                                    telemetry.record_upstream_dropped(1);
+                                }
                             }
                         }
                         Ok(None) => {}
                         Err(e) => {
+                            telemetry.record_ipc_invalid();
                             let fmt = log_format_from_u8(log_format.load(Ordering::Relaxed));
                             emit_log(
                                 fmt,
@@ -572,16 +659,21 @@ fn log_ipc_event(log_format: LogFormat, event: &IpcEvent) {
     }
 }
 
+const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
 struct CloudRuntime {
     cfg: CloudConfig,
     agent: Agent,
     log_format: LogFormat,
     shared_log_format: Arc<AtomicU8>,
+    telemetry: Arc<CloudTelemetry>,
     webhook_dispatcher: WebhookDispatcherHandle,
+    upstream_uploader: UpstreamUploaderHandle,
     ipc_listener: Option<ActiveIpcListener>,
     caches: Vec<FeedHttpCache>,
     next_due: Vec<Instant>,
     consecutive_failures: Vec<u32>,
+    last_telemetry_flush: Instant,
 }
 
 impl CloudRuntime {
@@ -594,15 +686,29 @@ impl CloudRuntime {
         }
         let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
         let webhook_agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+        let upstream_agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
         let log_format = log_format_override.unwrap_or(cfg.log_format);
         let shared_log_format = Arc::new(AtomicU8::new(log_format_to_u8(log_format)));
-        let webhook_dispatcher =
-            WebhookDispatcherHandle::spawn(webhook_agent, cfg.webhooks.clone(), log_format);
+        let telemetry = Arc::new(CloudTelemetry::new(VERSION, &cfg));
+        let webhook_dispatcher = WebhookDispatcherHandle::spawn(
+            webhook_agent,
+            cfg.webhooks.clone(),
+            log_format,
+            Arc::clone(&telemetry),
+        );
+        let upstream_uploader = UpstreamUploaderHandle::spawn(
+            upstream_agent,
+            cfg.upstream.clone(),
+            log_format,
+            Arc::clone(&telemetry),
+        );
         let ipc_listener = match cfg.signal_socket.clone() {
             Some(sock) => Some(ActiveIpcListener::spawn(
                 sock,
                 Arc::clone(&shared_log_format),
                 webhook_dispatcher.event_sender(),
+                upstream_uploader.event_sender(),
+                Arc::clone(&telemetry),
             )?),
             None => None,
         };
@@ -612,17 +718,45 @@ impl CloudRuntime {
             .map(FeedHttpCache::seeded_from_disk)
             .collect();
         let count = cfg.feeds.len();
-        Ok(Self {
+        let mut rt = Self {
             cfg,
             agent,
             log_format,
             shared_log_format,
+            telemetry,
             webhook_dispatcher,
+            upstream_uploader,
             ipc_listener,
             caches,
             next_due: vec![Instant::now(); count],
             consecutive_failures: vec![0; count],
-        })
+            last_telemetry_flush: Instant::now(),
+        };
+        rt.flush_telemetry(true);
+        Ok(rt)
+    }
+
+    fn flush_telemetry(&mut self, force: bool) {
+        if self.cfg.state_path.is_none() && self.cfg.metrics_path.is_none() {
+            return;
+        }
+        if !force && self.last_telemetry_flush.elapsed() < TELEMETRY_FLUSH_INTERVAL {
+            return;
+        }
+        if let Err(e) = self.telemetry.flush_if_dirty(
+            self.cfg.state_path.as_deref(),
+            self.cfg.metrics_path.as_deref(),
+            force,
+        ) {
+            emit_log(
+                self.log_format,
+                "warn",
+                "telemetry_flush_error",
+                || format!("[spritz-cloud] warn: failed writing status/metrics files: {e}"),
+                || json!({ "error": e }),
+            );
+        }
+        self.last_telemetry_flush = Instant::now();
     }
 
     fn try_reload(&mut self, config_path: &Path, log_format_override: Option<LogFormat>) {
@@ -693,10 +827,33 @@ impl CloudRuntime {
                 return;
             }
         };
+        let new_upstream_agent = match build_agent(
+            new_cfg.request_timeout,
+            new_cfg.ca_cert.as_deref(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                emit_log(
+                    self.log_format,
+                    "error",
+                    "cloud_reload_error",
+                    || {
+                        format!(
+                            "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
+                        )
+                    },
+                    || json!({ "error": e }),
+                );
+                return;
+            }
+        };
 
         let new_log_format = log_format_override.unwrap_or(new_cfg.log_format);
+        self.telemetry.apply_reload(&new_cfg);
         self.webhook_dispatcher
             .reload(new_webhook_agent, new_cfg.webhooks.clone(), new_log_format);
+        self.upstream_uploader
+            .reload(new_upstream_agent, new_cfg.upstream.clone(), new_log_format);
         // Rebind signal_socket only when its configured path actually changed.
         let socket_changed = self.ipc_listener.as_ref().map(|l| l.path.as_path())
             != new_cfg.signal_socket.as_deref();
@@ -709,6 +866,8 @@ impl CloudRuntime {
                     sock,
                     Arc::clone(&self.shared_log_format),
                     self.webhook_dispatcher.event_sender(),
+                    self.upstream_uploader.event_sender(),
+                    Arc::clone(&self.telemetry),
                 ) {
                     Ok(listener) => self.ipc_listener = Some(listener),
                     Err(e) => {
@@ -758,6 +917,7 @@ impl CloudRuntime {
         self.caches = new_caches;
         self.next_due = vec![Instant::now(); count];
         self.consecutive_failures = vec![0; count];
+        self.flush_telemetry(true);
 
         emit_log(
             self.log_format,
@@ -765,9 +925,15 @@ impl CloudRuntime {
             "cloud_reload",
             || {
                 format!(
-                    "[spritz-cloud] reloaded '{}' (feeds={}, signal_socket={})",
+                    "[spritz-cloud] reloaded '{}' (feeds={}, webhooks={}, upstream={}, signal_socket={})",
                     config_path.display(),
                     self.cfg.feeds.len(),
+                    self.cfg.webhooks.len(),
+                    if self.cfg.upstream.is_some() {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
                     self.cfg
                         .signal_socket
                         .as_ref()
@@ -779,6 +945,8 @@ impl CloudRuntime {
                 json!({
                     "config_path": config_path.display().to_string(),
                     "feeds": self.cfg.feeds.len(),
+                    "webhooks": self.cfg.webhooks.len(),
+                    "upstream": self.cfg.upstream.is_some(),
                     "signal_socket": self.cfg.signal_socket.as_ref().map(|p| p.display().to_string()),
                 })
             },
@@ -790,6 +958,12 @@ impl CloudRuntime {
             ipc.shutdown();
         }
         self.webhook_dispatcher.shutdown();
+        self.upstream_uploader.shutdown();
+        let _ = self.telemetry.flush_if_dirty(
+            self.cfg.state_path.as_deref(),
+            self.cfg.metrics_path.as_deref(),
+            true,
+        );
     }
 }
 
@@ -853,6 +1027,8 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                 }) => {
                     rt.consecutive_failures[idx] = 0;
                     let serial = rt.caches[idx].last_serial;
+                    rt.telemetry
+                        .record_feed_updated(&feed.name, v4_cidrs, v6_cidrs, serial);
                     emit_log(
                         rt.log_format,
                         "info",
@@ -879,10 +1055,13 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                 }
                 Ok(SyncOutcome::NotModified) => {
                     rt.consecutive_failures[idx] = 0;
+                    rt.telemetry.record_feed_not_modified(&feed.name);
                     rt.next_due[idx] = Instant::now() + feed.interval;
                 }
                 Err(e) => {
                     rt.consecutive_failures[idx] = rt.consecutive_failures[idx].saturating_add(1);
+                    rt.telemetry
+                        .record_feed_error(&feed.name, &e, rt.consecutive_failures[idx]);
                     let retry = compute_retry_backoff(
                         feed.interval,
                         rt.consecutive_failures[idx],
@@ -912,6 +1091,8 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                 }
             }
         }
+
+        rt.flush_telemetry(false);
 
         let sleep_dur = rt
             .next_due

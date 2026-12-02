@@ -1,0 +1,153 @@
+# Hardened Kubernetes DaemonSet pairing offline `spritz` core (`CAP_NET_ADMIN` on hostNetwork)
+# with the zero-capability `spritz-cloud` sidecar over shared in-pod emptyDir volumes.
+#
+# Customize the ConfigMap entries (`spritz.toml`, `cloud.toml`) before applying:
+#   kubectl apply -f deploy/kubernetes-daemonset.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spritz-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spritz-config
+  namespace: spritz-system
+data:
+  spritz.toml: |
+    [global]
+    ban_time = "1h"
+    ban_time_multiplier = 2.0
+    ban_time_max = "24h"
+    signal_socket = "/run/spritz/signals.sock"
+    ignore_ips = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+    [jails.sshd]
+    log_path = "/var/log/auth.log"
+    max_retries = 5
+    find_time = "10m"
+    fail_regexes = [
+      '^Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
+      '^Invalid user .* from <HOST> port \d+$',
+    ]
+
+    [feeds.spamhaus-drop]
+    enabled = true
+    path = "/var/lib/spritz/feeds/spamhaus-drop.list"
+    max_age = "48h"
+
+  cloud.toml: |
+    [global]
+    output_dir = "/var/lib/spritz/feeds"
+    request_timeout = "30s"
+    default_interval = "6h"
+    log_format = "json"
+    signal_socket = "/run/spritz/signals.sock"
+    state_path = "/run/spritz/cloud-status.json"
+
+    [feeds.spamhaus-drop]
+    enabled = true
+    url = "https://www.spamhaus.org/drop/drop.txt"
+    interval = "12h"
+    min_v4_prefix = 8
+    max_entries = 100000
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: spritz
+  namespace: spritz-system
+  labels:
+    app.kubernetes.io/name: spritz
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spritz
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spritz
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      containers:
+        - name: spritz
+          image: ghcr.io/rescue-cats/spritz:latest
+          args:
+            - run
+            - -c
+            - /etc/spritz/spritz.toml
+            - --log-format
+            - json
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/spritz/spritz.toml
+              subPath: spritz.toml
+              readOnly: true
+            - name: host-logs
+              mountPath: /var/log
+              readOnly: true
+            - name: feeds
+              mountPath: /var/lib/spritz/feeds
+              readOnly: true
+            - name: runtime
+              mountPath: /run/spritz
+        - name: spritz-cloud
+          image: ghcr.io/rescue-cats/spritz-cloud:latest
+          args:
+            - run
+            - -c
+            - /etc/spritz/cloud.toml
+            - --log-format
+            - json
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/spritz/cloud.toml
+              subPath: cloud.toml
+              readOnly: true
+            - name: feeds
+              mountPath: /var/lib/spritz/feeds
+            - name: runtime
+              mountPath: /run/spritz
+      volumes:
+        - name: config
+          configMap:
+            name: spritz-config
+        - name: host-logs
+          hostPath:
+            path: /var/log
+            type: Directory
+        - name: feeds
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: runtime
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
