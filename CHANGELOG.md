@@ -9,6 +9,10 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-02
+
+Feature and security-hardening release preparing `spritz-cloud` for production multi-node fleet hubs and zero-downtime secret rotation: adds `bearer_token_file` across `[feeds.*]`, `[webhooks.*]`, and `[upstream]`, hub-grade `[upstream]` HTTP semantics (`compress = "gzip"`, stable `Idempotency-Key`, clamped `Retry-After`, `400`/`413`/`422` poison-batch dropping), `ntfy` webhook formatting, `spritz-cloud test-webhook <name>`, formal `docs/PROTOCOL.md` wire-protocol specification, URL secret redaction and `POST` redirect disabling, child-ban suppression under active `/48`/`/24` prefix bans, and an expanded 24-vector live security gate.
+
 ### Added
 - **Secret-file support (`bearer_token_file`) & redirect auth isolation in `spritz-cloud`**: Support `bearer_token_file` (mutually exclusive with inline `bearer_token`, bounded `O_NONBLOCK` + `S_ISREG` read, zero-downtime `SIGHUP` rotation, world-readable warning in `check`, and CRLF/control-char rejection) across `[feeds.*]`, `[webhooks.*]`, and `[upstream]`, and explicitly enforce `RedirectAuthHeaders::Never` so `Authorization: Bearer` tokens never leak across HTTP redirects.
 - **Hub-grade `[upstream]` HTTP semantics (`compress = "gzip"`, `Idempotency-Key`, `Retry-After`, poison-batch dropping)**: Added opt-in `compress = "gzip"` (`Content-Encoding: gzip`, pure-Rust `flate2`), stable per-batch 128-bit `Idempotency-Key` headers preserved across retries and `SIGHUP` token rotation, clamped `Retry-After` handling on `429`/`503` (delta-seconds and RFC 7231 HTTP-date, `1s..=3600s`), and immediate dropping of permanently rejected `400`/`413`/`422` batches with `batches_rejected_total` / `spritz_cloud_upstream_batches_total{outcome="rejected"}` telemetry.
@@ -206,7 +210,8 @@ First production-ready general availability release of `spritz`, establishing th
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.1.1...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/rescue-cats/spritz/compare/v2.1.1...v2.2.0
 [2.1.1]: https://github.com/rescue-cats/spritz/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/rescue-cats/spritz/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.1...v2.0.0
