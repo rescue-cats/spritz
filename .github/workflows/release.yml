@@ -342,6 +342,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
 
       - name: Download release binaries and .deb packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -383,7 +384,8 @@ jobs:
           export GIT_CONFIG_VALUE_0="Authorization: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
 
           mkdir -p _gh_pages
-          if git ls-remote --exit-code --heads "${REMOTE_URL}" gh-pages >/dev/null 2>&1; then
+          LS_OUT="$(git ls-remote --heads "${REMOTE_URL}" gh-pages)"
+          if [[ -n "${LS_OUT}" ]]; then
             git clone --depth=1 --branch gh-pages "${REMOTE_URL}" _gh_pages
           else
             git -C _gh_pages init -b gh-pages
