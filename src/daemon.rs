@@ -26,6 +26,7 @@ const MAX_BANS_PER_BATCH: usize = 256;
 const NFT_RECOVER_COOLDOWN: Duration = Duration::from_secs(5);
 const RECENT_BAN_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_RECENT_BANS: usize = 16_384;
+const MAX_ACTIVE_BANS: usize = 65_536;
 
 struct CompiledJail {
     config: JailConfig,
@@ -279,6 +280,7 @@ fn run_nft_writer(
     let mut nft_batch: Vec<(IpKey, Duration, Arc<str>)> = Vec::new();
     let mut seen_in_batch: HashSet<(usize, IpKey)> = HashSet::new();
     let mut recent_bans: HashMap<(usize, IpKey), Instant> = HashMap::new();
+    let mut active_bans: HashMap<IpKey, Instant> = HashMap::new();
 
     loop {
         let cmd = match deferred_cmd.take() {
@@ -320,6 +322,7 @@ fn run_nft_writer(
                     &mut nft_batch,
                     &mut seen_in_batch,
                     &mut recent_bans,
+                    &mut active_bans,
                 );
             }
             NftCommand::PruneEscalations(now) => {
@@ -329,6 +332,7 @@ fn run_nft_writer(
                     }
                 }
                 prune_recent_bans(&mut recent_bans, now);
+                prune_active_bans(&mut active_bans, now);
             }
             NftCommand::RefreshIgnores { ignores, ack } => {
                 let res = match nft.refresh_ignores(&ignores) {
@@ -340,6 +344,7 @@ fn run_nft_writer(
                         match nft.init_with_interfaces(&ignores, &ignore_interfaces) {
                             Ok(()) => {
                                 global_ignores = ignores;
+                                active_bans.clear();
                                 Ok(())
                             }
                             Err(re) => Err(re),
@@ -359,6 +364,7 @@ fn run_nft_writer(
                 now,
                 ack,
             } => {
+                let mut table_recreated = false;
                 let apply_res = if full_init {
                     new_nft.init_with_interfaces(&new_ignores, &new_ifaces)
                 } else {
@@ -367,6 +373,7 @@ fn run_nft_writer(
                     match new_nft.refresh_ignores(&new_ignores) {
                         Ok(()) => Ok(()),
                         Err(e) if NftClient::is_missing_table_or_set_error(&e) => {
+                            table_recreated = true;
                             new_nft.init_with_interfaces(&new_ignores, &new_ifaces)
                         }
                         Err(e) => Err(e),
@@ -380,6 +387,11 @@ fn run_nft_writer(
                         log_format = new_log_format;
                         jails = build_writer_jails(new_jails, &mut jails, now);
                         recent_bans.clear();
+                        if table_recreated {
+                            active_bans.clear();
+                        } else {
+                            prune_active_bans(&mut active_bans, now);
+                        }
                         let _ = ack.send(Ok(()));
                     }
                     Err(e) => {
@@ -399,6 +411,14 @@ fn prune_recent_bans(recent_bans: &mut HashMap<(usize, IpKey), Instant>, now: In
     }
 }
 
+fn prune_active_bans(active_bans: &mut HashMap<IpKey, Instant>, now: Instant) {
+    active_bans.retain(|_, &mut until| until > now);
+    if active_bans.capacity() > 4096 && active_bans.len().saturating_mul(4) < active_bans.capacity()
+    {
+        active_bans.shrink_to(active_bans.len().max(1024));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_ban_triggers(
     triggers: &[BanTrigger],
@@ -412,6 +432,7 @@ fn apply_ban_triggers(
     nft_batch: &mut Vec<(IpKey, Duration, Arc<str>)>,
     seen_in_batch: &mut HashSet<(usize, IpKey)>,
     recent_bans: &mut HashMap<(usize, IpKey), Instant>,
+    active_bans: &mut HashMap<IpKey, Instant>,
 ) {
     pending_bans.clear();
     seen_in_batch.clear();
@@ -436,6 +457,14 @@ fn apply_ban_triggers(
             Some(esc) => esc.preview_ban(trig.key, trig.now, 0),
             None => (jail.ban_time, 1),
         };
+        // Never allow a shorter jail ban (or delayed log such as sshd LoginGraceTime timeout)
+        // to overwrite and downgrade an active longer ban in nftables.
+        if let Some(&existing_until) = active_bans.get(&trig.key) {
+            let new_until = trig.now.checked_add(ban_time).unwrap_or(existing_until);
+            if existing_until > trig.now && new_until <= existing_until {
+                continue;
+            }
+        }
         pending_bans.push(PendingWriterBan {
             key: trig.key,
             ban_time,
@@ -482,6 +511,7 @@ fn apply_ban_triggers(
             }
             match nft.init_with_interfaces(global_ignores, ignore_interfaces) {
                 Ok(()) => {
+                    active_bans.clear();
                     match log_format {
                         LogFormat::Text => eprintln!(
                             "[spritz] recovered nftables table 'inet {}'",
@@ -513,7 +543,7 @@ fn apply_ban_triggers(
     match batch_res {
         Ok(()) => {
             for pb in pending_bans.iter() {
-                commit_and_log_ban(pb, jails, recent_bans, log_format);
+                commit_and_log_ban(pb, jails, recent_bans, active_bans, log_format);
             }
         }
         Err(e) => {
@@ -533,7 +563,9 @@ fn apply_ban_triggers(
             if pending_bans.len() > 1 && !NftClient::is_systemic_error(&e) {
                 for pb in pending_bans.iter() {
                     match nft.ban(pb.key, pb.ban_time, &pb.jail_name) {
-                        Ok(()) => commit_and_log_ban(pb, jails, recent_bans, log_format),
+                        Ok(()) => {
+                            commit_and_log_ban(pb, jails, recent_bans, active_bans, log_format)
+                        }
                         Err(ie) => {
                             let systemic = NftClient::is_systemic_error(&ie);
                             match log_format {
@@ -566,6 +598,7 @@ fn commit_and_log_ban(
     pb: &PendingWriterBan,
     jails: &mut [WriterJailState],
     recent_bans: &mut HashMap<(usize, IpKey), Instant>,
+    active_bans: &mut HashMap<IpKey, Instant>,
     log_format: LogFormat,
 ) {
     if recent_bans.len() >= MAX_RECENT_BANS {
@@ -583,6 +616,23 @@ fn commit_and_log_ban(
         Some(esc) => esc.record_ban(pb.key, pb.now),
         None => (pb.ban_time, pb.strike),
     };
+
+    if let Some(until) = pb.now.checked_add(ban_time) {
+        if active_bans.len() >= MAX_ACTIVE_BANS {
+            prune_active_bans(active_bans, pb.now);
+            if active_bans.len() >= MAX_ACTIVE_BANS {
+                active_bans.clear();
+            }
+        }
+        active_bans
+            .entry(pb.key)
+            .and_modify(|prev| {
+                if until > *prev {
+                    *prev = until;
+                }
+            })
+            .or_insert(until);
+    }
     match log_format {
         LogFormat::Text => {
             if strike > 1 {
@@ -1248,6 +1298,7 @@ fail_regexes = ['from <HOST>$']
         let mut nft_batch = Vec::new();
         let mut seen_in_batch = HashSet::new();
         let mut recent_bans = HashMap::new();
+        let mut active_bans = HashMap::new();
 
         let ip = IpKey::V4("203.0.113.77".parse().unwrap());
         // 5 duplicate triggers in a single unbanned burst must commit ONLY strike 1.
@@ -1271,6 +1322,7 @@ fail_regexes = ['from <HOST>$']
             &mut nft_batch,
             &mut seen_in_batch,
             &mut recent_bans,
+            &mut active_bans,
         );
         assert_eq!(pending_bans.len(), 1);
         assert_eq!(
@@ -1295,6 +1347,7 @@ fail_regexes = ['from <HOST>$']
             &mut nft_batch,
             &mut seen_in_batch,
             &mut recent_bans,
+            &mut active_bans,
         );
         assert!(pending_bans.is_empty());
         assert_eq!(
@@ -1323,10 +1376,116 @@ fail_regexes = ['from <HOST>$']
             &mut nft_batch,
             &mut seen_in_batch,
             &mut recent_bans,
+            &mut active_bans,
         );
         assert_eq!(pending_bans.len(), 1);
         assert_eq!(pending_bans[0].strike, 2);
         assert_eq!(pending_bans[0].ban_time, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn apply_ban_triggers_prevents_cross_jail_and_delayed_ban_downgrade() {
+        let cfg = Config::from_toml_str(
+            r#"
+[jails.long-jail]
+log_path = "/tmp/long.log"
+ban_time = "24h"
+fail_regexes = ['^from <HOST>$']
+
+[jails.short-jail]
+log_path = "/tmp/short.log"
+ban_time = "10m"
+fail_regexes = ['^from <HOST>$']
+"#,
+        )
+        .unwrap();
+        let rt = compile_jails_and_sources(&cfg).unwrap();
+        let t0 = Instant::now();
+        let mut empty = Vec::new();
+        let mut jails = build_writer_jails(rt.writer_jails, &mut empty, t0);
+        let long_idx = jails.iter().position(|j| &*j.name == "long-jail").unwrap();
+        let short_idx = jails.iter().position(|j| &*j.name == "short-jail").unwrap();
+
+        let nft = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
+        let ignores = IgnoreList::from_strings(&[], true).unwrap();
+        let mut last_recover = None;
+        let mut pending_bans = Vec::new();
+        let mut nft_batch = Vec::new();
+        let mut seen_in_batch = HashSet::new();
+        let mut recent_bans = HashMap::new();
+        let mut active_bans = HashMap::new();
+
+        let ip = IpKey::V4("203.0.113.88".parse().unwrap());
+
+        // 1. Long jail bans IP for 24h.
+        apply_ban_triggers(
+            &[BanTrigger {
+                key: ip,
+                jail_idx: long_idx,
+                now: t0,
+            }],
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert_eq!(pending_bans.len(), 1);
+        assert_eq!(pending_bans[0].ban_time, Duration::from_secs(86_400));
+
+        // 2. Shorter jail trigger 5s later (or delayed 120s LoginGraceTime log) MUST NOT overwrite
+        //    and downgrade the active 24h ban to 10m.
+        apply_ban_triggers(
+            &[BanTrigger {
+                key: ip,
+                jail_idx: short_idx,
+                now: t0 + Duration::from_secs(120),
+            }],
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert!(
+            pending_bans.is_empty(),
+            "shorter jail trigger must not downgrade active longer ban"
+        );
+
+        // 3. Re-triggering long-jail 150s later extends the deadline (t0 + 150s + 24h > t0 + 24h),
+        //    keeping manual `spritz unban` + immediate re-offense responsive.
+        apply_ban_triggers(
+            &[BanTrigger {
+                key: ip,
+                jail_idx: long_idx,
+                now: t0 + Duration::from_secs(150),
+            }],
+            &mut jails,
+            &nft,
+            &ignores,
+            &[],
+            LogFormat::Text,
+            &mut last_recover,
+            &mut pending_bans,
+            &mut nft_batch,
+            &mut seen_in_batch,
+            &mut recent_bans,
+            &mut active_bans,
+        );
+        assert_eq!(pending_bans.len(), 1);
+        assert_eq!(pending_bans[0].ban_time, Duration::from_secs(86_400));
     }
 
     #[test]
@@ -1366,6 +1525,7 @@ fail_regexes = ['from <HOST>$']
         let mut nft_batch = Vec::new();
         let mut seen_in_batch = HashSet::new();
         let mut recent_bans = HashMap::new();
+        let mut active_bans = HashMap::new();
 
         let triggers: Vec<BanTrigger> = (1..=20u8)
             .map(|n| BanTrigger {
@@ -1387,6 +1547,7 @@ fail_regexes = ['from <HOST>$']
             &mut nft_batch,
             &mut seen_in_batch,
             &mut recent_bans,
+            &mut active_bans,
         );
 
         let calls = std::fs::read_to_string(&count_file)

@@ -27,9 +27,9 @@ All durations use human-readable syntax (`30s`, `10m`, `1h`, `24h`, `7d`) and mu
 | `ban_time_decay` | duration | `"24h"` | In-memory decay window for repeat-offender strikes (zero-DB). |
 | `max_retries` | integer | `5` | Default failures within `find_time` required to trigger a ban (`>= 1`). |
 | `max_tracked_ips` | integer | `65536` | Default per-jail memory cap on tracked IPs (`>= 1`). |
-| `max_line_bytes` | integer | `16384` | Maximum log line length matched in full (`>= 64`). Longer lines are safely truncated and skip `$`-anchored patterns. |
+| `max_line_bytes` | integer | `16384` | Maximum log line length matched in full (`64..=65535`). Longer lines are safely truncated and skip `$`/`\z`-anchored patterns. |
 | `log_format` | `"text"` \| `"json"` | `"text"` | Daemon log output format on `stderr` (overridable via `spritz run --log-format`). |
-| `ignore_defaults` | bool | `true` | Automatically protects `127.0.0.0/8`, `::1/128`, and `fe80::/10` in both userspace and kernel `return` rules. |
+| `ignore_defaults` | bool | `true` | Automatically protects `127.0.0.0/8`, `169.254.0.0/16` (IPv4 link-local / cloud IMDS), `::1/128`, and `fe80::/10` in both userspace and kernel `return` rules. |
 | `ignore_self` | bool | `true` | Auto-discovers this host's local interface IPs via `/proc/net/*` and protects them in userspace and kernel ignore sets. |
 | `ignore_self_refresh` | duration | omitted (disabled) | Optional periodic re-scan interval for `ignore_self` (useful for DHCP, WireGuard, or Tailscale hosts). Zero overhead when omitted. |
 | `ignore_interfaces` | list of strings | `[]` | Exact ingress interface names (`iifname`) ignored at the top of the `prerouting` chain (e.g. `["lo", "wg0", "tailscale0"]`). Emits zero rules when empty. |
@@ -44,7 +44,7 @@ Jail names must match `[A-Za-z0-9_.:/ -]{1,64}` and are stored in the nftables e
 | `enabled` | bool | `true` | Set `false` to skip the jail (still inspectable with `--include-disabled` in `check` / `test`). |
 | `log_path` | path | — | Plain log file to tail (supports rotation, `copytruncate`, and missing parent directories). Mutually exclusive with journald selectors. |
 | `systemd_units` | string \| list of strings | `[]` | One or more systemd units passed to `journalctl -u` (e.g. `"postfix.service"` or `["ssh.service", "sshd.service"]`). Mutually exclusive with `log_path`. |
-| `syslog_identifier` | string | — | Optional `journalctl -t` syslog identifier (can be used alone or alongside `systemd_units`). |
+| `syslog_identifier` | string | — | Optional `journalctl -t` syslog identifier. Always pair with `systemd_units` on multi-user hosts (`SYSLOG_IDENTIFIER` alone is forgeable by unprivileged local users and triggers a `--strict` warning). |
 | `fail_regexes` | list of strings | **required** | Linear-time Rust regex patterns. Each must contain `<HOST>` or a named `(?P<ip>...)` capture group. |
 | `ignore_regexes` | list of strings | `[]` | Optional linear-time Rust regex patterns; matching lines are ignored for this jail. |
 | `find_time` | duration | inherits `[global]` | Jail-specific failure window. |
@@ -88,15 +88,15 @@ Rules for `jails_dir`:
 
 To prevent **log-injection IP spoofing** (where an attacker puts `from 1.2.3.4` inside a username, HTTP path, or SMTP parameter):
 
-1. **Anchor to the end (`$`) or start (`^`) of the log line** so attacker-controlled substrings cannot match earlier in the line.
-2. **Use greedy wildcards (`.+` / `.*`) before `<HOST>`** when matching lines that contain untrusted user input before the real client IP (e.g. SSH usernames).
+1. **Always anchor to the start of the line (`^`)** (with an optional syslog/daemon prefix if tailing plain files) so attacker-controlled text in other messages from the same service (such as OpenSSH `Received disconnect` or `Unable to negotiate ... Their offer:`) cannot match mid-line.
+2. **Anchor to the end (`$`) when a wildcard (`.*` / `.+`) precedes `<HOST>`** and use greedy wildcards before `<HOST>` so attacker-controlled usernames/URIs cannot spoof an earlier victim IP. Avoid unnecessary trailing `.*$` on patterns where `<HOST>` is already locked to a bounded `^`-anchored prefix (e.g. Nginx/Caddy logs) so oversized trailing fields do not trigger truncation-skip evasion.
 3. **Validate with strict linting before deploying:**
    ```bash
    spritz check -c /etc/spritz/spritz.toml --strict
    spritz test  -c /etc/spritz/spritz.toml --strict /var/log/auth.log
    ```
 
-Note: When a log line exceeds `max_line_bytes`, `spritz` truncates it and automatically skips `$`-anchored patterns on that line so a padded log entry cannot fabricate a fake line ending.
+Note: When a log line exceeds `max_line_bytes`, `spritz` truncates it and automatically skips `$`/`\z`-anchored patterns on that line so a padded log entry cannot fabricate a fake line ending. For `journald` jails, note that `journalctl --output=cat` emits raw multi-line `MESSAGE` payloads verbatim; avoid monitoring services that log unsanitized multi-line user input to the journal.
 
 ---
 
@@ -115,7 +115,8 @@ Note: When a log line exceeds `max_line_bytes`, `spritz` truncates it and automa
 ### IPv6 `/64` Prefix Normalization
 - IPv6 attackers routinely rotate through addresses inside a single `/64` allocation. `spritz` normalizes all IPv6 addresses to their `/64` network prefix (zeroing the lower 64 bits) for tracking, banning, and manual `ban`/`unban` commands.
 - IPv4-mapped IPv6 addresses (`::ffff:203.0.113.42`) are automatically unmapped to native IPv4 (`203.0.113.42`).
-- Special/non-routable addresses (`0.0.0.0`, `::`, multicast, broadcast, loopback, link-local) are refused unconditionally.
+- Special/non-routable addresses (`0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, multicast, broadcast, `::/64`, `fe80::/10`, `ff00::/8`) are refused unconditionally.
+- **Shared `/64` allowlist note:** To prevent collateral lockout, any `/128` IPv6 entry in `ignore_ips` (or discovered via `ignore_self = true`) protects its entire `/64` prefix in userspace `contains_key`. On multi-tenant networks where unrelated hosts share the same `/64` as the server or an ignored `/128`, neighbors in that `/64` will not be banned automatically.
 
 ---
 

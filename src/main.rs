@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -386,8 +387,20 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
 
     for jail in &cfg.jails {
         JailMatcher::compile(&jail.fail_regexes, &jail.ignore_regexes, cfg.max_line_bytes)?;
-        if matches!(jail.source, LogSourceKind::Journald { .. }) {
+        if let LogSourceKind::Journald {
+            units,
+            syslog_identifier,
+        } = &jail.source
+        {
             uses_journald = true;
+            if units.is_empty() {
+                if let Some(ident) = syslog_identifier {
+                    warnings.push(format!(
+                        "jail '{}' uses syslog_identifier '{}' without systemd_units — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units to bind to a trusted systemd unit)",
+                        jail.name, ident
+                    ));
+                }
+            }
         }
         for w in lint_fail_regexes(&jail.fail_regexes) {
             warnings.push(format!(
@@ -460,6 +473,18 @@ fn run_test(
         let matcher = JailMatcher::compile(&j.fail_regexes, &j.ignore_regexes, cfg.max_line_bytes)?;
         let scratch = matcher.new_scratch();
         matchers.push((matcher, scratch));
+        if let LogSourceKind::Journald {
+            units,
+            syslog_identifier: Some(ident),
+        } = &j.source
+        {
+            if units.is_empty() {
+                warnings.push(format!(
+                    "jail '{}' uses syslog_identifier '{}' without systemd_units — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units to bind to a trusted systemd unit)",
+                    j.name, ident
+                ));
+            }
+        }
         for w in lint_fail_regexes(&j.fail_regexes) {
             warnings.push(format!(
                 "jail '{}' pattern '{}': {}",
@@ -521,7 +546,7 @@ fn run_test(
                         if unmatched_lines == 1 {
                             let _ = writeln!(out, "Unmatched lines:");
                         }
-                        let _ = writeln!(out, "  {line}");
+                        let _ = writeln!(out, "  {}", sanitize_terminal_line(line));
                     }
                 }
             }
@@ -584,6 +609,25 @@ fn run_test(
     Ok(())
 }
 
+/// Escape ASCII/Unicode control characters (including ANSI ESC `0x1B` and C1 controls)
+/// before echoing untrusted log lines to an operator terminal.
+fn sanitize_terminal_line(line: &str) -> Cow<'_, str> {
+    if !line.chars().any(char::is_control) {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c.is_control() {
+            for esc in c.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn format_secs(secs: u64) -> String {
     if secs >= 86_400 {
         let days = secs / 86_400;
@@ -608,6 +652,24 @@ fn format_secs(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitizes_terminal_control_sequences_in_unmatched_lines() {
+        assert_eq!(
+            sanitize_terminal_line("clean log line 123"),
+            "clean log line 123"
+        );
+        assert!(matches!(
+            sanitize_terminal_line("clean log line 123"),
+            Cow::Borrowed(_)
+        ));
+        let sanitized = sanitize_terminal_line("bad \x1b[31mred\x1b]52;c;YQ==\x07\r\u{009b}2J");
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\u{009b}'));
+        assert!(sanitized.contains("\\u{1b}[31mred"));
+    }
 
     #[test]
     fn formats_seconds_minutes_hours_and_days() {
