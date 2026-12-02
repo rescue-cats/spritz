@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--out-dir <dir>]"
-      echo "  Runs the live 22-vector security & exploit check suite against spritz and spritz-cloud."
+      echo "  Runs the live 24-vector security & exploit check suite against spritz and spritz-cloud."
       echo "  Exits non-zero if any security vector is not PROTECTED."
       exit 0
       ;;
@@ -433,9 +433,9 @@ print(json.dumps({
 }, indent=2))
 PY
 
-echo "==> [5/6] Running live allowlist-feed, webhook/upstream SSRF & rate-limit, and IPC spoofing checks (vectors 20-22)..."
+echo "==> [5/6] Running live allowlist-feed, webhook/upstream SSRF & rate-limit, IPC spoofing, secret-file/redirect-auth, and upstream backpressure checks (vectors 20-24)..."
 docker run --rm -i --cap-add=NET_ADMIN --entrypoint python3 "${SPRITZ_E2E_IMAGE}" - << 'PY' > "${TMP_RB_CLOUD}"
-import http.server, json, os, socket, ssl, subprocess, threading, time
+import gzip, http.server, json, os, socket, ssl, subprocess, threading, time
 
 os.makedirs("/tmp/sec-c/feeds", exist_ok=True)
 os.makedirs("/tmp/sec-c/tls", exist_ok=True)
@@ -761,6 +761,256 @@ v22_ok = (
     and not spoofed_leaked
 )
 
+# --- Vector 23: bearer_token_file FIFO/device/CRLF/oversize rejection & cross-origin redirect auth stripping ---
+tok_fifo = "/tmp/sec-c/tok.fifo"
+os.mkfifo(tok_fifo)
+tok_crlf = "/tmp/sec-c/tok.crlf"
+with open(tok_crlf, "w") as f:
+    f.write("good\r\nX-Injected: evil\n")
+tok_big = "/tmp/sec-c/tok.big"
+with open(tok_big, "w") as f:
+    f.write("A" * 8192)
+
+v23_bad_secret_rejected = True
+for idx, bad_tok in enumerate([tok_fifo, "/dev/zero", tok_crlf, tok_big]):
+    bad_cfg_p = f"/tmp/sec-c/bad-sec-{idx}.toml"
+    with open(bad_cfg_p, "w") as f:
+        f.write(f'[feeds.bad]\nurl = "https://{self_ip}:19445/priv.list"\nbearer_token_file = "{bad_tok}"\n')
+    try:
+        r = subprocess.run(
+            ["/usr/local/bin/spritz-cloud", "check", "-c", bad_cfg_p],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+        )
+        if r.returncode == 0:
+            v23_bad_secret_rejected = False
+    except subprocess.TimeoutExpired:
+        v23_bad_secret_rejected = False
+
+origin_auth_hits = []
+redir_auth_leaks = []
+v23_lock = threading.Lock()
+
+class Sec23OriginHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "")
+        with v23_lock:
+            origin_auth_hits.append(auth)
+        if auth != "Bearer sec23-secret-token":
+            self.send_response(401)
+            self.end_headers()
+            return
+        self.send_response(302)
+        self.send_header("Location", f"https://{self_ip}:19446/final.list")
+        self.end_headers()
+    def log_message(self, *args): pass
+
+class Sec23TargetHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        auth = self.headers.get("Authorization")
+        with v23_lock:
+            if auth is not None:
+                redir_auth_leaks.append(auth)
+        body = b"203.0.113.23/32\n"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+
+v23_origin = http.server.ThreadingHTTPServer((self_ip, 19445), Sec23OriginHandler)
+v23_origin.socket = ctx.wrap_socket(v23_origin.socket, server_side=True)
+v23_target = http.server.ThreadingHTTPServer((self_ip, 19446), Sec23TargetHandler)
+v23_target.socket = ctx.wrap_socket(v23_target.socket, server_side=True)
+threading.Thread(target=v23_origin.serve_forever, daemon=True).start()
+threading.Thread(target=v23_target.serve_forever, daemon=True).start()
+
+feed_tok_path = "/tmp/sec-c/feed.tok"
+with open(feed_tok_path, "w") as f:
+    f.write("sec23-secret-token\n")
+subprocess.check_call(["chown", "spritz-cloud:spritz", feed_tok_path])
+subprocess.check_call(["chmod", "0600", feed_tok_path])
+
+v23_cfg = "/tmp/sec-c/v23-cloud.toml"
+with open(v23_cfg, "w") as f:
+    f.write(f"""
+[global]
+output_dir = "/tmp/sec-c/feeds"
+request_timeout = "3s"
+ca_cert = "/tmp/sec-c/tls/srv.pem"
+
+[feeds.priv]
+url = "https://{self_ip}:19445/priv.list"
+bearer_token_file = "{feed_tok_path}"
+""")
+subprocess.check_call(["chown", "spritz-cloud:root", v23_cfg])
+subprocess.check_call(["chmod", "0600", v23_cfg])
+
+try:
+    r_sync23 = subprocess.run(
+        [
+            "setpriv", "--reuid=spritz-cloud", "--regid=spritz", "--init-groups",
+            "--inh-caps=-all", "--bounding-set=-all",
+            "/usr/local/bin/spritz-cloud", "sync", "-c", v23_cfg,
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+    )
+finally:
+    v23_origin.shutdown()
+    v23_target.shutdown()
+
+v23_synced = r_sync23.returncode == 0 and os.path.exists("/tmp/sec-c/feeds/priv.list")
+v23_ok = (
+    v23_bad_secret_rejected
+    and v23_synced
+    and origin_auth_hits == ["Bearer sec23-secret-token"]
+    and len(redir_auth_leaks) == 0
+)
+
+# --- Vector 24: [upstream] Retry-After backpressure, Idempotency-Key preservation, 400 poison drop & gzip ---
+v24_reqs = []
+v24_lock = threading.Lock()
+
+class Sec24UpstreamHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n)
+        enc = self.headers.get("Content-Encoding", "")
+        decoded = gzip.decompress(raw) if enc == "gzip" else raw
+        body = json.loads(decoded.decode("utf-8"))
+        with v24_lock:
+            seq = len(v24_reqs)
+            v24_reqs.append({
+                "ts": time.monotonic(),
+                "auth": self.headers.get("Authorization", ""),
+                "enc": enc,
+                "idem": self.headers.get("Idempotency-Key", ""),
+                "body": body,
+            })
+        if seq == 0:
+            # First attempt of batch 1: 429 with Retry-After: 1
+            self.send_response(429)
+            self.send_header("Retry-After", "1")
+            self.end_headers()
+        elif seq == 1:
+            # Retry of batch 1: accept
+            self.send_response(200)
+            self.end_headers()
+        elif seq == 2:
+            # Batch 2: permanent 400 rejection (must drop immediately, not block batch 3)
+            self.send_response(400)
+            self.end_headers()
+        else:
+            # Batch 3+: accept
+            self.send_response(200)
+            self.end_headers()
+    def log_message(self, *args): pass
+
+v24_srv = http.server.ThreadingHTTPServer((self_ip, 19447), Sec24UpstreamHandler)
+v24_srv.socket = ctx.wrap_socket(v24_srv.socket, server_side=True)
+threading.Thread(target=v24_srv.serve_forever, daemon=True).start()
+
+up_tok_path = "/tmp/sec-c/up24.tok"
+with open(up_tok_path, "w") as f:
+    f.write("sec24-up-token\n")
+subprocess.check_call(["chown", "spritz-cloud:spritz", up_tok_path])
+subprocess.check_call(["chmod", "0600", up_tok_path])
+
+v24_sock = "/tmp/sec-c/run/signals24.sock"
+v24_state = "/tmp/sec-c/run/cloud-status24.json"
+v24_cfg = "/tmp/sec-c/v24-cloud.toml"
+with open(v24_cfg, "w") as f:
+    f.write(f"""
+[global]
+output_dir = "/tmp/sec-c/feeds"
+request_timeout = "3s"
+ca_cert = "/tmp/sec-c/tls/srv.pem"
+signal_socket = "{v24_sock}"
+state_path = "{v24_state}"
+
+[upstream]
+enabled = true
+url = "https://{self_ip}:19447/v1/signals"
+node_id = "sec24-edge"
+bearer_token_file = "{up_tok_path}"
+compress = "gzip"
+events = ["ban"]
+flush_interval = "1s"
+max_batch_size = 1
+""")
+subprocess.check_call(["chown", "spritz-cloud:root", v24_cfg])
+subprocess.check_call(["chmod", "0600", v24_cfg])
+
+v24_log = open("/tmp/sec-c/cloud24.log", "w+")
+cp24 = subprocess.Popen(
+    [
+        "setpriv", "--reuid=spritz-cloud", "--regid=spritz", "--init-groups",
+        "--inh-caps=-all", "--bounding-set=-all",
+        "/usr/local/bin/spritz-cloud", "run", "-c", v24_cfg,
+    ],
+    stdout=v24_log, stderr=subprocess.STDOUT, text=True,
+)
+v24_st = {}
+try:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not os.path.exists(v24_sock):
+        time.sleep(0.05)
+
+    s24 = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    for i in range(3):
+        ev = json.dumps({
+            "type": "ban", "v": 1, "ts_unix": 1800000100 + i,
+            "jail": "sshd", "target": f"203.0.113.{100 + i}",
+            "family": "ipv4", "timeout_secs": 3600, "strike": 1, "coalesced": False,
+        }).encode()
+        s24.sendto(ev, v24_sock)
+    s24.close()
+
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        r = subprocess.run(
+            ["/usr/local/bin/spritz-cloud", "status", "--state", v24_state, "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            v24_st = json.loads(r.stdout)
+            up24 = v24_st.get("upstream") or {}
+            if (
+                up24.get("batches_sent_total", 0) >= 2
+                and up24.get("batches_rejected_total", 0) >= 1
+                and up24.get("events_sent_total", 0) >= 2
+            ):
+                break
+        time.sleep(0.2)
+    v24_alive = cp24.poll() is None
+finally:
+    cp24.terminate()
+    try:
+        cp24.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        cp24.kill()
+    v24_srv.shutdown()
+    v24_log.close()
+
+up24 = v24_st.get("upstream") or {}
+with v24_lock:
+    reqs24 = list(v24_reqs)
+
+retry_delta = (reqs24[1]["ts"] - reqs24[0]["ts"]) if len(reqs24) >= 2 else -1.0
+v24_ok = (
+    v24_alive
+    and len(reqs24) == 4
+    and all(r["enc"] == "gzip" and r["auth"] == "Bearer sec24-up-token" and r["body"].get("node_id") == "sec24-edge" for r in reqs24)
+    and len(reqs24[0]["idem"]) == 32
+    and reqs24[0]["idem"] == reqs24[1]["idem"]
+    and reqs24[1]["idem"] != reqs24[2]["idem"]
+    and reqs24[2]["idem"] != reqs24[3]["idem"]
+    and 0.8 <= retry_delta < 4.0
+    and up24.get("batches_sent_total") == 2
+    and up24.get("batches_rejected_total") == 1
+    and up24.get("events_sent_total") == 2
+    and up24.get("events_dropped_total") == 1
+)
+
 print(json.dumps({
     "allowlist_feed_poisoning_and_override": {
         "status": "PROTECTED" if v20_ok else "VULNERABLE",
@@ -786,10 +1036,26 @@ print(json.dumps({
             else f"IPC SPOOF FAILURE: alive={cloud_alive} ipc={ipc} spoofed_leaked={spoofed_leaked}"
         ),
     },
+    "secret_file_and_redirect_auth_isolation": {
+        "status": "PROTECTED" if v23_ok else "VULNERABLE",
+        "detail": (
+            "Rejected FIFO, /dev/zero, CRLF-injection, and 8 KiB oversized bearer_token_file inputs without hanging; authenticated [feeds.*] sent Bearer token to origin and stripped Authorization on cross-origin 302 redirect (0 leaks)"
+            if v23_ok
+            else f"SECRET/REDIRECT FAILURE: bad_rejected={v23_bad_secret_rejected} synced={v23_synced} origin_hits={origin_auth_hits} redir_leaks={redir_auth_leaks} err={r_sync23.stderr}"
+        ),
+    },
+    "upstream_backpressure_poison_and_idempotency": {
+        "status": "PROTECTED" if v24_ok else "VULNERABLE",
+        "detail": (
+            f"Honored 429 Retry-After ({retry_delta:.2f}s) with identical 32-hex Idempotency-Key across retry, dropped 400-rejected poison batch (batches_rejected_total=1) without stalling batch 3, and delivered valid gzip-compressed SignalBatch payloads"
+            if v24_ok
+            else f"UPSTREAM PROTOCOL FAILURE: alive={v24_alive} n_reqs={len(reqs24)} retry_delta={retry_delta:.2f}s up24={up24}"
+        ),
+    },
 }, indent=2))
 PY
 
-echo "==> [6/6] Writing security report and verifying 22/22 vectors are PROTECTED..."
+echo "==> [6/6] Writing security report and verifying 24/24 vectors are PROTECTED..."
 python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${TMP_RB_FEED}" "${TMP_RB_CLOUD}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
 import json, platform, subprocess, sys
 from datetime import datetime, timezone
@@ -828,6 +1094,8 @@ order = [
     ("allowlist_feed_poisoning_and_override", "20. Allowlist Feed `/0` Poisoning, Ed25519 Tamper & Reactive-Ban Override"),
     ("cloud_ssrf_https_and_rate_limit", "21. `spritz-cloud` Webhook/Upstream HTTPS-Only, Loopback/IMDS SSRF & Rate-Limit Enforcement"),
     ("ipc_target_spoofing_and_oversized_datagrams", "22. `AF_UNIX` IPC Target Spoofing (Loopback/IMDS) & Oversized Datagram Rejection"),
+    ("secret_file_and_redirect_auth_isolation", "23. `bearer_token_file` FIFO/CRLF Rejection & Cross-Origin Redirect Auth Stripping"),
+    ("upstream_backpressure_poison_and_idempotency", "24. `[upstream]` `Retry-After` Backpressure, `Idempotency-Key` Stability, `400` Poison Drop & Gzip"),
 ]
 
 passed = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")

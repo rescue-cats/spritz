@@ -38,7 +38,7 @@ IP / PREFIX                            REASON           EXPIRES      TIMEOUT
 - **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop traffic before `conntrack` (immediately severing established TCP sessions and protecting Docker/Podman/LXC containers), while enforcing loopback, link-local (`169.254.0.0/16`, `fe80::/10`), `ignore_self` host interface IPs, `ignore_ips`, and `ignore_interfaces` in both userspace and kernel `return` rules.
 - **Resilient & stateless**: Active bans survive daemon restarts, package upgrades, and `SIGHUP` reloads without interruption; external `nft flush ruleset` is auto-recovered; opt-in zero-DB progressive ban escalation (`ban_time_multiplier`) scales repeat offenders automatically.
 - **Fast, safe log ingestion & curated jails**: Tails files (rotation & `copytruncate`) and `systemd-journald` (including Docker/Podman `journald_matches` container selectors) with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, 16 CI-audited drop-in jail profiles (`spritz init`, `spritz jail list|enable|disable`), and optional `jails_dir` drop-ins ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
-- **Privilege-separated feeds, webhooks & fleet telemetry (`[feeds]` + optional `spritz-cloud`)**: Load public or Ed25519-signed CIDR blocklists (`mode = "block"`) into dedicated kernel `feed_v4` / `feed_v6` interval sets and dynamic CDN/edge allowlists (`mode = "allow"`) into `ignore_v4` / `ignore_v6` with hard prefix floors, staleness expiry, and live inotify reload — while keeping `spritz` core 100% network-free and running HTTPS feed syncing, Slack/Discord/JSON ban webhooks, batched HTTPS `[upstream]` signal sharing (over local `AF_UNIX` `signal_socket` IPC), and zero-port JSON/Prometheus observability (`spritz-cloud status`) inside the optional zero-capability `spritz-cloud` companion ([`cloud.toml.example`](cloud.toml.example)).
+- **Privilege-separated feeds, webhooks & fleet telemetry (`[feeds]` + optional `spritz-cloud`)**: Load public or Ed25519-signed CIDR blocklists (`mode = "block"`) into dedicated kernel `feed_v4` / `feed_v6` interval sets and dynamic CDN/edge allowlists (`mode = "allow"`) into `ignore_v4` / `ignore_v6` with hard prefix floors, staleness expiry, and live inotify reload — while keeping `spritz` core 100% network-free and running HTTPS feed syncing (`bearer_token_file` + `RedirectAuthHeaders::Never`), Slack/Discord/`ntfy`/JSON ban webhooks, batched HTTPS `[upstream]` signal sharing (over local `AF_UNIX` `signal_socket` IPC with `Idempotency-Key`, `Retry-After`, and optional `gzip`), and zero-port JSON/Prometheus observability (`spritz-cloud status`) inside the optional zero-capability `spritz-cloud` companion ([`cloud.toml.example`](cloud.toml.example) · [`docs/PROTOCOL.md`](docs/PROTOCOL.md)).
 
 ## Benchmarks (`spritz` vs `fail2ban` vs `CrowdSec`)
 
@@ -164,6 +164,7 @@ spritz flush                                                                    
 spritz teardown                                                                      # Remove table inet spritz
 spritz-cloud check | sync | run -c /etc/spritz/cloud.toml                            # Optional zero-cap HTTPS feed sync, webhooks & upstream
 spritz-cloud status [-c /etc/spritz/cloud.toml] [--json | --prometheus]              # Inspect feed sync, IPC, webhook & upstream health
+spritz-cloud test-webhook <name> [-c /etc/spritz/cloud.toml]                         # Send synthetic test alert to a configured webhook
 spritz-cloud keygen | sign | verify                                                  # Ed25519 feed signing & offline verification
 ```
 
@@ -178,13 +179,14 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 ./scripts/test-rpm-docker.sh                           # Build .rpm & test GPG-signed DNF repo install/upgrade/remove in AlmaLinux 9
 ./scripts/bench-docker.sh                              # Head-to-head benchmarks vs fail2ban & CrowdSec
 ./scripts/stress-docker.sh                             # 8-file concurrent scan stress test
-./scripts/security-check-docker.sh                     # Live 22-vector security gate (22/22 protected)
+./scripts/security-check-docker.sh                     # Live 24-vector security gate (24/24 protected)
 ./scripts/security-compare-docker.sh                   # Live 18-vector comparison vs fail2ban & CrowdSec
 ```
 
 ## Documentation & Stability
 
 - **Configuration & Operations**: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (full `spritz.toml` & `cloud.toml` reference, `jails_dir`, `[feeds]`, `[webhooks]`, `[upstream]`, `raw` prerouting, `SIGHUP`, Prometheus & JSON schemas)
+- **Wire & Feed Protocol Spec**: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) (open `AF_UNIX` IPC v1, `SignalBatch` v1, HTTP retry/idempotency, and Ed25519 `.sig` v1 specification)
 - **Example Configs & Deploy Templates**: [`spritz.toml.example`](spritz.toml.example) · [`cloud.toml.example`](cloud.toml.example) · [`deploy/docker-compose.yml`](deploy/docker-compose.yml) · [`deploy/kubernetes-daemonset.yaml`](deploy/kubernetes-daemonset.yaml)
 - **Changelog**: [`CHANGELOG.md`](CHANGELOG.md)
 - **Security Policy**: [`SECURITY.md`](SECURITY.md)

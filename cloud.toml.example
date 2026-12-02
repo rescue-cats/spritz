@@ -44,6 +44,8 @@ max_entries = 100000
 # # public_keys = ["<old-64-char-hex-key>", "<new-64-char-hex-key>"]
 # feed_id = "spritz-community"  # optional; defaults to the section name
 # bearer_token = "<optional-api-token>"
+# # Or load token from a 0600 file (mutually exclusive with bearer_token; reloaded on SIGHUP):
+# # bearer_token_file = "/run/credentials/spritz-cloud.service/feed-token"
 # interval = "1h"
 
 # Example: Dynamic Allowlist Feed (pair with `mode = "allow"` in /etc/spritz/spritz.toml)
@@ -66,12 +68,14 @@ max_entries = 100000
 # [webhooks.ops-slack]
 # enabled = false
 # url = "https://hooks.slack.com/services/<WORKSPACE>/<CHANNEL>/<TOKEN>"
-# format = "slack"              # "json" (default), "slack", or "discord"
+# format = "slack"              # "json" (default), "slack", "discord", or "ntfy"
 # events = ["ban"]              # subset of ["ban", "status"] (default: ["ban"])
 # jails = []                    # empty = all jails; or restrict e.g. ["sshd"]
 # min_strike = 1                # set >= 2 to alert only on repeat offenders
 # max_per_minute = 30           # 1..=600
 # # bearer_token = "<optional-authorization-bearer-token>"
+# # bearer_token_file = "/run/credentials/spritz-cloud.service/webhook-token"
+# # Test any configured webhook with: spritz-cloud test-webhook ops-slack -c /etc/spritz/cloud.toml
 
 # =============================================================================
 # Optional Batched HTTPS Fleet / Upstream Signal Uploader (`[upstream]`)
@@ -87,6 +91,8 @@ max_entries = 100000
 # # Optional node identifier (1..=64 ASCII alnum / '-', '_', '.'); omit for anonymous sharing:
 # # node_id = "edge-eu-01.prod"
 # # bearer_token = "<optional-api-token>"
+# # bearer_token_file = "/run/credentials/spritz-cloud.service/upstream-token"
+# # compress = "none"             # "none" (default, plain JSON) or "gzip" (Content-Encoding: gzip)
 # events = ["ban"]              # subset of ["ban", "status"] (default: ["ban"])
 # jails = []                    # empty = all jails; or restrict e.g. ["sshd"]
 # min_strike = 1                # set >= 2 to share only repeat offenders
