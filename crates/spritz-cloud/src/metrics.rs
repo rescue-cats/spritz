@@ -76,6 +76,8 @@ pub struct UpstreamHealth {
     pub node_id: Option<String>,
     pub batches_sent_total: u64,
     pub batches_failed_total: u64,
+    #[serde(default)]
+    pub batches_rejected_total: u64,
     pub events_sent_total: u64,
     pub events_dropped_total: u64,
     pub consecutive_failures: u32,
@@ -129,6 +131,7 @@ impl CloudTelemetry {
             node_id: u.node_id.clone(),
             batches_sent_total: 0,
             batches_failed_total: 0,
+            batches_rejected_total: 0,
             events_sent_total: 0,
             events_dropped_total: 0,
             consecutive_failures: 0,
@@ -181,6 +184,7 @@ impl CloudTelemetry {
                 node_id: u.node_id.clone(),
                 batches_sent_total: 0,
                 batches_failed_total: 0,
+                batches_rejected_total: 0,
                 events_sent_total: 0,
                 events_dropped_total: 0,
                 consecutive_failures: 0,
@@ -319,6 +323,18 @@ impl CloudTelemetry {
         if let Some(ref mut up) = guard.upstream {
             up.batches_failed_total = up.batches_failed_total.saturating_add(1);
             up.consecutive_failures = consecutive_failures;
+            up.last_error = Some(truncate_error(err));
+        }
+        guard.updated_at_unix = now_unix();
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn record_upstream_rejected(&self, events_count: usize, err: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut up) = guard.upstream {
+            up.batches_rejected_total = up.batches_rejected_total.saturating_add(1);
+            up.events_dropped_total = up.events_dropped_total.saturating_add(events_count as u64);
+            up.consecutive_failures = 0;
             up.last_error = Some(truncate_error(err));
         }
         guard.updated_at_unix = now_unix();
@@ -592,6 +608,11 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
         );
         let _ = writeln!(
             out,
+            "spritz_cloud_upstream_batches_total{{outcome=\"rejected\"}} {}",
+            up.batches_rejected_total
+        );
+        let _ = writeln!(
+            out,
             "# HELP spritz_cloud_upstream_events_sent_total Total IPC events uploaded to upstream."
         );
         let _ = writeln!(
@@ -689,11 +710,12 @@ pub fn render_human_status(snap: &CloudStatusSnapshot) -> String {
         let _ = writeln!(out, "\nUpstream:");
         let _ = writeln!(
             out,
-            "  url={} node_id={} batches_ok={} batches_err={} events_sent={} dropped={} fails={}",
+            "  url={} node_id={} batches_ok={} batches_err={} batches_rejected={} events_sent={} dropped={} fails={}",
             up.url,
             up.node_id.as_deref().unwrap_or("anonymous"),
             up.batches_sent_total,
             up.batches_failed_total,
+            up.batches_rejected_total,
             up.events_sent_total,
             up.events_dropped_total,
             up.consecutive_failures

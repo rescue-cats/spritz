@@ -226,6 +226,48 @@ pub fn format_webhook_payload(event: &IpcEvent, format: WebhookFormat) -> Value 
         WebhookFormat::Json => serde_json::to_value(event).unwrap_or_else(|_| json!({})),
         WebhookFormat::Slack => json!({ "text": format_human_summary(event) }),
         WebhookFormat::Discord => json!({ "content": format_human_summary(event) }),
+        WebhookFormat::Ntfy => {
+            let (title, priority, tags) = format_ntfy_headers(event);
+            json!({
+                "title": title,
+                "priority": priority,
+                "tags": tags,
+                "message": format_human_summary(event),
+            })
+        }
+    }
+}
+
+fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_control() { ' ' } else { c })
+        .collect()
+}
+
+pub fn format_ntfy_headers(event: &IpcEvent) -> (String, &'static str, &'static str) {
+    match event {
+        IpcEvent::Ban {
+            target,
+            strike,
+            coalesced,
+            ..
+        } => {
+            let priority = if *strike >= 2 || *coalesced {
+                "high"
+            } else {
+                "default"
+            };
+            (
+                sanitize_header_value(&format!("spritz ban: {target}")),
+                priority,
+                "shield,rotating_light",
+            )
+        }
+        IpcEvent::StatusSnapshot { table, .. } => (
+            sanitize_header_value(&format!("spritz status: {table}")),
+            "low",
+            "shield",
+        ),
     }
 }
 
@@ -265,13 +307,30 @@ pub fn send_webhook(agent: &Agent, cfg: &WebhookConfig, event: &IpcEvent) -> Res
             cfg.url
         ));
     }
-    let payload = format_webhook_payload(event, cfg.format);
-    let body = serde_json::to_vec(&payload)
-        .map_err(|e| format!("failed to serialize webhook payload: {e}"))?;
 
-    let mut req = agent
-        .post(&cfg.url)
-        .header("Content-Type", "application/json");
+    let (body, mut req) = match cfg.format {
+        WebhookFormat::Ntfy => {
+            let (title, priority, tags) = format_ntfy_headers(event);
+            let body = format_human_summary(event).into_bytes();
+            let req = agent
+                .post(&cfg.url)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .header("Title", &title)
+                .header("Priority", priority)
+                .header("Tags", tags);
+            (body, req)
+        }
+        WebhookFormat::Json | WebhookFormat::Slack | WebhookFormat::Discord => {
+            let payload = format_webhook_payload(event, cfg.format);
+            let body = serde_json::to_vec(&payload)
+                .map_err(|e| format!("failed to serialize webhook payload: {e}"))?;
+            let req = agent
+                .post(&cfg.url)
+                .header("Content-Type", "application/json");
+            (body, req)
+        }
+    };
+
     if let Some(ref token) = cfg.bearer_token {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
@@ -395,5 +454,95 @@ mod tests {
                 "expected '{expected}' for {url}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn ntfy_webhook_sends_plain_text_body_and_ntfy_headers_over_tls() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = crate::sync::tests::build_loopback_test_agent(dir.path());
+        let tls_cfg = crate::sync::tests::test_server_tls_config();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let captured = Arc::new(Mutex::new((Vec::<String>::new(), String::new())));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(tls_cfg).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut reader = BufReader::new(&mut tls);
+            let mut headers = Vec::new();
+            let mut content_len = 0usize;
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                headers.push(h.trim().to_string());
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            drop(reader);
+            *captured_srv.lock().unwrap() = (headers, String::from_utf8(body).unwrap());
+            tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+
+        let cfg = WebhookConfig {
+            name: "ops-ntfy".into(),
+            url: format!("https://127.0.0.1:{}/spritz-alerts", addr.port()),
+            format: WebhookFormat::Ntfy,
+            events: vec![WebhookEventKind::Ban],
+            jails: Vec::new(),
+            min_strike: 1,
+            max_per_minute: 30,
+            bearer_token: Some("ntfy-secret".into()),
+        };
+        let ev = IpcEvent::Ban {
+            v: IPC_PROTOCOL_VERSION,
+            ts_unix: 1_800_000_000,
+            jail: "sshd".into(),
+            target: "198.51.100.77".into(),
+            family: "ipv4".into(),
+            timeout_secs: 7200,
+            strike: 2,
+            coalesced: false,
+        };
+        send_webhook(&agent, &cfg, &ev).unwrap();
+        srv.join().unwrap();
+
+        let (headers, body) = captured.lock().unwrap().clone();
+        let has_hdr = |k: &str, v: &str| {
+            headers.iter().any(|h| {
+                h.split_once(':')
+                    .is_some_and(|(hk, hv)| hk.eq_ignore_ascii_case(k) && hv.trim() == v)
+            })
+        };
+        assert!(
+            has_hdr("content-type", "text/plain; charset=utf-8"),
+            "{headers:?}"
+        );
+        assert!(has_hdr("title", "spritz ban: 198.51.100.77"), "{headers:?}");
+        assert!(has_hdr("priority", "high"), "{headers:?}");
+        assert!(has_hdr("tags", "shield,rotating_light"), "{headers:?}");
+        assert!(
+            has_hdr("authorization", "Bearer ntfy-secret"),
+            "{headers:?}"
+        );
+        assert!(
+            body.contains("198.51.100.77") && body.contains("strike `2`"),
+            "{body}"
+        );
     }
 }

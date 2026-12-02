@@ -21,7 +21,7 @@ use spritz_proto::feed::{
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
-use spritz_proto::ipc::{IpcEvent, SignalListener};
+use spritz_proto::ipc::{IpcEvent, SignalListener, IPC_PROTOCOL_VERSION};
 use spritz_proto::util::{
     format_utc_rfc3339, parse_duration_nonzero, read_regular_file_bounded,
     read_regular_utf8_file_bounded,
@@ -102,6 +102,14 @@ enum Commands {
         /// Output Prometheus exposition metrics
         #[arg(long, conflicts_with = "json")]
         prometheus: bool,
+    },
+    /// Send a synthetic test alert to a configured `[webhooks.<name>]` endpoint
+    TestWebhook {
+        /// Path to cloud.toml configuration file
+        #[arg(short, long, default_value = DEFAULT_CLOUD_CONFIG_PATH)]
+        config: PathBuf,
+        /// Configured webhook name under `[webhooks.<name>]`
+        name: String,
     },
     /// Generate a fresh Ed25519 signing keypair for publishing signed threat feeds
     Keygen {
@@ -238,6 +246,9 @@ fn execute(cli: Cli) -> Result<(), String> {
         Commands::Check { config } => {
             let cfg = CloudConfig::from_file(&config)?;
             let _ = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+            for warning in &cfg.warnings {
+                eprintln!("warning: {warning}");
+            }
             println!(
                 "Cloud config OK: output_dir={} feeds={} webhooks={} upstream={} timeout={}s signal_socket={}",
                 cfg.output_dir.display(),
@@ -264,6 +275,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             json,
             prometheus,
         } => run_status(&config, state.as_deref(), json, prometheus),
+        Commands::TestWebhook { config, name } => run_test_webhook(&config, &name),
         Commands::Keygen { out, force } => run_keygen(out.as_deref(), force),
         Commands::Sign {
             key,
@@ -298,6 +310,36 @@ fn execute(cli: Cli) -> Result<(), String> {
             &feed_file,
         ),
     }
+}
+
+fn run_test_webhook(config_path: &Path, webhook_name: &str) -> Result<(), String> {
+    let ctx = CloudConfig::load_for_webhook_test(config_path, webhook_name)?;
+    for warning in &ctx.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let agent = build_agent(ctx.request_timeout, ctx.ca_cert.as_deref())?;
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let test_event = IpcEvent::Ban {
+        v: IPC_PROTOCOL_VERSION,
+        ts_unix,
+        jail: "test".into(),
+        target: "198.51.100.1".into(),
+        family: "ipv4".into(),
+        timeout_secs: 60,
+        strike: 1,
+        coalesced: false,
+    };
+    webhook::send_webhook(&agent, &ctx.webhook, &test_event)?;
+    println!(
+        "Webhook '{}' test delivery OK -> {} (format={})",
+        ctx.webhook.name,
+        ctx.webhook.url,
+        ctx.webhook.format.as_str()
+    );
+    Ok(())
 }
 
 fn run_keygen(out_path: Option<&Path>, force: bool) -> Result<(), String> {
