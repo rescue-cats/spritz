@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as FmtWrite;
+use std::fmt::{self, Write as FmtWrite};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +21,107 @@ pub const SET_BANNED_V4_24: &str = "banned_v4_24";
 pub const SET_BANNED_V6: &str = "banned_v6";
 pub const SET_BANNED_V6_48: &str = "banned_v6_48";
 pub const CHAIN_PREROUTING: &str = "prerouting";
+
+/// Structured error returned by [`NftClient`] operations so callers can distinguish
+/// missing-table recovery, upgrade migration, and systemic failures without string parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NftError {
+    /// Invalid identifier, comment, interface name, or IP key.
+    InvalidInput(String),
+    /// Failed to spawn, pipe to, or wait on the `nft` binary.
+    Io(String),
+    /// The `nftables` table or set is missing (e.g. after external `nft flush ruleset`).
+    MissingTableOrSet { status: String, stderr: String },
+    /// A table/set already exists with incompatible flags (upgrade migration trigger).
+    AlreadyExists { status: String, stderr: String },
+    /// Missing `CAP_NET_ADMIN` or kernel permission error.
+    PermissionDenied { status: String, stderr: String },
+    /// Kernel set or netlink memory capacity exhausted.
+    CapacityExhausted { status: String, stderr: String },
+    /// Any other non-zero exit from `nft` (e.g. single-entry syntax/element failure).
+    CommandFailed { status: String, stderr: String },
+    /// Failed to parse `nft -j` JSON status output.
+    Parse(String),
+}
+
+impl NftError {
+    pub fn classify_exit(status: impl fmt::Display, stderr: &str) -> Self {
+        let status = status.to_string();
+        let trimmed = stderr.trim().to_string();
+        if trimmed.contains("No such file or directory") || trimmed.contains("does not exist") {
+            Self::MissingTableOrSet {
+                status,
+                stderr: trimmed,
+            }
+        } else if trimmed.contains("File exists") {
+            Self::AlreadyExists {
+                status,
+                stderr: trimmed,
+            }
+        } else if trimmed.contains("Operation not permitted")
+            || trimmed.contains("Permission denied")
+        {
+            Self::PermissionDenied {
+                status,
+                stderr: trimmed,
+            }
+        } else if trimmed.contains("No space left on device")
+            || trimmed.contains("Cannot allocate memory")
+            || trimmed.contains("No buffer space available")
+        {
+            Self::CapacityExhausted {
+                status,
+                stderr: trimmed,
+            }
+        } else {
+            Self::CommandFailed {
+                status,
+                stderr: trimmed,
+            }
+        }
+    }
+
+    /// Returns `true` when the `nftables` table or one of its sets is missing in the kernel.
+    pub fn is_missing_table_or_set(&self) -> bool {
+        matches!(self, Self::MissingTableOrSet { .. })
+    }
+
+    /// Returns `true` when the error is systemic (missing table, missing `CAP_NET_ADMIN`,
+    /// spawn/pipe failure, or kernel set/memory exhaustion), so per-entry fallback retries
+    /// would be futile and would only stall the writer thread.
+    pub fn is_systemic(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_)
+                | Self::MissingTableOrSet { .. }
+                | Self::PermissionDenied { .. }
+                | Self::CapacityExhausted { .. }
+        )
+    }
+}
+
+impl fmt::Display for NftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) | Self::Io(msg) | Self::Parse(msg) => f.write_str(msg),
+            Self::MissingTableOrSet { status, stderr }
+            | Self::AlreadyExists { status, stderr }
+            | Self::PermissionDenied { status, stderr }
+            | Self::CapacityExhausted { status, stderr }
+            | Self::CommandFailed { status, stderr } => {
+                write!(f, "nft exited with {status}: {stderr}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NftError {}
+
+impl From<NftError> for String {
+    fn from(err: NftError) -> Self {
+        err.to_string()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NftClient {
@@ -61,9 +162,9 @@ impl NftClient {
         nft_bin: impl Into<PathBuf>,
         table_name: impl Into<String>,
         dry_run: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, NftError> {
         let table_name = table_name.into();
-        validate_nft_ident(&table_name, "nft_table")?;
+        validate_nft_ident(&table_name, "nft_table").map_err(NftError::InvalidInput)?;
         Ok(Self {
             nft_bin: nft_bin.into(),
             table_name,
@@ -79,26 +180,6 @@ impl NftClient {
 
     pub fn set_log_format(&mut self, log_format: LogFormat) {
         self.log_format = log_format;
-    }
-
-    pub fn is_missing_table_or_set_error(err: &str) -> bool {
-        if err.contains("failed to spawn") {
-            return false;
-        }
-        err.contains("No such file or directory") || err.contains("does not exist")
-    }
-
-    /// Returns `true` when an `nft` error is systemic (e.g. missing table, missing `CAP_NET_ADMIN`,
-    /// spawn failure, or kernel set/memory capacity exhaustion), so per-entry fallback retries
-    /// would be futile and would only stall the writer thread.
-    pub fn is_systemic_error(err: &str) -> bool {
-        Self::is_missing_table_or_set_error(err)
-            || err.contains("Operation not permitted")
-            || err.contains("Permission denied")
-            || err.contains("failed to spawn")
-            || err.contains("No space left on device")
-            || err.contains("Cannot allocate memory")
-            || err.contains("No buffer space available")
     }
 
     pub fn table_name(&self) -> &str {
@@ -445,22 +526,20 @@ impl NftClient {
         )
     }
 
-    pub fn init(&self, ignores: &IgnoreList) -> Result<(), String> {
-        self.init_with_interfaces(ignores, &[])
-    }
-
     pub fn init_with_interfaces(
         &self,
         ignores: &IgnoreList,
         ignore_interfaces: &[String],
-    ) -> Result<(), String> {
-        let script = self.build_init_script_with_interfaces(ignores, ignore_interfaces)?;
+    ) -> Result<(), NftError> {
+        let script = self
+            .build_init_script_with_interfaces(ignores, ignore_interfaces)
+            .map_err(NftError::InvalidInput)?;
         match self.apply_script(&script) {
             Ok(()) => Ok(()),
             // Seamless upgrade path from older spritz versions whose `banned_v4`/`banned_v6`
             // sets carried different flags (e.g. `counter;`): snapshot surviving active bans and
             // atomically recreate the table with the new lean set definitions.
-            Err(e) if !self.dry_run && e.contains("File exists") => {
+            Err(NftError::AlreadyExists { .. }) if !self.dry_run => {
                 let mut surviving: Vec<(IpKey, Duration, Option<String>)> = Vec::new();
                 if let Ok(st) = self.status() {
                     for b in st.bans {
@@ -491,13 +570,15 @@ impl NftClient {
         }
     }
 
-    pub fn refresh_ignores(&self, ignores: &IgnoreList) -> Result<(), String> {
+    pub fn refresh_ignores(&self, ignores: &IgnoreList) -> Result<(), NftError> {
         let script = self.build_refresh_ignores_script(ignores);
         self.apply_script(&script)
     }
 
-    pub fn ban(&self, key: IpKey, timeout: Duration, comment: &str) -> Result<(), String> {
-        let script = self.build_ban_script(key, timeout, comment)?;
+    pub fn ban(&self, key: IpKey, timeout: Duration, comment: &str) -> Result<(), NftError> {
+        let script = self
+            .build_ban_script(key, timeout, comment)
+            .map_err(NftError::InvalidInput)?;
         self.apply_script(&script)
     }
 
@@ -506,16 +587,10 @@ impl NftClient {
         key: IpKey,
         timeout: Duration,
         comment: Option<&str>,
-    ) -> Result<(), String> {
-        let script = self.build_ban_batch_with_evictions_script(&[(key, timeout, comment)], &[])?;
-        self.apply_script(&script)
-    }
-
-    pub fn ban_batch<S: AsRef<str>>(&self, bans: &[(IpKey, Duration, S)]) -> Result<(), String> {
-        if bans.is_empty() {
-            return Ok(());
-        }
-        let script = self.build_ban_batch_script(bans)?;
+    ) -> Result<(), NftError> {
+        let script = self
+            .build_ban_batch_with_evictions_script(&[(key, timeout, comment)], &[])
+            .map_err(NftError::InvalidInput)?;
         self.apply_script(&script)
     }
 
@@ -523,30 +598,32 @@ impl NftClient {
         &self,
         bans: &[(IpKey, Duration, Option<S>)],
         evictions: &[IpKey],
-    ) -> Result<(), String> {
+    ) -> Result<(), NftError> {
         if bans.is_empty() && evictions.is_empty() {
             return Ok(());
         }
-        let script = self.build_ban_batch_with_evictions_script(bans, evictions)?;
+        let script = self
+            .build_ban_batch_with_evictions_script(bans, evictions)
+            .map_err(NftError::InvalidInput)?;
         self.apply_script(&script)
     }
 
-    pub fn unban(&self, key: IpKey) -> Result<(), String> {
+    pub fn unban(&self, key: IpKey) -> Result<(), NftError> {
         let script = self.build_unban_script(key);
         self.apply_script(&script)
     }
 
-    pub fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), NftError> {
         let script = self.build_flush_script();
         self.apply_script(&script)
     }
 
-    pub fn teardown(&self) -> Result<(), String> {
+    pub fn teardown(&self) -> Result<(), NftError> {
         let script = self.build_teardown_script();
         self.apply_script(&script)
     }
 
-    pub fn apply_script(&self, script: &str) -> Result<(), String> {
+    pub fn apply_script(&self, script: &str) -> Result<(), NftError> {
         if self.dry_run {
             match self.log_format {
                 LogFormat::Text => eprintln!("[dry-run] nft -f - <<EOF\n{script}EOF"),
@@ -565,7 +642,9 @@ impl NftClient {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("failed to spawn '{}': {e}", self.nft_bin.display()))?;
+            .map_err(|e| {
+                NftError::Io(format!("failed to spawn '{}': {e}", self.nft_bin.display()))
+            })?;
 
         let stdin = child.stdin.take();
         let mut stderr = child.stderr.take();
@@ -610,40 +689,41 @@ impl NftClient {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("failed waiting on nft: {e}"));
+                return Err(NftError::Io(format!("failed waiting on nft: {e}")));
             }
         };
 
         if let Err(e) = write_res {
             // Ignore BrokenPipe so we surface nft's real stderr error when nft exits early.
             if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(format!("failed writing nft script to stdin: {e}"));
+                return Err(NftError::Io(format!(
+                    "failed writing nft script to stdin: {e}"
+                )));
             }
         }
 
         if !status.success() {
             let stderr_text = String::from_utf8_lossy(&stderr_buf);
-            return Err(format!(
-                "nft exited with {}: {}",
-                status,
-                stderr_text.trim()
-            ));
+            return Err(NftError::classify_exit(status, &stderr_text));
         }
         Ok(())
     }
 
-    pub fn status(&self) -> Result<TableStatus, String> {
+    pub fn status(&self) -> Result<TableStatus, NftError> {
         let output = Command::new(&self.nft_bin)
             .args(["-j", "list", "table", "inet", &self.table_name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .map_err(|e| format!("failed to run '{}': {e}", self.nft_bin.display()))?;
+            .map_err(|e| {
+                NftError::Io(format!("failed to run '{}': {e}", self.nft_bin.display()))
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if Self::is_missing_table_or_set_error(&stderr) {
+            let err = NftError::classify_exit(output.status, &stderr);
+            if err.is_missing_table_or_set() {
                 return Ok(TableStatus {
                     table: self.table_name.clone(),
                     exists: false,
@@ -656,16 +736,11 @@ impl NftClient {
                     total_dropped_bytes_v6: 0,
                 });
             }
-            return Err(format!(
-                "nft -j list table inet {} failed ({}): {}",
-                self.table_name,
-                output.status,
-                stderr.trim()
-            ));
+            return Err(err);
         }
 
         let json_str = String::from_utf8_lossy(&output.stdout);
-        parse_table_status(&self.table_name, &json_str)
+        parse_table_status(&self.table_name, &json_str).map_err(NftError::Parse)
     }
 }
 
@@ -1315,21 +1390,32 @@ mod tests {
         assert!(big_script.len() > 100_000);
 
         let err = client.apply_script(&big_script).unwrap_err();
-        assert!(err.contains("Operation not permitted"));
-        assert!(NftClient::is_systemic_error(&err));
-        assert!(NftClient::is_systemic_error("Permission denied"));
-        assert!(NftClient::is_systemic_error("No space left on device"));
-        assert!(NftClient::is_systemic_error("Cannot allocate memory"));
-        assert!(NftClient::is_systemic_error("No buffer space available"));
-        assert!(NftClient::is_systemic_error("failed to spawn '/nope'"));
-        assert!(!NftClient::is_missing_table_or_set_error(
-            "failed to spawn '/usr/sbin/nft': No such file or directory (os error 2)"
+        assert!(matches!(err, NftError::PermissionDenied { .. }));
+        assert!(err.to_string().contains("Operation not permitted"));
+        assert!(err.is_systemic());
+
+        assert!(NftError::classify_exit("exit status: 1", "Permission denied").is_systemic());
+        assert!(NftError::classify_exit("exit status: 1", "No space left on device").is_systemic());
+        assert!(NftError::classify_exit("exit status: 1", "Cannot allocate memory").is_systemic());
+        assert!(
+            NftError::classify_exit("exit status: 1", "No buffer space available").is_systemic()
+        );
+        assert!(matches!(
+            NftError::classify_exit("exit status: 1", "Error: File exists"),
+            NftError::AlreadyExists { .. }
         ));
-        assert!(NftClient::is_missing_table_or_set_error(
-            "nft exited with exit status: 1: Error: No such file or directory"
-        ));
-        assert!(!NftClient::is_systemic_error(
-            "syntax error, unexpected junk"
-        ));
+        let spawn_err =
+            NftError::Io("failed to spawn '/usr/sbin/nft': No such file or directory".into());
+        assert!(spawn_err.is_systemic());
+        assert!(!spawn_err.is_missing_table_or_set());
+
+        let missing_err =
+            NftError::classify_exit("exit status: 1", "Error: No such file or directory");
+        assert!(missing_err.is_missing_table_or_set());
+        assert!(missing_err.is_systemic());
+
+        let syntax_err = NftError::classify_exit("exit status: 1", "syntax error, unexpected junk");
+        assert!(!syntax_err.is_systemic());
+        assert!(!syntax_err.is_missing_table_or_set());
     }
 }

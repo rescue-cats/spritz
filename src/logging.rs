@@ -51,3 +51,17 @@ pub fn emit_log(
         LogFormat::Json => emit_json_log(level, event, json_fields()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn formats_utc_rfc3339_timestamps_accurately() {
+        assert_eq!(format_utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        // 2026-11-27T01:23:45Z
+        let t = UNIX_EPOCH + Duration::from_secs(1_795_742_625);
+        assert_eq!(format_utc_rfc3339(t), "2026-11-27T01:23:45Z");
+    }
+}
