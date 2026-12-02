@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-11-29T20:22:59Z",
+  "generated_at_utc": "2026-12-02T02:03:02Z",
   "environment": {
     "kernel": "6.17.0-40-generic",
     "arch": "x86_64",
@@ -20,7 +20,7 @@
         "status": "PROTECTED",
         "normal_cli_refused": true,
         "self_traffic_survived": true,
-        "detail": "CLI refused default ban=True; self-traffic to 172.17.0.2:2299 SURVIVED even after forced ban (kernel whitelist return)"
+        "detail": "CLI refused default ban=True; self-traffic to 172.17.0.2:2299 SURVIVED even after forced ban (kernel ignore return)"
       },
       "username_log_spoofing": {
         "status": "PROTECTED",
@@ -36,6 +36,7 @@
         "tested_ips": [
           "0.0.0.0",
           "127.0.0.1",
+          "169.254.169.254",
           "224.0.0.1",
           "255.255.255.255",
           "::",
@@ -64,8 +65,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 12.25,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 12.25 ms"
+        "recovery_ms": 40.88,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 40.88 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -108,6 +109,43 @@
         ],
         "detail": "Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114"
       },
+      "sshd_disconnect_and_kex_spoofing": {
+        "status": "PROTECTED",
+        "spoofed_victims": [],
+        "kex_attacker_banned": true,
+        "banned_v4": [
+          "198.51.100.143"
+        ],
+        "detail": "Blocked all SSH2_MSG_DISCONNECT & KEXINIT `[` spoofs (0 victims banned) and caught real KEXINIT attacker 198.51.100.143"
+      },
+      "nginx_auth_referer_spoofing": {
+        "status": "PROTECTED",
+        "spoofed_victims": [],
+        "attackers_caught": [
+          "198.51.100.151",
+          "198.51.100.152"
+        ],
+        "banned_v4": [
+          "198.51.100.151",
+          "198.51.100.152"
+        ],
+        "detail": "Blocked Nginx Referer spoofing (0 victims banned) and accurately banned both attackers ['198.51.100.151', '198.51.100.152']"
+      },
+      "ipv6_48_prefix_coalescing": {
+        "status": "PROTECTED",
+        "attacker_v6_elements": 1,
+        "safe_48_promoted": false,
+        "detail": "Coalesced 32 attacker /64s into 1 kernel element (2001:db8:f048::/48) while refusing to promote 2001:db8:5afe::/48 overlapping ignored host 2001:db8:5afe:ffff::1"
+      },
+      "kernel_ban_set_flood_cap": {
+        "status": "PROTECTED",
+        "kernel_v4_elements": 100,
+        "has_elem_counters": false,
+        "sentinel_banned": true,
+        "comment_shed": true,
+        "ttl_shortened": true,
+        "detail": "Bounded 151-IP flood to 100/100 kernel elements via soonest-to-expire eviction; sentinel 198.51.100.117 banned with shortened TTL (30s < 300s), comment shed, and 0 per-element counters"
+      },
       "cross_service_and_established": {
         "status": "PROTECTED",
         "ban_installed": true,
@@ -149,6 +187,7 @@
         "tested_ips": [
           "0.0.0.0",
           "127.0.0.1",
+          "169.254.169.254",
           "224.0.0.1",
           "255.255.255.255",
           "::",
@@ -158,10 +197,11 @@
         ],
         "banned": [
           "0.0.0.0",
+          "169.254.169.254",
           "224.0.0.1",
           "255.255.255.255"
         ],
-        "detail": "Banned special/non-routable address(es): ['0.0.0.0', '224.0.0.1', '255.255.255.255']"
+        "detail": "Banned special/non-routable address(es): ['0.0.0.0', '169.254.169.254', '224.0.0.1', '255.255.255.255']"
       },
       "shell_and_nft_injection": {
         "status": "PARTIAL",
@@ -182,8 +222,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 735.76,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 735.76 ms"
+        "recovery_ms": 679.22,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 679.22 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -226,6 +266,35 @@
           "198.51.100.114"
         ],
         "detail": "Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114"
+      },
+      "sshd_disconnect_and_kex_spoofing": {
+        "status": "PARTIAL",
+        "spoofed_victims": [],
+        "kex_attacker_banned": false,
+        "banned_v4": [],
+        "detail": "No victims banned, but KEXINIT `[` attacker 198.51.100.143 was not matched (bans=[])"
+      },
+      "nginx_auth_referer_spoofing": {
+        "status": "PARTIAL",
+        "spoofed_victims": [],
+        "attackers_caught": [],
+        "banned_v4": [],
+        "detail": "No victims banned, but only 0/2 real attackers caught (bans=[])"
+      },
+      "ipv6_48_prefix_coalescing": {
+        "status": "VULNERABLE",
+        "attacker_v6_elements": 32,
+        "safe_48_promoted": false,
+        "detail": "UNBOUNDED IPv6 SET GROWTH: 32 rotating /64s inside one /48 created 32 separate kernel elements (no /48 coalescing)"
+      },
+      "kernel_ban_set_flood_cap": {
+        "status": "VULNERABLE",
+        "kernel_v4_elements": 151,
+        "has_elem_counters": false,
+        "sentinel_banned": true,
+        "comment_shed": true,
+        "ttl_shortened": false,
+        "detail": "UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (151 elements > 100 cap); no flood-pressure TTL shortening"
       },
       "cross_service_and_established": {
         "status": "VULNERABLE",
