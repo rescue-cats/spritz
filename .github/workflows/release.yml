@@ -147,7 +147,7 @@ jobs:
           path: dist/release-assets/
 
   benchmarks:
-    name: Performance Benchmarks (spritz vs fail2ban)
+    name: Performance Benchmarks (spritz vs fail2ban vs CrowdSec)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

@@ -1,11 +1,11 @@
 {
-  "generated_at_utc": "2026-12-02T02:37:49Z",
+  "generated_at_utc": "2026-12-02T04:38:30Z",
   "environment": {
-    "kernel": "7.0.0-1020-azure",
+    "kernel": "6.17.0-40-generic",
     "arch": "x86_64",
-    "cpu_model": "AMD EPYC 9V45 96-Core Processor",
-    "cpu_cores": 4,
-    "docker_version": "29.4.2",
+    "cpu_model": "11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz",
+    "cpu_cores": 8,
+    "docker_version": "29.6.1",
     "container_base": "debian:bookworm-slim"
   },
   "spritz": {
@@ -14,42 +14,42 @@
       "tool_version": "spritz 2.0.0",
       "nft_version": "nftables v1.0.6 (Lester Gooch #5)",
       "binary_bytes": 3552328,
-      "runtime_image_bytes": 6639495
+      "runtime_image_bytes": 14758338
     },
     "startup_and_idle": {
       "cold_startup_ms_runs": [
-        11.49,
-        11.42,
-        15.2,
-        11.2,
-        14.3
+        15.4,
+        14.56,
+        12.26,
+        15.38,
+        14.54
       ],
-      "cold_startup_ms_median": 11.49,
-      "cold_startup_ms_min": 11.2,
+      "cold_startup_ms_median": 14.56,
+      "cold_startup_ms_min": 12.26,
       "idle_memory": {
-        "rss_kib": 3344,
-        "hwm_kib": 3344,
-        "pss_kib": 3336,
+        "rss_kib": 3300,
+        "hwm_kib": 3300,
+        "pss_kib": 3292,
         "threads": 4
       }
     },
     "single_ip_latency": {
       "trials": 20,
-      "min_ms": 5.22,
-      "p50_ms": 8.7,
-      "mean_ms": 8.86,
-      "p95_ms": 12.1,
-      "max_ms": 14.68
+      "min_ms": 4.8,
+      "p50_ms": 10.22,
+      "mean_ms": 10.11,
+      "p95_ms": 14.0,
+      "max_ms": 14.95
     },
     "noise_throughput_100k": {
       "lines": 100000,
       "payload_mb": 10.11,
-      "wall_secs": 0.0194,
-      "lines_per_sec": 5151955.1,
+      "wall_secs": 0.0273,
+      "lines_per_sec": 3668822.4,
       "memory": {
-        "rss_kib": 3588,
-        "hwm_kib": 3588,
-        "pss_kib": 3580,
+        "rss_kib": 3600,
+        "hwm_kib": 3600,
+        "pss_kib": 3592,
         "threads": 4
       },
       "cpu": {
@@ -63,42 +63,42 @@
       "bans_triggered": 200,
       "unique_scanners_tracked": 5000,
       "noise_lines": 10000,
-      "wall_secs": 0.0162,
-      "bans_per_sec": 12373.0,
+      "wall_secs": 0.0245,
+      "bans_per_sec": 8164.1,
       "memory": {
-        "rss_kib": 4588,
-        "hwm_kib": 4588,
-        "pss_kib": 4580,
+        "rss_kib": 4548,
+        "hwm_kib": 4548,
+        "pss_kib": 4540,
         "threads": 4
       },
       "cpu": {
-        "self_cpu_ms": 0.0,
+        "self_cpu_ms": 10.0,
         "child_cpu_ms": 0.0,
-        "total_cpu_ms": 0.0
+        "total_cpu_ms": 10.0
       },
-      "cli_status_ms_median": 4.43,
-      "cli_status_ms_min": 4.25
+      "cli_status_ms_median": 5.48,
+      "cli_status_ms_min": 4.97
     },
     "spoofed_ip_flood_50k": {
       "unique_ips": 50000,
-      "wall_secs": 0.0482,
-      "ips_per_sec": 1037291.5,
+      "wall_secs": 0.0804,
+      "ips_per_sec": 621984.8,
       "memory": {
-        "rss_kib": 8976,
-        "hwm_kib": 9412,
-        "pss_kib": 8968,
+        "rss_kib": 9072,
+        "hwm_kib": 9664,
+        "pss_kib": 9064,
         "threads": 4
       },
       "cpu": {
-        "self_cpu_ms": 30.0,
+        "self_cpu_ms": 70.0,
         "child_cpu_ms": 0.0,
-        "total_cpu_ms": 30.0
+        "total_cpu_ms": 70.0
       }
     },
     "ban_expiration_100": {
       "bans_expired": 100,
       "configured_ban_time_secs": 5,
-      "drain_wall_secs": 5.025,
+      "drain_wall_secs": 5.039,
       "expiration_cpu": {
         "self_cpu_ms": 0.0,
         "child_cpu_ms": 0.0,
@@ -115,40 +115,40 @@
       "total_lines": 100000,
       "matched_lines": 10000,
       "runs_secs": [
-        0.0223,
-        0.0224,
-        0.0224
+        0.0376,
+        0.0353,
+        0.0371
       ],
-      "median_secs": 0.0224,
-      "lines_per_sec": 4464285.7
+      "median_secs": 0.0371,
+      "lines_per_sec": 2695417.8
     },
     "high_cardinality_2k": {
       "bans_triggered": 2000,
-      "wall_secs": 0.0831,
-      "bans_per_sec": 24066.6,
+      "wall_secs": 0.0957,
+      "bans_per_sec": 20889.5,
       "memory": {
-        "rss_kib": 4584,
-        "hwm_kib": 4600,
-        "pss_kib": 4576,
+        "rss_kib": 4576,
+        "hwm_kib": 4576,
+        "pss_kib": 4568,
         "threads": 4
       },
       "cpu": {
-        "self_cpu_ms": 0.0,
+        "self_cpu_ms": 10.0,
         "child_cpu_ms": 20.0,
-        "total_cpu_ms": 20.0
+        "total_cpu_ms": 30.0
       },
       "nft_json_bytes": 174125,
       "nft_v4_elements": 2001,
       "nft_has_elem_counters": false,
-      "cli_status_ms_median": 20.64
+      "cli_status_ms_median": 29.49
     },
     "ipv6_48_flood_256": {
       "subnets_64_attacked": 256,
-      "wall_secs": 0.0095,
+      "wall_secs": 0.0097,
       "memory": {
-        "rss_kib": 3548,
-        "hwm_kib": 3548,
-        "pss_kib": 3540,
+        "rss_kib": 3640,
+        "hwm_kib": 3640,
+        "pss_kib": 3632,
         "threads": 4
       },
       "cpu": {
@@ -166,48 +166,48 @@
       "tool_version": "Fail2Ban v1.0.2 (Python 3.11.2)",
       "nft_version": "nftables v1.0.6 (Lester Gooch #5)",
       "installed_pkg_bytes": 23949312,
-      "runtime_image_bytes": 45480476
+      "runtime_image_bytes": 124581584
     },
     "startup_and_idle": {
       "cold_startup_ms_runs": [
-        180.88,
-        184.36,
-        186.75,
-        180.91,
-        183.05
+        332.5,
+        229.49,
+        248.22,
+        220.38,
+        209.79
       ],
-      "cold_startup_ms_median": 183.05,
-      "cold_startup_ms_min": 180.88,
+      "cold_startup_ms_median": 229.49,
+      "cold_startup_ms_min": 209.79,
       "idle_memory": {
-        "rss_kib": 18056,
-        "hwm_kib": 18056,
-        "pss_kib": 15410,
+        "rss_kib": 18068,
+        "hwm_kib": 18068,
+        "pss_kib": 15014,
         "threads": 5
       }
     },
     "single_ip_latency": {
       "trials": 20,
-      "min_ms": 153.53,
-      "p50_ms": 154.96,
-      "mean_ms": 167.1,
-      "p95_ms": 156.08,
-      "max_ms": 399.59
+      "min_ms": 151.83,
+      "p50_ms": 154.16,
+      "mean_ms": 166.57,
+      "p95_ms": 156.39,
+      "max_ms": 405.16
     },
     "noise_throughput_100k": {
       "lines": 100000,
       "payload_mb": 10.11,
-      "wall_secs": 1.2009,
-      "lines_per_sec": 83269.6,
+      "wall_secs": 2.5228,
+      "lines_per_sec": 39639.1,
       "memory": {
-        "rss_kib": 19884,
-        "hwm_kib": 19884,
-        "pss_kib": 17104,
+        "rss_kib": 19736,
+        "hwm_kib": 19736,
+        "pss_kib": 16570,
         "threads": 5
       },
       "cpu": {
-        "self_cpu_ms": 1060.0,
-        "child_cpu_ms": 0.0,
-        "total_cpu_ms": 1060.0
+        "self_cpu_ms": 2310.0,
+        "child_cpu_ms": 10.0,
+        "total_cpu_ms": 2320.0
       }
     },
     "attack_burst_200": {
@@ -215,51 +215,51 @@
       "bans_triggered": 200,
       "unique_scanners_tracked": 5000,
       "noise_lines": 10000,
-      "wall_secs": 1.3581,
-      "bans_per_sec": 147.3,
+      "wall_secs": 2.0844,
+      "bans_per_sec": 95.9,
       "memory": {
-        "rss_kib": 26960,
-        "hwm_kib": 26960,
-        "pss_kib": 24154,
+        "rss_kib": 26120,
+        "hwm_kib": 26120,
+        "pss_kib": 23054,
         "threads": 5
       },
       "cpu": {
-        "self_cpu_ms": 710.0,
-        "child_cpu_ms": 760.0,
-        "total_cpu_ms": 1470.0
+        "self_cpu_ms": 1160.0,
+        "child_cpu_ms": 820.0,
+        "total_cpu_ms": 1980.0
       },
-      "cli_status_ms_median": 39.11,
-      "cli_status_ms_min": 38.14
+      "cli_status_ms_median": 66.56,
+      "cli_status_ms_min": 62.08
     },
     "spoofed_ip_flood_50k": {
       "unique_ips": 50000,
-      "wall_secs": 1.3221,
-      "ips_per_sec": 37818.6,
+      "wall_secs": 3.8275,
+      "ips_per_sec": 13063.3,
       "memory": {
-        "rss_kib": 74296,
-        "hwm_kib": 74296,
-        "pss_kib": 71472,
+        "rss_kib": 70844,
+        "hwm_kib": 70844,
+        "pss_kib": 67685,
         "threads": 5
       },
       "cpu": {
-        "self_cpu_ms": 1330.0,
-        "child_cpu_ms": 0.0,
-        "total_cpu_ms": 1330.0
+        "self_cpu_ms": 3540.0,
+        "child_cpu_ms": 10.0,
+        "total_cpu_ms": 3550.0
       }
     },
     "ban_expiration_100": {
       "bans_expired": 100,
       "configured_ban_time_secs": 5,
-      "drain_wall_secs": 4.961,
+      "drain_wall_secs": 5.083,
       "expiration_cpu": {
-        "self_cpu_ms": 140.0,
-        "child_cpu_ms": 370.0,
-        "total_cpu_ms": 510.0
+        "self_cpu_ms": 130.0,
+        "child_cpu_ms": 300.0,
+        "total_cpu_ms": 430.0
       },
       "post_expiry_memory": {
-        "rss_kib": 20252,
-        "hwm_kib": 20252,
-        "pss_kib": 17470,
+        "rss_kib": 20200,
+        "hwm_kib": 20200,
+        "pss_kib": 17020,
         "threads": 5
       }
     },
@@ -267,49 +267,202 @@
       "total_lines": 100000,
       "matched_lines": 10000,
       "runs_secs": [
-        1.2288,
-        1.2189,
-        1.2151
+        2.4141,
+        2.559,
+        2.5261
       ],
-      "median_secs": 1.2189,
-      "lines_per_sec": 82041.2
+      "median_secs": 2.5261,
+      "lines_per_sec": 39586.7
     },
     "high_cardinality_2k": {
       "bans_triggered": 2000,
-      "wall_secs": 9.7755,
-      "bans_per_sec": 204.6,
+      "wall_secs": 9.9065,
+      "bans_per_sec": 201.9,
       "memory": {
-        "rss_kib": 28604,
-        "hwm_kib": 28604,
-        "pss_kib": 25788,
+        "rss_kib": 25448,
+        "hwm_kib": 25448,
+        "pss_kib": 22270,
         "threads": 5
       },
       "cpu": {
-        "self_cpu_ms": 4960.0,
-        "child_cpu_ms": 7400.0,
-        "total_cpu_ms": 12360.0
+        "self_cpu_ms": 4700.0,
+        "child_cpu_ms": 7380.0,
+        "total_cpu_ms": 12080.0
       },
       "nft_json_bytes": 31868,
       "nft_v4_elements": 2001,
       "nft_has_elem_counters": false,
-      "cli_status_ms_median": 40.16
+      "cli_status_ms_median": 67.27
     },
     "ipv6_48_flood_256": {
       "subnets_64_attacked": 256,
-      "wall_secs": 1.5603,
+      "wall_secs": 1.6599,
       "memory": {
-        "rss_kib": 21044,
-        "hwm_kib": 21044,
-        "pss_kib": 18262,
+        "rss_kib": 20868,
+        "hwm_kib": 20868,
+        "pss_kib": 17690,
         "threads": 5
       },
       "cpu": {
         "self_cpu_ms": 590.0,
-        "child_cpu_ms": 920.0,
-        "total_cpu_ms": 1510.0
+        "child_cpu_ms": 970.0,
+        "total_cpu_ms": 1560.0
       },
       "kernel_v6_elements": 256,
       "nft_json_bytes": 7082
+    }
+  },
+  "crowdsec": {
+    "target": "crowdsec",
+    "meta": {
+      "tool_version": "CrowdSec v1.8.2 + firewall-bouncer v0.0.38",
+      "nft_version": "nftables v1.0.6 (Lester Gooch #5)",
+      "installed_pkg_bytes": 362122240,
+      "binary_bytes": 252094952,
+      "runtime_image_bytes": 523626001
+    },
+    "startup_and_idle": {
+      "cold_startup_ms_runs": [
+        1317.33,
+        1304.98,
+        1356.53,
+        1309.32,
+        1292.25
+      ],
+      "cold_startup_ms_median": 1309.32,
+      "cold_startup_ms_min": 1292.25,
+      "idle_memory": {
+        "rss_kib": 184752,
+        "hwm_kib": 186536,
+        "pss_kib": 184736,
+        "threads": 23
+      }
+    },
+    "single_ip_latency": {
+      "trials": 20,
+      "min_ms": 794.66,
+      "p50_ms": 949.64,
+      "mean_ms": 942.14,
+      "p95_ms": 952.19,
+      "max_ms": 952.57
+    },
+    "noise_throughput_100k": {
+      "lines": 100000,
+      "payload_mb": 10.11,
+      "wall_secs": 4.7834,
+      "lines_per_sec": 20905.7,
+      "memory": {
+        "rss_kib": 163384,
+        "hwm_kib": 164348,
+        "pss_kib": 163368,
+        "threads": 27
+      },
+      "cpu": {
+        "self_cpu_ms": 6450.0,
+        "child_cpu_ms": 0.0,
+        "total_cpu_ms": 6450.0
+      }
+    },
+    "attack_burst_200": {
+      "total_lines": 15600,
+      "bans_triggered": 200,
+      "unique_scanners_tracked": 5000,
+      "noise_lines": 10000,
+      "wall_secs": 1.7985,
+      "bans_per_sec": 111.2,
+      "memory": {
+        "rss_kib": 273872,
+        "hwm_kib": 273872,
+        "pss_kib": 273856,
+        "threads": 27
+      },
+      "cpu": {
+        "self_cpu_ms": 2070.0,
+        "child_cpu_ms": 0.0,
+        "total_cpu_ms": 2070.0
+      },
+      "cli_status_ms_median": 167.06,
+      "cli_status_ms_min": 133.8
+    },
+    "spoofed_ip_flood_50k": {
+      "unique_ips": 50000,
+      "wall_secs": 6.7213,
+      "ips_per_sec": 7439.0,
+      "memory": {
+        "rss_kib": 1061076,
+        "hwm_kib": 1061076,
+        "pss_kib": 1061060,
+        "threads": 24
+      },
+      "cpu": {
+        "self_cpu_ms": 11220.0,
+        "child_cpu_ms": 0.0,
+        "total_cpu_ms": 11220.0
+      }
+    },
+    "ban_expiration_100": {
+      "bans_expired": 100,
+      "configured_ban_time_secs": 5,
+      "drain_wall_secs": 4.029,
+      "expiration_cpu": {
+        "self_cpu_ms": 30.0,
+        "child_cpu_ms": 0.0,
+        "total_cpu_ms": 30.0
+      },
+      "post_expiry_memory": {
+        "rss_kib": 190676,
+        "hwm_kib": 191284,
+        "pss_kib": 190660,
+        "threads": 26
+      }
+    },
+    "offline_regex_100k": {
+      "total_lines": 100000,
+      "matched_lines": 10000,
+      "runs_secs": [
+        6.1327,
+        6.2684,
+        5.544
+      ],
+      "median_secs": 6.1327,
+      "lines_per_sec": 16306.0
+    },
+    "high_cardinality_2k": {
+      "bans_triggered": 2000,
+      "wall_secs": 1.8203,
+      "bans_per_sec": 1098.7,
+      "memory": {
+        "rss_kib": 226424,
+        "hwm_kib": 238728,
+        "pss_kib": 226408,
+        "threads": 27
+      },
+      "cpu": {
+        "self_cpu_ms": 2880.0,
+        "child_cpu_ms": 0.0,
+        "total_cpu_ms": 2880.0
+      },
+      "nft_json_bytes": 135825,
+      "nft_v4_elements": 2001,
+      "nft_has_elem_counters": false,
+      "cli_status_ms_median": 536.43
+    },
+    "ipv6_48_flood_256": {
+      "subnets_64_attacked": 256,
+      "wall_secs": 0.8038,
+      "memory": {
+        "rss_kib": 205596,
+        "hwm_kib": 205596,
+        "pss_kib": 205580,
+        "threads": 27
+      },
+      "cpu": {
+        "self_cpu_ms": 260.0,
+        "child_cpu_ms": 0.0,
+        "total_cpu_ms": 260.0
+      },
+      "kernel_v6_elements": 256,
+      "nft_json_bytes": 22612
     }
   }
 }
