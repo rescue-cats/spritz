@@ -11,7 +11,7 @@ use spritz::config::{
     parse_duration_nonzero, validate_comment_safe, Config, LogFormat, LogSourceKind,
     DEFAULT_NFT_BIN, DEFAULT_NFT_TABLE,
 };
-use spritz::daemon::run_daemon_with_options;
+use spritz::daemon::run_daemon;
 use spritz::ip::{IgnoreList, IpKey};
 use spritz::matcher::{lint_fail_regexes, JailMatcher};
 use spritz::nft::{format_prometheus_metrics, NftClient};
@@ -212,7 +212,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             log_format,
         } => {
             let cfg = Config::from_file(&config)?;
-            run_daemon_with_options(&config, &cfg, dry_run, log_format)
+            run_daemon(&config, &cfg, dry_run, log_format)
         }
         Commands::Status {
             config,

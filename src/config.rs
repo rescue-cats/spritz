@@ -236,144 +236,7 @@ impl Config {
         let parsed: RawConfig =
             toml::from_str(input).map_err(|e| format!("failed to parse TOML config: {e}"))?;
 
-        let nft_bin = parsed
-            .global
-            .nft_bin
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_NFT_BIN));
-        let journalctl_bin = parsed
-            .global
-            .journalctl_bin
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNALCTL_BIN));
-        let nft_table = parsed
-            .global
-            .nft_table
-            .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_string());
-        validate_nft_ident(&nft_table, "global.nft_table")?;
-
-        let jails_dir = match parsed.global.jails_dir {
-            Some(dir) => {
-                if dir.as_os_str().is_empty() {
-                    return Err("global.jails_dir cannot be empty".into());
-                }
-                let resolved = if dir.is_relative() {
-                    match base_dir {
-                        Some(base) => base.join(dir),
-                        None => dir,
-                    }
-                } else {
-                    dir
-                };
-                Some(resolved)
-            }
-            None => None,
-        };
-
-        let default_find_time = parse_opt_duration(
-            parsed.global.find_time.as_deref(),
-            Duration::from_secs(DEFAULT_FIND_TIME_SECS),
-            "global.find_time",
-        )?;
-        let default_ban_time = parse_opt_duration(
-            parsed.global.ban_time.as_deref(),
-            Duration::from_secs(DEFAULT_BAN_TIME_SECS),
-            "global.ban_time",
-        )?;
-        let default_ban_multiplier = validate_opt_multiplier(
-            parsed.global.ban_time_multiplier,
-            "global.ban_time_multiplier",
-        )?;
-        let default_ban_max = match parsed.global.ban_time_max.as_deref() {
-            Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_max")?),
-            None => None,
-        };
-        let default_ban_decay = match parsed.global.ban_time_decay.as_deref() {
-            Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_decay")?),
-            None => None,
-        };
-        let default_max_retries = parsed.global.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
-        if default_max_retries == 0 {
-            return Err("global.max_retries must be >= 1".into());
-        }
-        let default_max_tracked = parsed
-            .global
-            .max_tracked_ips
-            .unwrap_or(DEFAULT_MAX_TRACKED_IPS);
-        if default_max_tracked == 0 {
-            return Err("global.max_tracked_ips must be >= 1".into());
-        }
-        let max_line_bytes = parsed
-            .global
-            .max_line_bytes
-            .unwrap_or(DEFAULT_MAX_LINE_BYTES);
-        if !(64..MAX_LINE_BUF_BYTES).contains(&max_line_bytes) {
-            return Err(format!(
-                "global.max_line_bytes must be between 64 and {} (got {max_line_bytes})",
-                MAX_LINE_BUF_BYTES - 1
-            ));
-        }
-
-        let coalesce_v6_48_threshold = parsed
-            .global
-            .coalesce_v6_48_threshold
-            .unwrap_or(DEFAULT_COALESCE_V6_48_THRESHOLD);
-        if coalesce_v6_48_threshold == 1 {
-            return Err("global.coalesce_v6_48_threshold must be 0 (disabled) or >= 2".into());
-        }
-        let coalesce_v4_24_threshold = parsed
-            .global
-            .coalesce_v4_24_threshold
-            .unwrap_or(DEFAULT_COALESCE_V4_24_THRESHOLD);
-        if coalesce_v4_24_threshold == 1 || coalesce_v4_24_threshold > 256 {
-            return Err(
-                "global.coalesce_v4_24_threshold must be 0 (disabled) or in 2..=256".into(),
-            );
-        }
-        let ban_pressure_watermark = parsed
-            .global
-            .ban_pressure_watermark
-            .unwrap_or(DEFAULT_BAN_PRESSURE_WATERMARK);
-        let ban_pressure_min_time = parse_opt_duration(
-            parsed.global.ban_pressure_min_time.as_deref(),
-            Duration::from_secs(DEFAULT_BAN_PRESSURE_MIN_TIME_SECS),
-            "global.ban_pressure_min_time",
-        )?;
-        let max_active_bans = parsed
-            .global
-            .max_active_bans
-            .unwrap_or(DEFAULT_MAX_ACTIVE_BANS);
-        if ban_pressure_watermark > 0
-            && max_active_bans > 0
-            && max_active_bans < ban_pressure_watermark
-        {
-            return Err(format!(
-                "global.max_active_bans ({max_active_bans}) must be >= global.ban_pressure_watermark ({ban_pressure_watermark})"
-            ));
-        }
-        let ban_set_policy = BanSetPolicy {
-            coalesce_v6_48_threshold,
-            coalesce_v4_24_threshold,
-            ban_pressure_watermark,
-            ban_pressure_min_time,
-            max_active_bans,
-        };
-
-        let ignore_defaults = parsed.global.ignore_defaults.unwrap_or(true);
-        let ignore_self = parsed.global.ignore_self.unwrap_or(true);
-        let ignore_self_refresh = match parsed.global.ignore_self_refresh.as_deref() {
-            Some(s) => Some(parse_duration_nonzero(s, "global.ignore_self_refresh")?),
-            None => None,
-        };
-        let log_format = parsed.global.log_format.unwrap_or_default();
-        let mut ignore_interfaces = parsed.global.ignore_interfaces;
-        for iface in &ignore_interfaces {
-            validate_interface_name(iface, "global.ignore_interfaces")?;
-        }
-        ignore_interfaces.sort();
-        ignore_interfaces.dedup();
-
-        let raw_global_ignore_ips = parsed.global.ignore_ips;
-        let global_ignores =
-            IgnoreList::from_options(&raw_global_ignore_ips, ignore_defaults, ignore_self)?;
+        let global = parse_global(parsed.global, base_dir)?;
 
         let mut all_jails: BTreeMap<String, RawJail> = BTreeMap::new();
         let mut jail_sources: BTreeMap<String, String> = BTreeMap::new();
@@ -381,7 +244,7 @@ impl Config {
             jail_sources.insert(name.clone(), main_source.to_string());
             all_jails.insert(name, raw_jail);
         }
-        if let Some(ref dir) = jails_dir {
+        if let Some(ref dir) = global.jails_dir {
             load_jails_dir(dir, &mut all_jails, &mut jail_sources)?;
         }
 
@@ -390,148 +253,323 @@ impl Config {
             if !include_disabled && !raw_jail.enabled {
                 continue;
             }
-            validate_comment_safe(&name, "jail name")?;
-
-            let mut units = raw_jail
-                .systemd_units
-                .map(StringOrVec::into_vec)
-                .unwrap_or_default();
-            let has_journald = !units.is_empty() || raw_jail.syslog_identifier.is_some();
-
-            let source = match (raw_jail.log_path, has_journald) {
-                (Some(path), false) => LogSourceKind::File(path),
-                (None, true) => {
-                    for u in &units {
-                        validate_unit_name(u, &name)?;
-                    }
-                    units.sort();
-                    units.dedup();
-                    if let Some(ref ident) = raw_jail.syslog_identifier {
-                        validate_syslog_identifier(ident, &name)?;
-                    }
-                    LogSourceKind::Journald {
-                        units,
-                        syslog_identifier: raw_jail.syslog_identifier,
-                    }
-                }
-                (Some(_), true) => {
-                    return Err(format!(
-                        "jail '{name}': specify either 'log_path' or journald selectors ('systemd_units'/'syslog_identifier'), not both"
-                    ));
-                }
-                (None, false) => {
-                    return Err(format!(
-                        "jail '{name}': must specify 'log_path' or a journald selector ('systemd_units' or 'syslog_identifier')"
-                    ));
-                }
-            };
-
-            if raw_jail.fail_regexes.is_empty() {
-                return Err(format!(
-                    "jail '{name}': must specify at least one pattern in 'fail_regexes'"
-                ));
-            }
-
-            let find_time = parse_opt_duration(
-                raw_jail.find_time.as_deref(),
-                default_find_time,
-                &format!("jails.{name}.find_time"),
-            )?;
-            let ban_time = parse_opt_duration(
-                raw_jail.ban_time.as_deref(),
-                default_ban_time,
-                &format!("jails.{name}.ban_time"),
-            )?;
-            let jail_multiplier = match raw_jail.ban_time_multiplier {
-                Some(m) => Some(validate_multiplier(
-                    m,
-                    &format!("jails.{name}.ban_time_multiplier"),
-                )?),
-                None => default_ban_multiplier,
-            };
-            let jail_ban_max = match raw_jail.ban_time_max.as_deref() {
-                Some(s) => Some(parse_duration_nonzero(
-                    s,
-                    &format!("jails.{name}.ban_time_max"),
-                )?),
-                None => default_ban_max,
-            };
-            let jail_ban_decay = match raw_jail.ban_time_decay.as_deref() {
-                Some(s) => Some(parse_duration_nonzero(
-                    s,
-                    &format!("jails.{name}.ban_time_decay"),
-                )?),
-                None => default_ban_decay,
-            };
-            let escalation = match jail_multiplier {
-                Some(mult) if mult > 1.0 => {
-                    let max_ban_time = jail_ban_max.unwrap_or_else(|| {
-                        Duration::from_secs(DEFAULT_BAN_TIME_MAX_SECS).max(ban_time)
-                    });
-                    if max_ban_time < ban_time {
-                        return Err(format!(
-                            "jails.{name}.ban_time_max ({}s) must be >= ban_time ({}s)",
-                            max_ban_time.as_secs(),
-                            ban_time.as_secs()
-                        ));
-                    }
-                    let decay = jail_ban_decay
-                        .unwrap_or_else(|| Duration::from_secs(DEFAULT_BAN_TIME_DECAY_SECS));
-                    Some(BanEscalation {
-                        multiplier: mult,
-                        max_ban_time,
-                        decay,
-                    })
-                }
-                _ => None,
-            };
-            let max_retries = raw_jail.max_retries.unwrap_or(default_max_retries);
-            if max_retries == 0 {
-                return Err(format!("jails.{name}.max_retries must be >= 1"));
-            }
-            let max_tracked_ips = raw_jail.max_tracked_ips.unwrap_or(default_max_tracked);
-            if max_tracked_ips == 0 {
-                return Err(format!("jails.{name}.max_tracked_ips must be >= 1"));
-            }
-
-            let mut jail_ignores = global_ignores.clone();
-            if !raw_jail.ignore_ips.is_empty() {
-                let extra = IgnoreList::from_strings(&raw_jail.ignore_ips, false)?;
-                jail_ignores.extend_from(&extra);
-            }
-
-            jails.push(JailConfig {
-                name,
-                source,
-                find_time,
-                ban_time,
-                escalation,
-                max_retries,
-                max_tracked_ips,
-                fail_regexes: raw_jail.fail_regexes,
-                ignore_regexes: raw_jail.ignore_regexes,
-                raw_ignore_ips: raw_jail.ignore_ips,
-                ignore_ips: jail_ignores,
-            });
+            jails.push(parse_jail(name, raw_jail, &global)?);
         }
 
         Ok(Config {
-            nft_bin,
-            journalctl_bin,
-            nft_table,
-            jails_dir,
-            max_line_bytes,
-            ban_set_policy,
-            ignore_defaults,
-            ignore_self,
-            ignore_self_refresh,
-            log_format,
-            raw_global_ignore_ips,
-            ignore_interfaces,
-            global_ignores,
+            nft_bin: global.nft_bin,
+            journalctl_bin: global.journalctl_bin,
+            nft_table: global.nft_table,
+            jails_dir: global.jails_dir,
+            max_line_bytes: global.max_line_bytes,
+            ban_set_policy: global.ban_set_policy,
+            ignore_defaults: global.ignore_defaults,
+            ignore_self: global.ignore_self,
+            ignore_self_refresh: global.ignore_self_refresh,
+            log_format: global.log_format,
+            raw_global_ignore_ips: global.raw_global_ignore_ips,
+            ignore_interfaces: global.ignore_interfaces,
+            global_ignores: global.global_ignores,
             jails,
         })
     }
+}
+
+struct ParsedGlobal {
+    nft_bin: PathBuf,
+    journalctl_bin: PathBuf,
+    nft_table: String,
+    jails_dir: Option<PathBuf>,
+    default_find_time: Duration,
+    default_ban_time: Duration,
+    default_ban_multiplier: Option<f64>,
+    default_ban_max: Option<Duration>,
+    default_ban_decay: Option<Duration>,
+    default_max_retries: usize,
+    default_max_tracked: usize,
+    max_line_bytes: usize,
+    ban_set_policy: BanSetPolicy,
+    ignore_defaults: bool,
+    ignore_self: bool,
+    ignore_self_refresh: Option<Duration>,
+    log_format: LogFormat,
+    raw_global_ignore_ips: Vec<String>,
+    ignore_interfaces: Vec<String>,
+    global_ignores: IgnoreList,
+}
+
+fn parse_global(raw: RawGlobal, base_dir: Option<&Path>) -> Result<ParsedGlobal, String> {
+    let nft_bin = raw
+        .nft_bin
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_NFT_BIN));
+    let journalctl_bin = raw
+        .journalctl_bin
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNALCTL_BIN));
+    let nft_table = raw
+        .nft_table
+        .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_string());
+    validate_nft_ident(&nft_table, "global.nft_table")?;
+
+    let jails_dir = match raw.jails_dir {
+        Some(dir) => {
+            if dir.as_os_str().is_empty() {
+                return Err("global.jails_dir cannot be empty".into());
+            }
+            let resolved = if dir.is_relative() {
+                match base_dir {
+                    Some(base) => base.join(dir),
+                    None => dir,
+                }
+            } else {
+                dir
+            };
+            Some(resolved)
+        }
+        None => None,
+    };
+
+    let default_find_time = parse_opt_duration(
+        raw.find_time.as_deref(),
+        Duration::from_secs(DEFAULT_FIND_TIME_SECS),
+        "global.find_time",
+    )?;
+    let default_ban_time = parse_opt_duration(
+        raw.ban_time.as_deref(),
+        Duration::from_secs(DEFAULT_BAN_TIME_SECS),
+        "global.ban_time",
+    )?;
+    let default_ban_multiplier =
+        validate_opt_multiplier(raw.ban_time_multiplier, "global.ban_time_multiplier")?;
+    let default_ban_max = match raw.ban_time_max.as_deref() {
+        Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_max")?),
+        None => None,
+    };
+    let default_ban_decay = match raw.ban_time_decay.as_deref() {
+        Some(s) => Some(parse_duration_nonzero(s, "global.ban_time_decay")?),
+        None => None,
+    };
+    let default_max_retries = raw.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
+    if default_max_retries == 0 {
+        return Err("global.max_retries must be >= 1".into());
+    }
+    let default_max_tracked = raw.max_tracked_ips.unwrap_or(DEFAULT_MAX_TRACKED_IPS);
+    if default_max_tracked == 0 {
+        return Err("global.max_tracked_ips must be >= 1".into());
+    }
+    let max_line_bytes = raw.max_line_bytes.unwrap_or(DEFAULT_MAX_LINE_BYTES);
+    if !(64..MAX_LINE_BUF_BYTES).contains(&max_line_bytes) {
+        return Err(format!(
+            "global.max_line_bytes must be between 64 and {} (got {max_line_bytes})",
+            MAX_LINE_BUF_BYTES - 1
+        ));
+    }
+
+    let coalesce_v6_48_threshold = raw
+        .coalesce_v6_48_threshold
+        .unwrap_or(DEFAULT_COALESCE_V6_48_THRESHOLD);
+    if coalesce_v6_48_threshold == 1 {
+        return Err("global.coalesce_v6_48_threshold must be 0 (disabled) or >= 2".into());
+    }
+    let coalesce_v4_24_threshold = raw
+        .coalesce_v4_24_threshold
+        .unwrap_or(DEFAULT_COALESCE_V4_24_THRESHOLD);
+    if coalesce_v4_24_threshold == 1 || coalesce_v4_24_threshold > 256 {
+        return Err("global.coalesce_v4_24_threshold must be 0 (disabled) or in 2..=256".into());
+    }
+    let ban_pressure_watermark = raw
+        .ban_pressure_watermark
+        .unwrap_or(DEFAULT_BAN_PRESSURE_WATERMARK);
+    let ban_pressure_min_time = parse_opt_duration(
+        raw.ban_pressure_min_time.as_deref(),
+        Duration::from_secs(DEFAULT_BAN_PRESSURE_MIN_TIME_SECS),
+        "global.ban_pressure_min_time",
+    )?;
+    let max_active_bans = raw.max_active_bans.unwrap_or(DEFAULT_MAX_ACTIVE_BANS);
+    if ban_pressure_watermark > 0 && max_active_bans > 0 && max_active_bans < ban_pressure_watermark
+    {
+        return Err(format!(
+            "global.max_active_bans ({max_active_bans}) must be >= global.ban_pressure_watermark ({ban_pressure_watermark})"
+        ));
+    }
+    let ban_set_policy = BanSetPolicy {
+        coalesce_v6_48_threshold,
+        coalesce_v4_24_threshold,
+        ban_pressure_watermark,
+        ban_pressure_min_time,
+        max_active_bans,
+    };
+
+    let ignore_defaults = raw.ignore_defaults.unwrap_or(true);
+    let ignore_self = raw.ignore_self.unwrap_or(true);
+    let ignore_self_refresh = match raw.ignore_self_refresh.as_deref() {
+        Some(s) => Some(parse_duration_nonzero(s, "global.ignore_self_refresh")?),
+        None => None,
+    };
+    let log_format = raw.log_format.unwrap_or_default();
+    let mut ignore_interfaces = raw.ignore_interfaces;
+    for iface in &ignore_interfaces {
+        validate_interface_name(iface, "global.ignore_interfaces")?;
+    }
+    ignore_interfaces.sort();
+    ignore_interfaces.dedup();
+
+    let raw_global_ignore_ips = raw.ignore_ips;
+    let global_ignores =
+        IgnoreList::from_options(&raw_global_ignore_ips, ignore_defaults, ignore_self)?;
+
+    Ok(ParsedGlobal {
+        nft_bin,
+        journalctl_bin,
+        nft_table,
+        jails_dir,
+        default_find_time,
+        default_ban_time,
+        default_ban_multiplier,
+        default_ban_max,
+        default_ban_decay,
+        default_max_retries,
+        default_max_tracked,
+        max_line_bytes,
+        ban_set_policy,
+        ignore_defaults,
+        ignore_self,
+        ignore_self_refresh,
+        log_format,
+        raw_global_ignore_ips,
+        ignore_interfaces,
+        global_ignores,
+    })
+}
+
+fn parse_jail(
+    name: String,
+    raw_jail: RawJail,
+    global: &ParsedGlobal,
+) -> Result<JailConfig, String> {
+    validate_comment_safe(&name, "jail name")?;
+
+    let mut units = raw_jail
+        .systemd_units
+        .map(StringOrVec::into_vec)
+        .unwrap_or_default();
+    let has_journald = !units.is_empty() || raw_jail.syslog_identifier.is_some();
+
+    let source = match (raw_jail.log_path, has_journald) {
+        (Some(path), false) => LogSourceKind::File(path),
+        (None, true) => {
+            for u in &units {
+                validate_unit_name(u, &name)?;
+            }
+            units.sort();
+            units.dedup();
+            if let Some(ref ident) = raw_jail.syslog_identifier {
+                validate_syslog_identifier(ident, &name)?;
+            }
+            LogSourceKind::Journald {
+                units,
+                syslog_identifier: raw_jail.syslog_identifier,
+            }
+        }
+        (Some(_), true) => {
+            return Err(format!(
+                "jail '{name}': specify either 'log_path' or journald selectors ('systemd_units'/'syslog_identifier'), not both"
+            ));
+        }
+        (None, false) => {
+            return Err(format!(
+                "jail '{name}': must specify 'log_path' or a journald selector ('systemd_units' or 'syslog_identifier')"
+            ));
+        }
+    };
+
+    if raw_jail.fail_regexes.is_empty() {
+        return Err(format!(
+            "jail '{name}': must specify at least one pattern in 'fail_regexes'"
+        ));
+    }
+
+    let find_time = parse_opt_duration(
+        raw_jail.find_time.as_deref(),
+        global.default_find_time,
+        &format!("jails.{name}.find_time"),
+    )?;
+    let ban_time = parse_opt_duration(
+        raw_jail.ban_time.as_deref(),
+        global.default_ban_time,
+        &format!("jails.{name}.ban_time"),
+    )?;
+    let jail_multiplier = match raw_jail.ban_time_multiplier {
+        Some(m) => Some(validate_multiplier(
+            m,
+            &format!("jails.{name}.ban_time_multiplier"),
+        )?),
+        None => global.default_ban_multiplier,
+    };
+    let jail_ban_max = match raw_jail.ban_time_max.as_deref() {
+        Some(s) => Some(parse_duration_nonzero(
+            s,
+            &format!("jails.{name}.ban_time_max"),
+        )?),
+        None => global.default_ban_max,
+    };
+    let jail_ban_decay = match raw_jail.ban_time_decay.as_deref() {
+        Some(s) => Some(parse_duration_nonzero(
+            s,
+            &format!("jails.{name}.ban_time_decay"),
+        )?),
+        None => global.default_ban_decay,
+    };
+    let escalation = match jail_multiplier {
+        Some(mult) if mult > 1.0 => {
+            let max_ban_time = jail_ban_max
+                .unwrap_or_else(|| Duration::from_secs(DEFAULT_BAN_TIME_MAX_SECS).max(ban_time));
+            if max_ban_time < ban_time {
+                return Err(format!(
+                    "jails.{name}.ban_time_max ({}s) must be >= ban_time ({}s)",
+                    max_ban_time.as_secs(),
+                    ban_time.as_secs()
+                ));
+            }
+            let decay =
+                jail_ban_decay.unwrap_or_else(|| Duration::from_secs(DEFAULT_BAN_TIME_DECAY_SECS));
+            Some(BanEscalation {
+                multiplier: mult,
+                max_ban_time,
+                decay,
+            })
+        }
+        _ => None,
+    };
+    let max_retries = raw_jail.max_retries.unwrap_or(global.default_max_retries);
+    if max_retries == 0 {
+        return Err(format!("jails.{name}.max_retries must be >= 1"));
+    }
+    let max_tracked_ips = raw_jail
+        .max_tracked_ips
+        .unwrap_or(global.default_max_tracked);
+    if max_tracked_ips == 0 {
+        return Err(format!("jails.{name}.max_tracked_ips must be >= 1"));
+    }
+
+    let mut jail_ignores = global.global_ignores.clone();
+    if !raw_jail.ignore_ips.is_empty() {
+        let extra = IgnoreList::from_strings(&raw_jail.ignore_ips, false)?;
+        jail_ignores.extend_from(&extra);
+    }
+
+    Ok(JailConfig {
+        name,
+        source,
+        find_time,
+        ban_time,
+        escalation,
+        max_retries,
+        max_tracked_ips,
+        fail_regexes: raw_jail.fail_regexes,
+        ignore_regexes: raw_jail.ignore_regexes,
+        raw_ignore_ips: raw_jail.ignore_ips,
+        ignore_ips: jail_ignores,
+    })
 }
 
 fn read_regular_toml_file(path: &Path, kind: &str) -> Result<String, String> {
