@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1
+
+# Release container images assembled from pre-built, verified static musl binaries
+# (linux/amd64 -> x86_64-unknown-linux-musl, linux/arm64 -> aarch64-unknown-linux-musl).
+# Expected build context layout:
+#   binaries/amd64/spritz, binaries/amd64/spritz-cloud
+#   binaries/arm64/spritz, binaries/arm64/spritz-cloud
+#   spritz.toml.example, cloud.toml.example, jails/*.toml
+
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS spritz
+ARG TARGETARCH
+ARG SPRITZ_VERSION=""
+
+LABEL org.opencontainers.image.title="spritz" \
+      org.opencontainers.image.description="Lightweight Fail2Ban replacement using Linux nftables timeout sets" \
+      org.opencontainers.image.url="https://github.com/rescue-cats/spritz" \
+      org.opencontainers.image.source="https://github.com/rescue-cats/spritz" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${SPRITZ_VERSION}"
+
+RUN apk add --no-cache nftables
+
+COPY binaries/${TARGETARCH}/spritz /usr/local/bin/spritz
+COPY spritz.toml.example /etc/spritz/spritz.toml.example
+COPY jails/ /usr/share/spritz/jails/
+RUN chmod 0755 /usr/local/bin/spritz
+
+ENTRYPOINT ["/usr/local/bin/spritz"]
+CMD ["run", "-c", "/etc/spritz/spritz.toml"]
+
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS spritz-cloud
+ARG TARGETARCH
+ARG SPRITZ_VERSION=""
+
+LABEL org.opencontainers.image.title="spritz-cloud" \
+      org.opencontainers.image.description="Zero-capability HTTPS threat feed sync and webhook companion for spritz" \
+      org.opencontainers.image.url="https://github.com/rescue-cats/spritz" \
+      org.opencontainers.image.source="https://github.com/rescue-cats/spritz" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${SPRITZ_VERSION}"
+
+RUN apk add --no-cache ca-certificates \
+    && addgroup -S -g 10001 spritz \
+    && adduser -S -u 10001 -G spritz -H -s /sbin/nologin spritz-cloud \
+    && install -d -m 0750 -o spritz-cloud -g spritz /var/lib/spritz/feeds /run/spritz
+
+COPY binaries/${TARGETARCH}/spritz-cloud /usr/local/bin/spritz-cloud
+COPY cloud.toml.example /etc/spritz/cloud.toml.example
+RUN chmod 0755 /usr/local/bin/spritz-cloud
+
+USER spritz-cloud:spritz
+ENTRYPOINT ["/usr/local/bin/spritz-cloud"]
+CMD ["run", "-c", "/etc/spritz/cloud.toml"]
