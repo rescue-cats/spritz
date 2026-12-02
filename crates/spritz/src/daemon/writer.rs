@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -7,12 +8,13 @@ use std::time::{Duration, Instant};
 use ipnet::{Ipv4Net, Ipv6Net};
 use serde_json::json;
 
-use crate::config::{BanEscalation, BanSetPolicy, LogFormat};
+use crate::config::{BanEscalation, BanSetPolicy, FeedConfig, LogFormat};
 use crate::ip::{IgnoreList, IpKey};
 use crate::logging::emit_json_log;
-use crate::nft::NftClient;
+use crate::nft::{NftClient, NftError};
 use crate::tracker::EscalationTracker;
 
+use super::feeds::FeedManager;
 use super::MAX_BANS_PER_BATCH;
 
 const NFT_RECOVER_COOLDOWN: Duration = Duration::from_secs(5);
@@ -243,7 +245,7 @@ pub(super) struct NftWriterConfig {
     pub(super) nft: NftClient,
     pub(super) global_ignores: IgnoreList,
     pub(super) ignore_interfaces: Vec<String>,
-    pub(super) enable_feeds: bool,
+    pub(super) feeds: Vec<FeedConfig>,
     pub(super) ban_set_policy: BanSetPolicy,
     pub(super) log_format: LogFormat,
     pub(super) jail_specs: Vec<WriterJailSpec>,
@@ -253,7 +255,7 @@ pub(super) struct WriterReloadRequest {
     pub(super) nft: NftClient,
     pub(super) ignores: IgnoreList,
     pub(super) ignore_interfaces: Vec<String>,
-    pub(super) enable_feeds: bool,
+    pub(super) feeds: Vec<FeedConfig>,
     pub(super) ban_set_policy: BanSetPolicy,
     pub(super) log_format: LogFormat,
     pub(super) full_init: bool,
@@ -264,9 +266,8 @@ pub(super) struct WriterReloadRequest {
 enum NftCommand {
     BanBatch(Vec<BanTrigger>),
     PruneEscalations(Instant),
-    RefreshFeeds {
-        v4: Vec<Ipv4Net>,
-        v6: Vec<Ipv6Net>,
+    ReloadFeeds {
+        force: bool,
     },
     RefreshIgnores {
         ignores: IgnoreList,
@@ -281,22 +282,31 @@ enum NftCommand {
 pub(super) struct NftWriterHandle {
     tx: Option<SyncSender<NftCommand>>,
     handle: Option<JoinHandle<()>>,
+    feed_dirty: Arc<AtomicBool>,
 }
 
 impl NftWriterHandle {
     pub(super) fn spawn(cfg: NftWriterConfig) -> Self {
         let (tx, rx) = mpsc::sync_channel::<NftCommand>(32);
+        let feed_dirty = Arc::new(AtomicBool::new(false));
+        let feed_dirty_thread = Arc::clone(&feed_dirty);
         let handle = thread::Builder::new()
             .name("nft-writer".to_string())
             .spawn(move || {
-                let mut state = NftWriterState::new(cfg, Instant::now());
+                let mut state = NftWriterState::new(cfg, feed_dirty_thread, Instant::now());
+                state.reload_and_apply_feeds(true);
                 state.run_loop(rx);
             })
             .expect("failed to spawn nft writer thread");
         Self {
             tx: Some(tx),
             handle: Some(handle),
+            feed_dirty,
         }
+    }
+
+    pub(super) fn take_feed_dirty(&self) -> bool {
+        self.feed_dirty.swap(false, Ordering::AcqRel)
     }
 
     pub(super) fn send_bans(&self, batch: Vec<BanTrigger>) {
@@ -311,9 +321,9 @@ impl NftWriterHandle {
         }
     }
 
-    pub(super) fn refresh_feeds(&self, v4: Vec<Ipv4Net>, v6: Vec<Ipv6Net>) {
+    pub(super) fn reload_feeds(&self, force: bool) {
         if let Some(ref tx) = self.tx {
-            let _ = tx.send(NftCommand::RefreshFeeds { v4, v6 });
+            let _ = tx.try_send(NftCommand::ReloadFeeds { force });
         }
     }
 
@@ -405,6 +415,8 @@ struct NftWriterState {
     global_ignores: IgnoreList,
     ignore_interfaces: Vec<String>,
     enable_feeds: bool,
+    feed_dirty: Arc<AtomicBool>,
+    feed_manager: FeedManager,
     last_feeds: (Vec<Ipv4Net>, Vec<Ipv6Net>),
     ban_set_policy: BanSetPolicy,
     log_format: LogFormat,
@@ -419,14 +431,18 @@ struct NftWriterState {
 }
 
 impl NftWriterState {
-    fn new(cfg: NftWriterConfig, now: Instant) -> Self {
+    fn new(cfg: NftWriterConfig, feed_dirty: Arc<AtomicBool>, now: Instant) -> Self {
         let mut empty = Vec::new();
         let jails = build_writer_jails(cfg.jail_specs, &mut empty, now);
+        let enable_feeds = !cfg.feeds.is_empty();
+        let feed_manager = FeedManager::new(cfg.feeds, Arc::clone(&feed_dirty), cfg.log_format);
         Self {
             nft: cfg.nft,
             global_ignores: cfg.global_ignores,
             ignore_interfaces: cfg.ignore_interfaces,
-            enable_feeds: cfg.enable_feeds,
+            enable_feeds,
+            feed_dirty,
+            feed_manager,
             last_feeds: (Vec::new(), Vec::new()),
             ban_set_policy: cfg.ban_set_policy,
             log_format: cfg.log_format,
@@ -475,8 +491,11 @@ impl NftWriterState {
 
                     self.apply_ban_triggers(&triggers);
                 }
-                NftCommand::PruneEscalations(now) => self.prune(now),
-                NftCommand::RefreshFeeds { v4, v6 } => self.apply_feed_refresh(v4, v6),
+                NftCommand::PruneEscalations(now) => {
+                    self.prune(now);
+                    self.reload_and_apply_feeds(false);
+                }
+                NftCommand::ReloadFeeds { force } => self.reload_and_apply_feeds(force),
                 NftCommand::RefreshIgnores { ignores, ack } => {
                     let res = self.refresh_ignores(ignores);
                     let _ = ack.send(res);
@@ -486,6 +505,15 @@ impl NftWriterState {
                     let _ = ack.send(res);
                 }
             }
+        }
+    }
+
+    fn reload_and_apply_feeds(&mut self, force: bool) {
+        if self.feed_manager.is_empty() {
+            return;
+        }
+        if let Some((v4, v6)) = self.feed_manager.reload_all(self.log_format, force) {
+            self.apply_feed_refresh(v4, v6);
         }
     }
 
@@ -553,10 +581,11 @@ impl NftWriterState {
     }
 
     fn apply_reload(&mut self, req: WriterReloadRequest) -> Result<(), String> {
+        let enable_feeds = !req.feeds.is_empty();
         let mut table_recreated = false;
         let apply_res = if req.full_init {
             req.nft
-                .init_with_options(&req.ignores, &req.ignore_interfaces, req.enable_feeds)
+                .init_with_options(&req.ignores, &req.ignore_interfaces, enable_feeds)
         } else {
             // Preserve prerouting chain rule counters when ignore_interfaces did not change;
             // automatically fall back to full init if the table was deleted externally.
@@ -564,11 +593,8 @@ impl NftWriterState {
                 Ok(()) => Ok(()),
                 Err(e) if e.is_missing_table_or_set() => {
                     table_recreated = true;
-                    req.nft.init_with_options(
-                        &req.ignores,
-                        &req.ignore_interfaces,
-                        req.enable_feeds,
-                    )
+                    req.nft
+                        .init_with_options(&req.ignores, &req.ignore_interfaces, enable_feeds)
                 }
                 Err(e) => Err(e),
             }
@@ -578,7 +604,11 @@ impl NftWriterState {
         self.nft = req.nft;
         self.global_ignores = req.ignores;
         self.ignore_interfaces = req.ignore_interfaces;
-        self.enable_feeds = req.enable_feeds;
+        self.enable_feeds = enable_feeds;
+        let mut new_feed_manager =
+            FeedManager::new(req.feeds, Arc::clone(&self.feed_dirty), req.log_format);
+        new_feed_manager.carry_over_serials(&self.feed_manager);
+        self.feed_manager = new_feed_manager;
         if !self.enable_feeds {
             self.last_feeds.0.clear();
             self.last_feeds.1.clear();
@@ -592,6 +622,7 @@ impl NftWriterState {
         } else {
             self.active_bans.prune(req.now);
         }
+        self.reload_and_apply_feeds(true);
         Ok(())
     }
 
@@ -821,68 +852,9 @@ impl NftWriterState {
             .nft
             .ban_batch_with_evictions(&self.nft_batch, &self.nft_evictions);
 
-        // Self-healing recovery: if an external tool (e.g. `systemctl restart nftables`, `ufw`,
-        // `firewalld`, or `spritz teardown`) removed `table inet <name>`, rebuild the table/sets/
-        // rules once per cooldown and retry the batch atomically.
         if let Err(ref err) = batch_res {
-            if err.is_missing_table_or_set()
-                && self
-                    .last_nft_recover
-                    .map(|t| t.elapsed() >= NFT_RECOVER_COOLDOWN)
-                    .unwrap_or(true)
-            {
-                self.last_nft_recover = Some(Instant::now());
-                match self.log_format {
-                    LogFormat::Text => eprintln!(
-                        "[spritz] warn: nftables table 'inet {}' missing ({err}); re-initializing",
-                        self.nft.table_name()
-                    ),
-                    LogFormat::Json => emit_json_log(
-                        "warn",
-                        "nft_table_missing",
-                        json!({ "table": self.nft.table_name(), "error": err.to_string() }),
-                    ),
-                }
-                match self.nft.init_with_options(
-                    &self.global_ignores,
-                    &self.ignore_interfaces,
-                    self.enable_feeds,
-                ) {
-                    Ok(()) => {
-                        self.active_bans.clear();
-                        self.nft_evictions.clear();
-                        if self.enable_feeds
-                            && (!self.last_feeds.0.is_empty() || !self.last_feeds.1.is_empty())
-                        {
-                            let _ = self
-                                .nft
-                                .refresh_feeds(&self.last_feeds.0, &self.last_feeds.1);
-                        }
-                        match self.log_format {
-                            LogFormat::Text => eprintln!(
-                                "[spritz] recovered nftables table 'inet {}'",
-                                self.nft.table_name()
-                            ),
-                            LogFormat::Json => emit_json_log(
-                                "info",
-                                "nft_table_recovered",
-                                json!({ "table": self.nft.table_name() }),
-                            ),
-                        }
-                        batch_res = self.nft.ban_batch_with_evictions(&self.nft_batch, &[]);
-                    }
-                    Err(re) => match self.log_format {
-                        LogFormat::Text => eprintln!(
-                            "[spritz] ERROR failed to recover nftables table 'inet {}': {re}",
-                            self.nft.table_name()
-                        ),
-                        LogFormat::Json => emit_json_log(
-                            "error",
-                            "nft_table_recover_error",
-                            json!({ "table": self.nft.table_name(), "error": re.to_string() }),
-                        ),
-                    },
-                }
+            if self.try_recover_missing_table(err) {
+                batch_res = self.nft.ban_batch_with_evictions(&self.nft_batch, &[]);
             }
         }
 
@@ -910,42 +882,115 @@ impl NftWriterState {
                 // Skip per-entry fallback on systemic errors (missing table, missing CAP_NET_ADMIN,
                 // spawn failure, set capacity full) so we don't spawn up to 256+ doomed subprocesses.
                 if self.pending_bans.len() > 1 && !e.is_systemic() {
-                    for idx in 0..self.pending_bans.len() {
-                        let (key, ban_time, comment) = {
-                            let pb = &self.pending_bans[idx];
-                            (
-                                pb.key,
-                                pb.ban_time,
-                                (!pb.shed_comment).then(|| Arc::clone(&pb.jail_name)),
-                            )
-                        };
-                        match self
-                            .nft
-                            .ban_optional_comment(key, ban_time, comment.as_deref())
-                        {
-                            Ok(()) => self.commit_and_log_ban(idx),
-                            Err(ie) => {
-                                let systemic = ie.is_systemic();
-                                let jail_name = &self.pending_bans[idx].jail_name;
-                                match self.log_format {
-                                    LogFormat::Text => eprintln!(
-                                        "[spritz] ERROR failed to ban ip={key} jail={jail_name}: {ie}"
-                                    ),
-                                    LogFormat::Json => emit_json_log(
-                                        "error",
-                                        "ban_error",
-                                        json!({
-                                            "ip": key.to_string(),
-                                            "jail": jail_name.as_ref(),
-                                            "error": ie.to_string(),
-                                        }),
-                                    ),
-                                }
-                                if systemic {
-                                    break;
-                                }
-                            }
-                        }
+                    self.apply_ban_batch_fallback();
+                }
+            }
+        }
+    }
+
+    /// Self-healing recovery: if an external tool (e.g. `systemctl restart nftables`, `ufw`,
+    /// `firewalld`, or `spritz teardown`) removed `table inet <name>`, rebuild the table/sets/
+    /// rules once per cooldown so the caller can retry the batch atomically.
+    fn try_recover_missing_table(&mut self, err: &NftError) -> bool {
+        if !err.is_missing_table_or_set()
+            || !self
+                .last_nft_recover
+                .map(|t| t.elapsed() >= NFT_RECOVER_COOLDOWN)
+                .unwrap_or(true)
+        {
+            return false;
+        }
+        self.last_nft_recover = Some(Instant::now());
+        match self.log_format {
+            LogFormat::Text => eprintln!(
+                "[spritz] warn: nftables table 'inet {}' missing ({err}); re-initializing",
+                self.nft.table_name()
+            ),
+            LogFormat::Json => emit_json_log(
+                "warn",
+                "nft_table_missing",
+                json!({ "table": self.nft.table_name(), "error": err.to_string() }),
+            ),
+        }
+        match self.nft.init_with_options(
+            &self.global_ignores,
+            &self.ignore_interfaces,
+            self.enable_feeds,
+        ) {
+            Ok(()) => {
+                self.active_bans.clear();
+                self.nft_evictions.clear();
+                if self.enable_feeds
+                    && (!self.last_feeds.0.is_empty() || !self.last_feeds.1.is_empty())
+                {
+                    let _ = self
+                        .nft
+                        .refresh_feeds(&self.last_feeds.0, &self.last_feeds.1);
+                }
+                match self.log_format {
+                    LogFormat::Text => eprintln!(
+                        "[spritz] recovered nftables table 'inet {}'",
+                        self.nft.table_name()
+                    ),
+                    LogFormat::Json => emit_json_log(
+                        "info",
+                        "nft_table_recovered",
+                        json!({ "table": self.nft.table_name() }),
+                    ),
+                }
+                true
+            }
+            Err(re) => {
+                match self.log_format {
+                    LogFormat::Text => eprintln!(
+                        "[spritz] ERROR failed to recover nftables table 'inet {}': {re}",
+                        self.nft.table_name()
+                    ),
+                    LogFormat::Json => emit_json_log(
+                        "error",
+                        "nft_table_recover_error",
+                        json!({ "table": self.nft.table_name(), "error": re.to_string() }),
+                    ),
+                }
+                false
+            }
+        }
+    }
+
+    fn apply_ban_batch_fallback(&mut self) {
+        for idx in 0..self.pending_bans.len() {
+            let (key, ban_time, comment) = {
+                let pb = &self.pending_bans[idx];
+                (
+                    pb.key,
+                    pb.ban_time,
+                    (!pb.shed_comment).then(|| Arc::clone(&pb.jail_name)),
+                )
+            };
+            match self
+                .nft
+                .ban_optional_comment(key, ban_time, comment.as_deref())
+            {
+                Ok(()) => self.commit_and_log_ban(idx),
+                Err(ie) => {
+                    let systemic = ie.is_systemic();
+                    let jail_name = &self.pending_bans[idx].jail_name;
+                    match self.log_format {
+                        LogFormat::Text => eprintln!(
+                            "[spritz] ERROR failed to ban ip={key} jail={jail_name}: {ie}"
+                        ),
+                        LogFormat::Json => emit_json_log(
+                            "error",
+                            "ban_error",
+                            json!({
+                                "ip": key.to_string(),
+                                "jail": jail_name.as_ref(),
+                                "error": ie.to_string(),
+                            }),
+                        ),
+                    }
+                    if systemic {
+                        break;
                     }
                 }
             }
@@ -1036,11 +1081,12 @@ mod tests {
                 nft,
                 global_ignores: ignores,
                 ignore_interfaces: Vec::new(),
-                enable_feeds: false,
+                feeds: Vec::new(),
                 ban_set_policy: cfg.ban_set_policy,
                 log_format: LogFormat::Text,
                 jail_specs: rt.writer_jails,
             },
+            Arc::new(AtomicBool::new(false)),
             now,
         )
     }

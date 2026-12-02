@@ -645,6 +645,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
+ "serde_json",
  "signal-hook",
  "spritz-proto",
  "tempfile",
@@ -658,6 +659,7 @@ version = "2.0.0"
 dependencies = [
  "ed25519-compact",
  "ipnet",
+ "libc",
 ]
 
 [[package]]

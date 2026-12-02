@@ -7,6 +7,13 @@ description = "Shared zero-network feed parsing, Ed25519 signature verification,
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+signing = []
+
 [dependencies]
 ed25519-compact = { version = "2.6", default-features = false }
 ipnet = "2.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

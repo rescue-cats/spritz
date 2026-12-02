@@ -31,4 +31,5 @@ libc = "0.2"
 
 [dev-dependencies]
 ed25519-compact = { version = "2.6", default-features = false }
+spritz-proto = { path = "../spritz-proto", features = ["signing"] }
 tempfile = "3.14"

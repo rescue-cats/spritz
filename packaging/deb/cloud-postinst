@@ -18,6 +18,10 @@ if [ "$1" = "configure" ]; then
     fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
+        if systemctl is-active --quiet spritz.service; then
+            # Pick up spritz.service.d/10-spritz-cloud.conf (SupplementaryGroups=spritz) while preserving kernel bans
+            systemctl try-restart spritz.service >/dev/null 2>&1 || true
+        fi
         if [ -n "$2" ] && systemctl is-active --quiet spritz-cloud.service; then
             systemctl try-restart spritz-cloud.service >/dev/null 2>&1 || true
         fi

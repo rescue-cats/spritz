@@ -81,6 +81,7 @@ docker run --rm \
     grep -Fq "./usr/bin/spritz-cloud" <<< "${CLOUD_FILES}"
     grep -Fq "./etc/spritz/cloud.toml" <<< "${CLOUD_FILES}"
     grep -Fq "./lib/systemd/system/spritz-cloud.service" <<< "${CLOUD_FILES}"
+    grep -Fq "./lib/systemd/system/spritz.service.d/10-spritz-cloud.conf" <<< "${CLOUD_FILES}"
 
     # Generate ephemeral GPG signing key and build a signed APT repo
     export GNUPGHOME="$(mktemp -d)"
@@ -110,6 +111,7 @@ docker run --rm \
     grep -Fq "ExecReload=/usr/bin/spritz check -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
     ! grep -Fq "/usr/local/bin/spritz" /lib/systemd/system/spritz.service
     grep -Fq "ExecStart=/usr/bin/spritz-cloud run -c /etc/spritz/cloud.toml" /lib/systemd/system/spritz-cloud.service
+    grep -Fq "SupplementaryGroups=spritz" /lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
     test -d /etc/spritz/jails.d
     test -f /usr/share/spritz/jails/sshd.toml
     test -d /var/lib/spritz/feeds
@@ -151,6 +153,7 @@ docker run --rm \
     test ! -e /usr/bin/spritz-cloud
     test ! -e /lib/systemd/system/spritz.service
     test ! -e /lib/systemd/system/spritz-cloud.service
+    test ! -e /lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
     test ! -e /etc/spritz/spritz.toml
     test ! -e /etc/spritz/cloud.toml
     test ! -d /etc/spritz

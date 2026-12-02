@@ -13,6 +13,8 @@
 output_dir = "/var/lib/spritz/feeds"
 request_timeout = "30s"
 default_interval = "6h"
+# Daemon log output format on stderr: "text" (default) or "json" (NDJSON):
+# log_format = "text"
 # Optional custom PEM CA bundle for internal enterprise HTTPS mirrors:
 # ca_cert = "/etc/spritz/internal-ca.pem"
 

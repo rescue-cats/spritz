@@ -38,7 +38,7 @@ jobs:
       - name: Audit Cargo dependencies (RustSec)
         run: cargo audit
 
-      - name: Run live 17-vector spritz security gate
+      - name: Run live 19-vector spritz security gate
         run: |
           SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/security-check-docker.sh --out-dir dist/security
 
@@ -63,35 +63,45 @@ jobs:
         run: |
           SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/build-docker.sh --all-targets
 
-          BIN="dist/x86_64-unknown-linux-musl/spritz"
-          BIN_VER="$("${BIN}" --version)"
-          echo "x86_64-unknown-linux-musl version: ${BIN_VER}"
-          if [[ -n "${RELEASE_TAG}" ]]; then
-            EXPECTED="spritz ${RELEASE_TAG#v}"
-            if [[ "${BIN_VER}" != "${EXPECTED}" ]]; then
-              echo "ERROR: Expected '${EXPECTED}' for x86_64-unknown-linux-musl, got '${BIN_VER}'" >&2
-              exit 1
+          for bin_name in spritz spritz-cloud; do
+            BIN="dist/x86_64-unknown-linux-musl/${bin_name}"
+            BIN_VER="$("${BIN}" --version)"
+            echo "x86_64-unknown-linux-musl ${bin_name} version: ${BIN_VER}"
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              EXPECTED="${bin_name} ${RELEASE_TAG#v}"
+              if [[ "${BIN_VER}" != "${EXPECTED}" ]]; then
+                echo "ERROR: Expected '${EXPECTED}' for x86_64-unknown-linux-musl, got '${BIN_VER}'" >&2
+                exit 1
+              fi
             fi
-          fi
+          done
 
           # Verify ELF architecture and full static linkage for both musl binaries
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            INFO="$(file "dist/${target}/spritz")"
-            echo "${INFO}"
-            case "${target}" in
-              x86_64-*-musl)
-                echo "${INFO}" | grep -qE "x86-64.*(statically linked|static-pie linked)"
-                ;;
-              aarch64-*-musl)
-                echo "${INFO}" | grep -qE "ARM aarch64.*(statically linked|static-pie linked)"
-                ;;
-            esac
+            for bin_name in spritz spritz-cloud; do
+              INFO="$(file "dist/${target}/${bin_name}")"
+              echo "${INFO}"
+              case "${target}" in
+                x86_64-*-musl)
+                  echo "${INFO}" | grep -qE "x86-64.*(statically linked|static-pie linked)"
+                  ;;
+                aarch64-*-musl)
+                  echo "${INFO}" | grep -qE "ARM aarch64.*(statically linked|static-pie linked)"
+                  ;;
+              esac
+            done
           done
 
-          # Smoke-test static musl binary inside Alpine (zero glibc)
-          docker run --rm -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz:/usr/local/bin/spritz:ro" \
+          # Smoke-test static musl binaries inside Alpine (zero glibc)
+          docker run --rm \
+            -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz:/usr/local/bin/spritz:ro" \
+            -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz-cloud:/usr/local/bin/spritz-cloud:ro" \
             -v "${PWD}/spritz.toml.example:/etc/spritz/spritz.toml:ro" \
-            alpine:3.24 /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
+            -v "${PWD}/cloud.toml.example:/etc/spritz/cloud.toml:ro" \
+            alpine:3.24 /bin/sh -euo pipefail -c '
+              /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
+              /usr/local/bin/spritz-cloud check -c /etc/spritz/cloud.toml
+            '
 
       - name: Package release archives, .deb packages & checksums
         run: |
@@ -108,25 +118,41 @@ jobs:
             mkdir -p "${PKG_DIR}"
             cp "dist/${target}/spritz" "${PKG_DIR}/spritz"
             cp spritz.toml.example contrib/spritz.service LICENSE README.md CHANGELOG.md "${PKG_DIR}/"
-            mkdir -p "${PKG_DIR}/docs"
+            mkdir -p "${PKG_DIR}/docs" "${PKG_DIR}/jails"
             cp docs/CONFIGURATION.md "${PKG_DIR}/docs/"
+            cp jails/*.toml "${PKG_DIR}/jails/"
             chmod 0755 "${PKG_DIR}/spritz"
 
             tar -C dist -czf "${STAGE}/spritz-${TAG}-${target}.tar.gz" "spritz-${TAG}-${target}"
             cp "dist/${target}/spritz" "${STAGE}/spritz-${TAG}-${target}"
+
+            CLOUD_PKG_DIR="dist/spritz-cloud-${TAG}-${target}"
+            mkdir -p "${CLOUD_PKG_DIR}"
+            cp "dist/${target}/spritz-cloud" "${CLOUD_PKG_DIR}/spritz-cloud"
+            cp cloud.toml.example contrib/spritz-cloud.service contrib/spritz-cloud-dropin.conf LICENSE "${CLOUD_PKG_DIR}/"
+            chmod 0755 "${CLOUD_PKG_DIR}/spritz-cloud"
+
+            tar -C dist -czf "${STAGE}/spritz-cloud-${TAG}-${target}.tar.gz" "spritz-cloud-${TAG}-${target}"
+            cp "dist/${target}/spritz-cloud" "${STAGE}/spritz-cloud-${TAG}-${target}"
           done
 
-          # Build Debian/Ubuntu .deb packages for amd64 and arm64 using dpkg-deb
-          ./scripts/package-deb.sh \
-            --version "${PKG_VER}" \
-            --arch amd64 \
-            --binary dist/x86_64-unknown-linux-musl/spritz \
-            --out-dir "${STAGE}"
-          ./scripts/package-deb.sh \
-            --version "${PKG_VER}" \
-            --arch arm64 \
-            --binary dist/aarch64-unknown-linux-musl/spritz \
-            --out-dir "${STAGE}"
+          # Build Debian/Ubuntu .deb packages (spritz + spritz-cloud) for amd64 and arm64 using dpkg-deb
+          for arch_pair in "amd64:x86_64-unknown-linux-musl" "arm64:aarch64-unknown-linux-musl"; do
+            DEB_ARCH="${arch_pair%%:*}"
+            MUSL_TARGET="${arch_pair##*:}"
+            ./scripts/package-deb.sh \
+              --package spritz \
+              --version "${PKG_VER}" \
+              --arch "${DEB_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz" \
+              --out-dir "${STAGE}"
+            ./scripts/package-deb.sh \
+              --package spritz-cloud \
+              --version "${PKG_VER}" \
+              --arch "${DEB_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz-cloud" \
+              --out-dir "${STAGE}"
+          done
 
           for deb in "${STAGE}"/*.deb; do
             echo "==> Inspecting ${deb}"
@@ -136,7 +162,7 @@ jobs:
 
           (
             cd "${STAGE}"
-            sha256sum spritz-"${TAG}"-* spritz_*.deb > SHA256SUMS.txt
+            sha256sum spritz-"${TAG}"-* spritz-cloud-"${TAG}"-* spritz_*.deb spritz-cloud_*.deb > SHA256SUMS.txt
           )
           ls -la "${STAGE}"
 
@@ -214,28 +240,30 @@ jobs:
           with open("Cargo.toml") as f:
               toml_src = f.read()
           new_toml, n_toml = re.subn(
-              r'(?ms)(\[package\].*?^version\s*=\s*")[^"]+(")',
+              r'(?ms)(\[workspace\.package\].*?^version\s*=\s*")[^"]+(")',
               rf"\g<1>{ver}\g<2>",
               toml_src,
               count=1,
           )
-          assert n_toml == 1, "Could not locate [package] version in Cargo.toml"
+          assert n_toml == 1, "Could not locate [workspace.package] version in Cargo.toml"
           with open("Cargo.toml", "w") as f:
               f.write(new_toml)
 
           with open("Cargo.lock") as f:
               lock_src = f.read()
-          new_lock, n_lock = re.subn(
-              r'(?m)(^name = "spritz"\nversion = ")[^"]+(")',
-              rf"\g<1>{ver}\g<2>",
-              lock_src,
-              count=1,
-          )
-          assert n_lock == 1, "Could not locate spritz package version in Cargo.lock"
+          new_lock = lock_src
+          for crate_name in ("spritz", "spritz-cloud", "spritz-proto"):
+              new_lock, n_lock = re.subn(
+                  rf'(?m)(^name = "{re.escape(crate_name)}"\nversion = ")[^"]+(")',
+                  rf"\g<1>{ver}\g<2>",
+                  new_lock,
+                  count=1,
+              )
+              assert n_lock == 1, f"Could not locate {crate_name} package version in Cargo.lock"
           with open("Cargo.lock", "w") as f:
               f.write(new_lock)
 
-          print(f"Synced Cargo.toml and Cargo.lock to version {ver}")
+          print(f"Synced workspace Cargo.toml and Cargo.lock to version {ver}")
           PY
           fi
 
@@ -323,7 +351,7 @@ jobs:
             - Synced `Cargo.toml` and `Cargo.lock` to the released SemVer version (if applicable)
             - Updated `benchmarks/results.json`
             - Updated `benchmarks/RESULTS.md`
-            - Verified 17/17 `spritz` live security checks and `cargo audit` passed.
+            - Verified 19/19 `spritz` live security checks and `cargo audit` passed.
           add-paths: |
             Cargo.toml
             Cargo.lock

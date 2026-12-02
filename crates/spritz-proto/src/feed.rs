@@ -1,15 +1,17 @@
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ed25519_compact::{PublicKey, SecretKey, Signature};
+#[cfg(any(test, feature = "signing"))]
+use ed25519_compact::SecretKey;
+use ed25519_compact::{PublicKey, Signature};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+
+use crate::util::{
+    is_special_v4_net, is_special_v6_net, read_regular_file_bounded, RegularFileError,
+};
 
 /// Hard security floor: IPv4 prefixes broader than `/8` are never accepted from any feed.
 pub const HARD_MIN_V4_PREFIX: u8 = 8;
@@ -131,6 +133,18 @@ impl From<FeedError> for String {
     }
 }
 
+impl From<RegularFileError> for FeedError {
+    fn from(err: RegularFileError) -> Self {
+        match err {
+            RegularFileError::Io(msg) => Self::Io(msg),
+            RegularFileError::NonRegularFile(path) => Self::NonRegularFile(path),
+            RegularFileError::FileTooLarge { path, max_bytes } => {
+                Self::FileTooLarge { path, max_bytes }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FeedPolicy {
     pub feed_id: Option<String>,
@@ -206,6 +220,7 @@ pub fn parse_ed25519_public_key(hex_str: &str) -> Result<PublicKey, String> {
 
 /// Sign feed bytes with an Ed25519 secret key, binding `feed_id`, monotonic `serial`,
 /// and `expires_at` (UTC Unix timestamp seconds) into a detached `.sig` envelope.
+#[cfg(any(test, feature = "signing"))]
 pub fn sign_feed(
     feed_bytes: &[u8],
     feed_id: &str,
@@ -334,6 +349,28 @@ pub fn verify_feed_signature(
         serial,
         expires_at,
     })
+}
+
+/// Read an existing feed + companion `.sig` on disk and return its verified `serial` if the
+/// Ed25519 signature and `feed_id` are cryptographically authentic (even if `expires_at` has
+/// elapsed). Used to seed monotonic anti-rollback watermarks across restarts and one-shot syncs.
+pub fn read_verified_serial(path: &Path, policy: &FeedPolicy) -> Option<u64> {
+    let pk_hex = policy.public_key_hex.as_deref()?;
+    let expected_feed_id = policy.feed_id.as_deref()?;
+    let (bytes, _) = read_regular_file_bounded(path, policy.max_file_bytes).ok()?;
+    let sig_path = signature_path_for(path);
+    let (sig_bytes, _) = read_regular_file_bounded(&sig_path, MAX_SIG_FILE_BYTES).ok()?;
+    let sig_text = std::str::from_utf8(&sig_bytes).ok()?;
+    // Passing `now_unix = 0` checks Ed25519 authenticity and `feed_id` binding without failing
+    // on an expired timestamp, so an expired high-serial file still blocks rollback to an older one.
+    match verify_feed_signature(&bytes, sig_text, pk_hex, expected_feed_id, None, 0) {
+        Ok(verified) => Some(verified.serial),
+        Err(FeedError::SignatureExpired { .. }) => {
+            // Only possible if expires_at == 0; treat as unverified.
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// Safely read a regular feed file from disk (O_NONBLOCK + fstat regular-file check + size cap),
@@ -514,59 +551,6 @@ pub fn parse_feed_str(content: &str, policy: &FeedPolicy) -> Result<ParsedFeed, 
     })
 }
 
-fn read_regular_file_bounded(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<(Vec<u8>, Option<SystemTime>), FeedError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        opts.custom_flags(libc_o_nonblock());
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| FeedError::Io(format!("failed to open '{}': {e}", path.display())))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| FeedError::Io(format!("failed to stat '{}': {e}", path.display())))?;
-    if !meta.file_type().is_file() {
-        return Err(FeedError::NonRegularFile(path.to_path_buf()));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(FeedError::FileTooLarge {
-            path: path.to_path_buf(),
-            max_bytes,
-        });
-    }
-    let mtime = meta.modified().ok();
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    let mut limited = file.take(max_bytes as u64 + 1);
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| FeedError::Io(format!("failed to read '{}': {e}", path.display())))?;
-    if buf.len() > max_bytes {
-        return Err(FeedError::FileTooLarge {
-            path: path.to_path_buf(),
-            max_bytes,
-        });
-    }
-    Ok((buf, mtime))
-}
-
-#[cfg(unix)]
-fn libc_o_nonblock() -> i32 {
-    // Linux O_NONBLOCK = 0o4000 (0x800). Avoids pulling libc into spritz-proto.
-    #[cfg(target_os = "linux")]
-    {
-        0o4000
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0x0004
-    }
-}
-
 fn build_signed_payload(feed_bytes: &[u8], feed_id: &str, serial: u64, expires_at: u64) -> Vec<u8> {
     let header =
         format!("{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n");
@@ -601,43 +585,7 @@ fn mapped_v6_to_v4_net(v6: Ipv6Net) -> Option<Ipv4Net> {
     None
 }
 
-fn is_special_v4_net(net: Ipv4Net) -> bool {
-    let start = u32::from(net.network());
-    let end = u32::from(net.broadcast());
-    const SPECIAL_V4: &[(u32, u32)] = &[
-        (0x0000_0000, 0x00ff_ffff), // 0.0.0.0/8 (unspecified / "this" network)
-        (0x7f00_0000, 0x7fff_ffff), // 127.0.0.0/8 (loopback)
-        (0xa9fe_0000, 0xa9fe_ffff), // 169.254.0.0/16 (link-local / cloud metadata)
-        (0xe000_0000, 0xffff_ffff), // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + broadcast
-    ];
-    SPECIAL_V4.iter().any(|&(s, e)| start <= e && end >= s)
-}
-
-fn is_special_v6_net(net: Ipv6Net) -> bool {
-    let start = u128::from(net.network());
-    let end = u128::from(net.broadcast());
-    const SPECIAL_V6: &[(u128, u128)] = &[
-        // ::/64 (unspecified ::, loopback ::1, IPv4-compatible space)
-        (0, 0x0000_0000_0000_0000_ffff_ffff_ffff_ffff),
-        // ::ffff:0:0/96 (IPv4-mapped IPv6)
-        (
-            0x0000_0000_0000_0000_0000_ffff_0000_0000,
-            0x0000_0000_0000_0000_0000_ffff_ffff_ffff,
-        ),
-        // fe80::/10 (link-local)
-        (
-            0xfe80_0000_0000_0000_0000_0000_0000_0000,
-            0xfebf_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
-        ),
-        // ff00::/8 (multicast)
-        (
-            0xff00_0000_0000_0000_0000_0000_0000_0000,
-            0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
-        ),
-    ];
-    SPECIAL_V6.iter().any(|&(s, e)| start <= e && end >= s)
-}
-
+#[cfg(any(test, feature = "signing"))]
 pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

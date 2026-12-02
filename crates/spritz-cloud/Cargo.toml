@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 signal-hook = "0.4"
 spritz-proto = { path = "../spritz-proto" }
 toml = "1.2"
@@ -26,4 +27,5 @@ ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"
 ed25519-compact = { version = "2.6", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1.16"
+spritz-proto = { path = "../spritz-proto", features = ["signing"] }
 tempfile = "3.14"

@@ -142,6 +142,7 @@ else
     "${PKG_ROOT}/usr/bin" \
     "${PKG_ROOT}/etc/spritz" \
     "${PKG_ROOT}/lib/systemd/system" \
+    "${PKG_ROOT}/lib/systemd/system/spritz.service.d" \
     "${PKG_ROOT}/usr/share/doc/spritz-cloud"
 
   install -m 0755 "${BINARY}" "${PKG_ROOT}/usr/bin/spritz-cloud"
@@ -150,6 +151,8 @@ else
   sed 's|/usr/local/bin/spritz-cloud|/usr/bin/spritz-cloud|g' "${ROOT_DIR}/contrib/spritz-cloud.service" \
     > "${PKG_ROOT}/lib/systemd/system/spritz-cloud.service"
   chmod 0644 "${PKG_ROOT}/lib/systemd/system/spritz-cloud.service"
+  install -m 0644 "${ROOT_DIR}/contrib/spritz-cloud-dropin.conf" \
+    "${PKG_ROOT}/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf"
 
   install -m 0644 "${ROOT_DIR}/packaging/deb/copyright" "${PKG_ROOT}/usr/share/doc/spritz-cloud/copyright"
 

@@ -9,6 +9,22 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+### Added
+- **Privilege-separated threat feeds (`[feeds.<name>]`) & zero-capability `spritz-cloud` companion**:
+  - Dedicated `feed_v4` / `feed_v6` `nftables` interval sets (`policy memory;`, evaluated after `ignore_*` allowlists) with hard prefix floors (`/8` IPv4, `/16` IPv6), special-range stripping, entry caps, `max_age` staleness fail-open, live inotify reload, and Prometheus/JSON metrics.
+  - Cryptographic Ed25519 detached `.sig` verification (`spritz-proto`) binding `feed_id`, monotonic `serial` (anti-rollback), and `expires_at` inside both `spritz-cloud` and offline `spritz` core, with anti-rollback serial seeding from verified on-disk `.sig` files across restarts and one-shot syncs.
+  - Strict HTTPS-only `spritz-cloud` companion (`CapEff=0`, SSRF blocking against loopback/link-local/IMDS, optional internal `ca_cert`, structured `--log-format json`, jittered exponential retry backoff, and Debian `spritz-cloud` `.deb` package with `spritz.service.d/10-spritz-cloud.conf` systemd drop-in).
+- **Curated jail catalog & CLI workflow**: 16 CI-audited drop-in jail profiles embedded in `spritz` (`spritz init`, `spritz jail list|show|enable|disable`) and installed to `/usr/share/spritz/jails/`.
+- **Expanded CrowdSec comparison & live 19-vector security gate**: Added CrowdSec Community Edition to head-to-head performance and 18-vector security comparison benchmarks, plus live feed packet-drop, Ed25519 substitution/rollback replay, and zero-cap isolation E2E gates.
+
+### Fixed
+- Fixed systemd group permission handoff between `spritz.service` (`DynamicUser=yes`) and `spritz-cloud` (`/var/lib/spritz/feeds`, `0750 spritz-cloud:spritz`) by shipping `spritz.service.d/10-spritz-cloud.conf` (`SupplementaryGroups=spritz`) in the `spritz-cloud` package.
+- Fixed `.github/workflows/release.yml` workspace version synchronization (`[workspace.package]` + all workspace crates in `Cargo.lock`) and added `spritz-cloud` static musl archives and `.deb` packages to automated releases.
+- Enforced bounded `O_NONBLOCK` + `S_ISREG` regular-file reads when loading `cloud.toml` and `ca_cert` in `spritz-cloud`.
+
+### Changed
+- Consolidated shared duration parsing, RFC 3339 timestamp formatting, bounded regular-file reading, and special/SSRF IP classification into `spritz-proto::util`, removed unused internal methods, gated feed-signing helpers behind the `signing` feature, and moved feed reloading off the main log-ingestion thread onto `nft-writer`.
+
 ## [2.0.0] - 2026-12-01
 
 Major security hardening and kernel scalability release introducing 4-layer `nftables` ban-set flood protection, complete removal of per-element `nftables` counters (eliminating per-CPU slab allocation per banned IP), hardened shipped log-matching patterns, and expanded 9-workload performance and 17-vector live security suites.
@@ -156,7 +172,8 @@ First production-ready general availability release of `spritz`, establishing th
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/rescue-cats/spritz/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.3...v1.0.0
 [1.0.0-rc.3]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.2...v1.0.0-rc.3

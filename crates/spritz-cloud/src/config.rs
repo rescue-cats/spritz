@@ -1,19 +1,29 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use clap::ValueEnum;
 use serde::Deserialize;
 use spritz_proto::feed::{
     parse_ed25519_public_key, validate_feed_id, FeedPolicy, DEFAULT_MAX_FEED_BYTES,
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
+use spritz_proto::util::{parse_duration_nonzero, read_regular_utf8_file_bounded};
 
 pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
 pub const DEFAULT_FEEDS_DIR: &str = "/var/lib/spritz/feeds";
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 3600;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const MAX_CLOUD_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +41,7 @@ struct RawGlobal {
     request_timeout: Option<String>,
     default_interval: Option<String>,
     ca_cert: Option<PathBuf>,
+    log_format: Option<LogFormat>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,13 +82,13 @@ pub struct CloudConfig {
     pub output_dir: PathBuf,
     pub request_timeout: Duration,
     pub ca_cert: Option<PathBuf>,
+    pub log_format: LogFormat,
     pub feeds: Vec<FeedSourceConfig>,
 }
 
 impl CloudConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read cloud config '{}': {e}", path.display()))?;
+        let raw = read_regular_utf8_file_bounded(path, MAX_CLOUD_CONFIG_BYTES, "cloud config")?;
         let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
         Self::parse_toml_inner(&raw, base_dir)
     }
@@ -125,13 +136,14 @@ impl CloudConfig {
             Some(s) => parse_duration_nonzero(s, "global.default_interval")?,
             None => Duration::from_secs(DEFAULT_SYNC_INTERVAL_SECS),
         };
+        let log_format = parsed.global.log_format.unwrap_or_default();
 
         let mut feeds = Vec::new();
         for (name, raw) in parsed.feeds {
             if !raw.enabled {
                 continue;
             }
-            validate_safe_name(&name, "feed name")?;
+            validate_feed_id(&name).map_err(|e| format!("invalid feed name '{name}': {e}"))?;
             validate_https_url(&raw.url, &format!("feeds.{name}.url"))?;
             if let Some(ref sig_url) = raw.signature_url {
                 validate_https_url(sig_url, &format!("feeds.{name}.signature_url"))?;
@@ -210,23 +222,10 @@ impl CloudConfig {
             output_dir,
             request_timeout,
             ca_cert,
+            log_format,
             feeds,
         })
     }
-}
-
-fn validate_safe_name(s: &str, field: &str) -> Result<(), String> {
-    if s.is_empty()
-        || s.len() > 64
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        || s.starts_with('.')
-        || s.contains("..")
-    {
-        return Err(format!("invalid {field} '{s}'"));
-    }
-    Ok(())
 }
 
 fn validate_filename(s: &str, field: &str) -> Result<(), String> {
@@ -256,53 +255,6 @@ fn validate_https_url(url: &str, field: &str) -> Result<(), String> {
     Err(format!(
         "{field} must be a valid https:// URL (plain http:// is never allowed)"
     ))
-}
-
-pub fn parse_duration_nonzero(raw: &str, field: &str) -> Result<Duration, String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err(format!("{field}: duration cannot be empty"));
-    }
-    let mut total: u64 = 0;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return Err(format!("{field}: invalid duration '{raw}'"));
-        }
-        let num: u64 = s[start..i]
-            .parse()
-            .map_err(|_| format!("{field}: duration overflow in '{raw}'"))?;
-        let unit_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let mult: u64 = match &s[unit_start..i] {
-            "" | "s" => 1,
-            "m" => 60,
-            "h" => 3600,
-            "d" => 86_400,
-            other => {
-                return Err(format!(
-                    "{field}: unsupported duration unit '{other}' in '{raw}'"
-                ))
-            }
-        };
-        total = total
-            .checked_add(
-                num.checked_mul(mult)
-                    .ok_or_else(|| format!("{field}: duration overflow in '{raw}'"))?,
-            )
-            .ok_or_else(|| format!("{field}: duration overflow in '{raw}'"))?;
-    }
-    if total == 0 {
-        return Err(format!("{field}: duration must be > 0"));
-    }
-    Ok(Duration::from_secs(total))
 }
 
 #[cfg(test)]

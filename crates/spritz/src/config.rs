@@ -1,11 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 use clap::ValueEnum;
 use serde::Deserialize;
@@ -14,15 +10,14 @@ use spritz_proto::feed::{
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
+use spritz_proto::util::read_regular_utf8_file_bounded;
+pub use spritz_proto::util::{parse_duration_nonzero, MAX_DURATION_SECS};
 
 use crate::ip::IgnoreList;
 use crate::source::MAX_LINE_BUF_BYTES;
 
 /// Safety cap for individual TOML configuration and `jails_dir` drop-in files (4 MiB).
-const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
-/// Upper bound for configured durations (~136 years, matching `u32::MAX` seconds) so values
-/// accepted by `spritz check` never overflow `nftables` millisecond timeout parsing.
-pub const MAX_DURATION_SECS: u64 = u32::MAX as u64;
+const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -679,38 +674,7 @@ fn parse_jail(
 }
 
 fn read_regular_toml_file(path: &Path, kind: &str) -> Result<String, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
-
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("failed to read {kind} '{}': {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat {kind} '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "refusing to read non-regular {kind} '{}'",
-            path.display()
-        ));
-    }
-
-    let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed to read {kind} '{}': {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
-        return Err(format!(
-            "{kind} '{}' exceeds maximum size of {} bytes",
-            path.display(),
-            MAX_CONFIG_FILE_BYTES
-        ));
-    }
-
-    String::from_utf8(bytes)
-        .map_err(|e| format!("{kind} '{}' is not valid UTF-8: {e}", path.display()))
+    read_regular_utf8_file_bounded(path, MAX_CONFIG_FILE_BYTES, kind)
 }
 
 fn load_jails_dir(
@@ -762,113 +726,6 @@ fn load_jails_dir(
     }
 
     Ok(())
-}
-
-pub fn parse_duration_nonzero(s: &str, field: &str) -> Result<Duration, String> {
-    let d = parse_human_duration(s.trim())
-        .map_err(|e| format!("invalid duration for {field} ('{s}'): {e}"))?;
-    if d.as_secs() == 0 {
-        return Err(format!("{field} must be at least 1s (got '{s}')"));
-    }
-    if d.as_secs() > MAX_DURATION_SECS {
-        return Err(format!(
-            "{field} exceeds maximum supported duration of {MAX_DURATION_SECS}s (got '{s}')"
-        ));
-    }
-    Ok(d)
-}
-
-/// Zero-dependency human duration parser compatible with `humantime` syntax
-/// (e.g. `"30s"`, `"10m"`, `"1h30m"`, `"24h"`, `"7d"`, `"1w 2d"`, `"1y"`).
-fn parse_human_duration(input: &str) -> Result<Duration, String> {
-    if input.is_empty() {
-        return Err("empty duration string".into());
-    }
-
-    let bytes = input.as_bytes();
-    let mut pos = 0usize;
-    let mut total_secs: u64 = 0;
-    let mut total_nanos: u32 = 0;
-    let mut parsed_any = false;
-
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-
-        let num_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos == num_start {
-            return Err(format!("expected number at '{}'", &input[pos..]));
-        }
-        let value: u64 = input[num_start..pos]
-            .parse()
-            .map_err(|_| format!("duration value overflow at '{}'", &input[num_start..pos]))?;
-
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-
-        let unit_start = pos;
-        while pos < bytes.len() && !bytes[pos].is_ascii_digit() && !bytes[pos].is_ascii_whitespace()
-        {
-            pos += 1;
-        }
-        if pos == unit_start {
-            return Err(format!(
-                "missing duration unit after '{}'",
-                input[num_start..unit_start].trim()
-            ));
-        }
-        let unit = &input[unit_start..pos];
-
-        let (add_secs, add_nanos): (u64, u32) = match unit {
-            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => {
-                (value / 1_000_000_000, (value % 1_000_000_000) as u32)
-            }
-            "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => {
-                (value / 1_000_000, ((value % 1_000_000) * 1_000) as u32)
-            }
-            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
-                (value / 1_000, ((value % 1_000) * 1_000_000) as u32)
-            }
-            "s" | "sec" | "secs" | "second" | "seconds" => (value, 0),
-            "m" | "min" | "mins" | "minute" | "minutes" => {
-                (value.checked_mul(60).ok_or("duration overflow")?, 0)
-            }
-            "h" | "hr" | "hrs" | "hour" | "hours" => {
-                (value.checked_mul(3_600).ok_or("duration overflow")?, 0)
-            }
-            "d" | "day" | "days" => (value.checked_mul(86_400).ok_or("duration overflow")?, 0),
-            "w" | "week" | "weeks" => (value.checked_mul(604_800).ok_or("duration overflow")?, 0),
-            "M" | "month" | "months" => {
-                (value.checked_mul(2_630_016).ok_or("duration overflow")?, 0)
-            }
-            "y" | "yr" | "yrs" | "year" | "years" => {
-                (value.checked_mul(31_557_600).ok_or("duration overflow")?, 0)
-            }
-            _ => return Err(format!("unknown duration unit '{unit}'")),
-        };
-
-        let carry_secs = u64::from((total_nanos + add_nanos) / 1_000_000_000);
-        total_nanos = (total_nanos + add_nanos) % 1_000_000_000;
-        total_secs = total_secs
-            .checked_add(add_secs)
-            .and_then(|s| s.checked_add(carry_secs))
-            .ok_or("duration overflow")?;
-        parsed_any = true;
-    }
-
-    if !parsed_any {
-        return Err("empty duration string".into());
-    }
-
-    Ok(Duration::new(total_secs, total_nanos))
 }
 
 fn parse_opt_duration(
