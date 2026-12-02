@@ -969,5 +969,96 @@ PY
 echo "    Verified full config-option E2E matrix (custom nft_table/nft_bin, jails_dir drop-ins + SIGHUP, journald selectors, ignore_regexes, ignore_defaults/self=false, live ignore_interfaces, per-jail overrides, ban_time_decay, SIGHUP nft_table guard, ignore_self_refresh, TOML log_format=json)"
 ' || fail "Full config-option E2E matrix failed"
 
+echo "==> [10/10] Verifying live [feeds] interval sets, spritz-cloud sync, inotify feed reload, and spritz init/jail CLI..."
+docker run --rm --cap-add=NET_ADMIN --entrypoint /bin/bash "${E2E_IMAGE}" -euo pipefail -c '
+  mkdir -p /tmp/feed-e2e/feeds /tmp/feed-e2e/jails.d /tmp/feed-e2e/srv
+
+  # 1. Verify `spritz init` and `spritz jail` CLI inside container
+  spritz init -c /tmp/feed-e2e/init.toml --jails-dir /tmp/feed-e2e/jails.d >/dev/null
+  spritz jail enable nginx-botsearch -c /tmp/feed-e2e/init.toml --force >/dev/null
+  test -f /tmp/feed-e2e/jails.d/nginx-botsearch.toml
+  spritz jail disable nginx-botsearch -c /tmp/feed-e2e/init.toml >/dev/null
+  test ! -f /tmp/feed-e2e/jails.d/nginx-botsearch.toml
+
+  # 2. Serve a test feed over local HTTP and sync via unprivileged `spritz-cloud`
+  cat > /tmp/feed-e2e/srv/drop.list << "EOF"
+; Test Spamhaus-style feed
+198.51.100.0/24 ; blocklist range
+2001:db8:feed::/48
+127.0.0.1 ; loopback must be stripped
+EOF
+
+  python3 -m http.server 18888 --bind 127.0.0.1 --directory /tmp/feed-e2e/srv >/tmp/feed-e2e/http.log 2>&1 &
+  HTTP_PID=$!
+  trap "kill ${HTTP_PID} ${SPRITZ_PID:-} 2>/dev/null || true" EXIT
+  sleep 0.3
+
+  cat > /tmp/feed-e2e/cloud.toml << "EOF"
+[global]
+output_dir = "/tmp/feed-e2e/feeds"
+request_timeout = "5s"
+
+[feeds.test-drop]
+url = "http://127.0.0.1:18888/drop.list"
+allow_insecure_http = true
+interval = "1m"
+EOF
+
+  spritz-cloud check -c /tmp/feed-e2e/cloud.toml >/dev/null
+  spritz-cloud sync -c /tmp/feed-e2e/cloud.toml >/dev/null
+  test -f /tmp/feed-e2e/feeds/test-drop.list
+
+  cat > /tmp/feed-e2e/spritz.toml << "EOF"
+[global]
+nft_table = "spritz_feeds"
+
+[feeds.test-drop]
+path = "/tmp/feed-e2e/feeds/test-drop.list"
+max_age = "1h"
+EOF
+
+  spritz check -c /tmp/feed-e2e/spritz.toml --strict >/dev/null
+  spritz run -c /tmp/feed-e2e/spritz.toml >/tmp/feed-e2e/spritz.log 2>&1 &
+  SPRITZ_PID=$!
+
+  python3 - << "PY"
+import json, subprocess, time
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    st = json.loads(subprocess.check_output(["spritz", "status", "--table", "spritz_feeds", "--json"]))
+    if st.get("exists") and st.get("feed_v4_count") == 1 and st.get("feed_v6_count") == 1:
+        break
+    time.sleep(0.1)
+else:
+    raise AssertionError(f"initial feed did not load into nftables: {st}")
+
+prom = subprocess.check_output(["spritz", "status", "--table", "spritz_feeds", "--prometheus"], text=True)
+assert "spritz_feed_entries{table=\"spritz_feeds\",family=\"ipv4\"} 1" in prom, prom
+assert "spritz_feed_entries{table=\"spritz_feeds\",family=\"ipv6\"} 1" in prom, prom
+PY
+
+  # 3. Update upstream feed, re-run `spritz-cloud sync`, and verify live inotify reload in kernel nftables!
+  cat > /tmp/feed-e2e/srv/drop.list << "EOF"
+198.51.100.0/24
+203.0.113.0/24
+2001:db8:feed::/48
+EOF
+  spritz-cloud sync -c /tmp/feed-e2e/cloud.toml >/dev/null
+
+  python3 - << "PY"
+import json, subprocess, time
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    st = json.loads(subprocess.check_output(["spritz", "status", "--table", "spritz_feeds", "--json"]))
+    if st.get("feed_v4_count") == 2 and st.get("feed_v6_count") == 1:
+        break
+    time.sleep(0.1)
+else:
+    raise AssertionError(f"live inotify feed update did not apply to nftables: {st}")
+PY
+
+  echo "    Verified live [feeds] interval sets (feed_v4/feed_v6), spritz-cloud sync, atomic inotify reload, Prometheus feed metrics, and spritz init/jail CLI!"
+' || fail "Live [feeds] + spritz-cloud E2E test failed"
+
 echo ""
 echo "ALL TESTS & EXPLOIT CHECKS PASSED! spritz built in Docker (--release), passed all Cargo + exploit tests, and resisted all live container exploit attempts."

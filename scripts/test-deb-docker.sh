@@ -30,9 +30,10 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 CID="$(docker create "${BUILDER_IMAGE}")"
 docker cp "${CID}:/usr/local/bin/spritz" "${TMP_DIR}/spritz"
+docker cp "${CID}:/usr/local/bin/spritz-cloud" "${TMP_DIR}/spritz-cloud"
 docker rm -f "${CID}" >/dev/null
 
-echo "==> [2/2] Testing dpkg-deb packaging, GPG-signed APT repo, apt-get install, conffile preservation, and purge inside Debian..."
+echo "==> [2/2] Testing dpkg-deb packaging (spritz + spritz-cloud), GPG-signed APT repo, apt-get install, conffile preservation, and purge inside Debian..."
 docker run --rm \
   -v "${ROOT_DIR}:/src:ro" \
   -v "${TMP_DIR}:/work" \
@@ -45,13 +46,20 @@ docker run --rm \
 
     # Copy repo scripts & packaging files into writable workspace
     mkdir -p /tmp/pkg-src /tmp/debs /tmp/apt-repo
-    cp -a /src/scripts /src/packaging /src/contrib /src/docs /src/spritz.toml.example /src/README.md /src/CHANGELOG.md /tmp/pkg-src/
+    cp -a /src/scripts /src/packaging /src/contrib /src/docs /src/jails /src/spritz.toml.example /src/cloud.toml.example /src/README.md /src/CHANGELOG.md /tmp/pkg-src/
 
-    # Build v1 package
+    # Build both spritz and spritz-cloud .deb packages
     /tmp/pkg-src/scripts/package-deb.sh \
+      --package spritz \
       --version "${CARGO_VER}" \
       --arch "${DEB_ARCH}" \
       --binary /work/spritz \
+      --out-dir /tmp/debs
+    /tmp/pkg-src/scripts/package-deb.sh \
+      --package spritz-cloud \
+      --version "${CARGO_VER}" \
+      --arch "${DEB_ARCH}" \
+      --binary /work/spritz-cloud \
       --out-dir /tmp/debs
 
     DEB_VER="${CARGO_VER/-/\~}"
@@ -63,7 +71,16 @@ docker run --rm \
     grep -Fq "./usr/bin/spritz" <<< "${DEB_FILES}"
     grep -Fq "./etc/spritz/spritz.toml" <<< "${DEB_FILES}"
     grep -Fq "./etc/spritz/jails.d/" <<< "${DEB_FILES}"
+    grep -Fq "./usr/share/spritz/jails/sshd.toml" <<< "${DEB_FILES}"
     grep -Fq "./lib/systemd/system/spritz.service" <<< "${DEB_FILES}"
+
+    CLOUD_DEB="/tmp/debs/spritz-cloud_${DEB_VER}_${DEB_ARCH}.deb"
+    CLOUD_INFO="$(dpkg-deb -I "${CLOUD_DEB}")"
+    CLOUD_FILES="$(dpkg-deb -c "${CLOUD_DEB}")"
+    grep -Fq "Package: spritz-cloud" <<< "${CLOUD_INFO}"
+    grep -Fq "./usr/bin/spritz-cloud" <<< "${CLOUD_FILES}"
+    grep -Fq "./etc/spritz/cloud.toml" <<< "${CLOUD_FILES}"
+    grep -Fq "./lib/systemd/system/spritz-cloud.service" <<< "${CLOUD_FILES}"
 
     # Generate ephemeral GPG signing key and build a signed APT repo
     export GNUPGHOME="$(mktemp -d)"
@@ -83,24 +100,40 @@ docker run --rm \
       > /etc/apt/sources.list.d/spritz.list
 
     apt-get update -qq
-    apt-get install -y -qq spritz >/dev/null
+    apt-get install -y -qq spritz spritz-cloud >/dev/null
 
-    # Verify installed binary, dependency, systemd unit path, and config validation
+    # Verify installed binaries, permissions, systemd unit paths, and config validation
     /usr/bin/spritz --version | grep -Fq "spritz ${CARGO_VER}"
+    /usr/bin/spritz-cloud --version | grep -Fq "spritz-cloud ${CARGO_VER}"
     test -x /usr/sbin/nft
     grep -Fq "ExecStart=/usr/bin/spritz run -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
     grep -Fq "ExecReload=/usr/bin/spritz check -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
     ! grep -Fq "/usr/local/bin/spritz" /lib/systemd/system/spritz.service
+    grep -Fq "ExecStart=/usr/bin/spritz-cloud run -c /etc/spritz/cloud.toml" /lib/systemd/system/spritz-cloud.service
     test -d /etc/spritz/jails.d
+    test -f /usr/share/spritz/jails/sshd.toml
+    test -d /var/lib/spritz/feeds
+    test "$(stat -c %a /etc/spritz/cloud.toml)" = "600"
+    test "$(stat -c %U:%G /etc/spritz/cloud.toml)" = "spritz-cloud:root"
+    test "$(stat -c %a /var/lib/spritz/feeds)" = "750"
+    test "$(stat -c %U:%G /var/lib/spritz/feeds)" = "spritz-cloud:spritz"
     /usr/bin/spritz check -c /etc/spritz/spritz.toml --include-disabled --strict >/dev/null
+    /usr/bin/spritz-cloud check -c /etc/spritz/cloud.toml >/dev/null
 
     # Verify conffile preservation on upgrade to a newer version
     echo "# user-custom-marker" >> /etc/spritz/spritz.toml
     UPGRADE_VER="${CARGO_VER}+upgrade1"
     /tmp/pkg-src/scripts/package-deb.sh \
+      --package spritz \
       --version "${UPGRADE_VER}" \
       --arch "${DEB_ARCH}" \
       --binary /work/spritz \
+      --out-dir /tmp/debs
+    /tmp/pkg-src/scripts/package-deb.sh \
+      --package spritz-cloud \
+      --version "${UPGRADE_VER}" \
+      --arch "${DEB_ARCH}" \
+      --binary /work/spritz-cloud \
       --out-dir /tmp/debs
     /tmp/pkg-src/scripts/build-apt-repo.sh \
       --repo-dir /tmp/apt-repo \
@@ -109,17 +142,21 @@ docker run --rm \
       --repo-url "file:///tmp/apt-repo"
 
     apt-get update -qq
-    apt-get install -y -qq -o Dpkg::Options::="--force-confold" spritz >/dev/null
+    apt-get install -y -qq -o Dpkg::Options::="--force-confold" spritz spritz-cloud >/dev/null
     grep -Fq "# user-custom-marker" /etc/spritz/spritz.toml
 
-    # Verify clean purge removes binary, unit, and config
-    apt-get purge -y -qq spritz >/dev/null
+    # Verify clean purge removes binaries, units, and configs
+    apt-get purge -y -qq spritz-cloud spritz >/dev/null
     test ! -e /usr/bin/spritz
+    test ! -e /usr/bin/spritz-cloud
     test ! -e /lib/systemd/system/spritz.service
+    test ! -e /lib/systemd/system/spritz-cloud.service
     test ! -e /etc/spritz/spritz.toml
+    test ! -e /etc/spritz/cloud.toml
     test ! -d /etc/spritz
+    test ! -d /var/lib/spritz/feeds
 
-    echo "    Verified .deb build, signed APT repo, apt-get install, upgrade conffile preservation, and clean purge!"
+    echo "    Verified spritz + spritz-cloud .deb builds, signed APT repo, privilege-separated permissions, conffile preservation, and clean purge!"
   '
 
 echo "DEB & APT REPO E2E TEST PASSED!"

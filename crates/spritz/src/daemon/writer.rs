@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ipnet::{Ipv4Net, Ipv6Net};
 use serde_json::json;
 
 use crate::config::{BanEscalation, BanSetPolicy, LogFormat};
@@ -242,6 +243,7 @@ pub(super) struct NftWriterConfig {
     pub(super) nft: NftClient,
     pub(super) global_ignores: IgnoreList,
     pub(super) ignore_interfaces: Vec<String>,
+    pub(super) enable_feeds: bool,
     pub(super) ban_set_policy: BanSetPolicy,
     pub(super) log_format: LogFormat,
     pub(super) jail_specs: Vec<WriterJailSpec>,
@@ -251,6 +253,7 @@ pub(super) struct WriterReloadRequest {
     pub(super) nft: NftClient,
     pub(super) ignores: IgnoreList,
     pub(super) ignore_interfaces: Vec<String>,
+    pub(super) enable_feeds: bool,
     pub(super) ban_set_policy: BanSetPolicy,
     pub(super) log_format: LogFormat,
     pub(super) full_init: bool,
@@ -261,6 +264,10 @@ pub(super) struct WriterReloadRequest {
 enum NftCommand {
     BanBatch(Vec<BanTrigger>),
     PruneEscalations(Instant),
+    RefreshFeeds {
+        v4: Vec<Ipv4Net>,
+        v6: Vec<Ipv6Net>,
+    },
     RefreshIgnores {
         ignores: IgnoreList,
         ack: SyncSender<Result<(), String>>,
@@ -301,6 +308,12 @@ impl NftWriterHandle {
     pub(super) fn send_prune(&self, now: Instant) {
         if let Some(ref tx) = self.tx {
             let _ = tx.try_send(NftCommand::PruneEscalations(now));
+        }
+    }
+
+    pub(super) fn refresh_feeds(&self, v4: Vec<Ipv4Net>, v6: Vec<Ipv6Net>) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(NftCommand::RefreshFeeds { v4, v6 });
         }
     }
 
@@ -391,6 +404,8 @@ struct NftWriterState {
     nft: NftClient,
     global_ignores: IgnoreList,
     ignore_interfaces: Vec<String>,
+    enable_feeds: bool,
+    last_feeds: (Vec<Ipv4Net>, Vec<Ipv6Net>),
     ban_set_policy: BanSetPolicy,
     log_format: LogFormat,
     jails: Vec<WriterJailState>,
@@ -411,6 +426,8 @@ impl NftWriterState {
             nft: cfg.nft,
             global_ignores: cfg.global_ignores,
             ignore_interfaces: cfg.ignore_interfaces,
+            enable_feeds: cfg.enable_feeds,
+            last_feeds: (Vec::new(), Vec::new()),
             ban_set_policy: cfg.ban_set_policy,
             log_format: cfg.log_format,
             jails,
@@ -459,6 +476,7 @@ impl NftWriterState {
                     self.apply_ban_triggers(&triggers);
                 }
                 NftCommand::PruneEscalations(now) => self.prune(now),
+                NftCommand::RefreshFeeds { v4, v6 } => self.apply_feed_refresh(v4, v6),
                 NftCommand::RefreshIgnores { ignores, ack } => {
                     let res = self.refresh_ignores(ignores);
                     let _ = ack.send(res);
@@ -468,6 +486,35 @@ impl NftWriterState {
                     let _ = ack.send(res);
                 }
             }
+        }
+    }
+
+    fn apply_feed_refresh(&mut self, v4: Vec<Ipv4Net>, v6: Vec<Ipv6Net>) {
+        if !self.enable_feeds {
+            return;
+        }
+        let mut res = self.nft.refresh_feeds(&v4, &v6);
+        if let Err(ref err) = res {
+            if err.is_missing_table_or_set()
+                && self
+                    .nft
+                    .init_with_options(&self.global_ignores, &self.ignore_interfaces, true)
+                    .is_ok()
+            {
+                self.active_bans.clear();
+                res = self.nft.refresh_feeds(&v4, &v6);
+            }
+        }
+        match res {
+            Ok(()) => {
+                self.last_feeds = (v4, v6);
+            }
+            Err(e) => match self.log_format {
+                LogFormat::Text => eprintln!("[spritz] ERROR failed to refresh feed sets: {e}"),
+                LogFormat::Json => {
+                    emit_json_log("error", "feed_nft_error", json!({ "error": e.to_string() }))
+                }
+            },
         }
     }
 
@@ -489,9 +536,16 @@ impl NftWriterState {
             }
             Err(e) if e.is_missing_table_or_set() => {
                 self.nft
-                    .init_with_interfaces(&ignores, &self.ignore_interfaces)?;
+                    .init_with_options(&ignores, &self.ignore_interfaces, self.enable_feeds)?;
                 self.global_ignores = ignores;
                 self.active_bans.clear();
+                if self.enable_feeds
+                    && (!self.last_feeds.0.is_empty() || !self.last_feeds.1.is_empty())
+                {
+                    let _ = self
+                        .nft
+                        .refresh_feeds(&self.last_feeds.0, &self.last_feeds.1);
+                }
                 Ok(())
             }
             Err(e) => Err(e.into()),
@@ -502,7 +556,7 @@ impl NftWriterState {
         let mut table_recreated = false;
         let apply_res = if req.full_init {
             req.nft
-                .init_with_interfaces(&req.ignores, &req.ignore_interfaces)
+                .init_with_options(&req.ignores, &req.ignore_interfaces, req.enable_feeds)
         } else {
             // Preserve prerouting chain rule counters when ignore_interfaces did not change;
             // automatically fall back to full init if the table was deleted externally.
@@ -510,8 +564,11 @@ impl NftWriterState {
                 Ok(()) => Ok(()),
                 Err(e) if e.is_missing_table_or_set() => {
                     table_recreated = true;
-                    req.nft
-                        .init_with_interfaces(&req.ignores, &req.ignore_interfaces)
+                    req.nft.init_with_options(
+                        &req.ignores,
+                        &req.ignore_interfaces,
+                        req.enable_feeds,
+                    )
                 }
                 Err(e) => Err(e),
             }
@@ -521,6 +578,11 @@ impl NftWriterState {
         self.nft = req.nft;
         self.global_ignores = req.ignores;
         self.ignore_interfaces = req.ignore_interfaces;
+        self.enable_feeds = req.enable_feeds;
+        if !self.enable_feeds {
+            self.last_feeds.0.clear();
+            self.last_feeds.1.clear();
+        }
         self.ban_set_policy = req.ban_set_policy;
         self.log_format = req.log_format;
         self.jails = build_writer_jails(req.new_jails, &mut self.jails, req.now);
@@ -781,13 +843,21 @@ impl NftWriterState {
                         json!({ "table": self.nft.table_name(), "error": err.to_string() }),
                     ),
                 }
-                match self
-                    .nft
-                    .init_with_interfaces(&self.global_ignores, &self.ignore_interfaces)
-                {
+                match self.nft.init_with_options(
+                    &self.global_ignores,
+                    &self.ignore_interfaces,
+                    self.enable_feeds,
+                ) {
                     Ok(()) => {
                         self.active_bans.clear();
                         self.nft_evictions.clear();
+                        if self.enable_feeds
+                            && (!self.last_feeds.0.is_empty() || !self.last_feeds.1.is_empty())
+                        {
+                            let _ = self
+                                .nft
+                                .refresh_feeds(&self.last_feeds.0, &self.last_feeds.1);
+                        }
                         match self.log_format {
                             LogFormat::Text => eprintln!(
                                 "[spritz] recovered nftables table 'inet {}'",
@@ -966,6 +1036,7 @@ mod tests {
                 nft,
                 global_ignores: ignores,
                 ignore_interfaces: Vec::new(),
+                enable_feeds: false,
                 ban_set_policy: cfg.ban_set_policy,
                 log_format: LogFormat::Text,
                 jail_specs: rt.writer_jails,

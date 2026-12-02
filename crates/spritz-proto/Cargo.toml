@@ -1,0 +1,12 @@
+[package]
+name = "spritz-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared zero-network feed parsing, Ed25519 signature verification, and local IPC types for spritz"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ed25519-compact = { version = "2.6", default-features = false }
+ipnet = "2.10"

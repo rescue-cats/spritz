@@ -14,6 +14,8 @@
 //! guarantees.
 
 #[doc(hidden)]
+pub mod catalog;
+#[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
 pub mod daemon;

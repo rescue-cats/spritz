@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent group spritz >/dev/null 2>&1; then
+        addgroup --system spritz >/dev/null 2>&1 || groupadd --system spritz
+    fi
+    if ! getent passwd spritz-cloud >/dev/null 2>&1; then
+        adduser --system --ingroup spritz --no-create-home --home /nonexistent \
+            --shell /usr/sbin/nologin spritz-cloud >/dev/null 2>&1 \
+            || useradd --system --gid spritz --no-create-home --home-dir /nonexistent \
+               --shell /usr/sbin/nologin spritz-cloud
+    fi
+    install -d -m 0750 -o spritz-cloud -g spritz /var/lib/spritz/feeds
+    if [ -f /etc/spritz/cloud.toml ]; then
+        chown spritz-cloud:root /etc/spritz/cloud.toml
+        chmod 0600 /etc/spritz/cloud.toml
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ -n "$2" ] && systemctl is-active --quiet spritz-cloud.service; then
+            systemctl try-restart spritz-cloud.service >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+exit 0

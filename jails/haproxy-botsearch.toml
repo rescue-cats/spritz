@@ -1,0 +1,11 @@
+# Curated spritz jail: HAProxy HTTP 403/404 vulnerability scanner probes
+
+[jails.haproxy-botsearch]
+enabled = true
+systemd_units = ["haproxy.service"]
+max_retries = 3
+find_time = "5m"
+ban_time = "2h"
+fail_regexes = [
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ haproxy\[[0-9]+\]: +)?<HOST>:\d+ \[[^\]]+\] \S+ \S+ \d+/\d+/\d+/\d+/\d+ (?:400|403|404) \d+ .* "(?:GET|POST|HEAD) /(?:wp-login\.php|xmlrpc\.php|\.env|\.git/|phpmyadmin|admin\.php)[^"]*"$',
+]

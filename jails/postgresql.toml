@@ -1,0 +1,13 @@
+# Curated spritz jail: PostgreSQL remote password authentication failures
+# Requires `%h` in PostgreSQL `log_line_prefix` (default on Debian/Ubuntu: `%m [%p] %q%u@%d ` -> add `%h` or use `log_connections = on`).
+
+[jails.postgresql]
+enabled = true
+systemd_units = ["postgresql.service"]
+max_retries = 5
+find_time = "10m"
+ban_time = "1h"
+fail_regexes = [
+    '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [A-Z]+ \[\d+\] [^\s@]+@[^\s]+ <HOST>(?:\(\d+\))? FATAL: +password authentication failed for user "[^"]*"$',
+    '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [A-Z]+ \[\d+\] .*host=<HOST>.*FATAL: +password authentication failed for user "[^"]*"$',
+]
