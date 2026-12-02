@@ -37,7 +37,8 @@ IP / PREFIX                            REASON           EXPIRES      TIMEOUT
 - **Flood-resilient kernel sets**: Four-layer defense against kernel slab exhaustion — `policy memory;` with zero per-element counters, automatic IPv6 `/64` -> `/48` prefix coalescing (and opt-in IPv4 `/24`) with strict ignore-overlap refusal, high-watermark pressure shedding (comment drop + first-strike TTL scaling while preserving repeat-offender escalations), and fail-closed soonest-to-expire eviction at `max_active_bans`.
 - **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop traffic before `conntrack` (immediately severing established TCP sessions and protecting Docker/Podman/LXC containers), while enforcing loopback, link-local (`169.254.0.0/16`, `fe80::/10`), `ignore_self` host interface IPs, `ignore_ips`, and `ignore_interfaces` in both userspace and kernel `return` rules.
 - **Resilient & stateless**: Active bans survive daemon restarts, package upgrades, and `SIGHUP` reloads without interruption; external `nft flush ruleset` is auto-recovered; opt-in zero-DB progressive ban escalation (`ban_time_multiplier`) scales repeat offenders automatically.
-- **Fast, safe log ingestion**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, and optional `jails_dir` drop-in files ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
+- **Fast, safe log ingestion & curated jails**: Tails files (rotation & `copytruncate`) and `systemd-journald` with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, 16 CI-audited drop-in jail profiles (`spritz init`, `spritz jail list|enable|disable`), and optional `jails_dir` drop-ins ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
+- **Privilege-separated threat feeds (`[feeds]` + optional `spritz-cloud`)**: Load public or Ed25519-signed CIDR blocklists into dedicated kernel `feed_v4` / `feed_v6` interval sets (`policy memory;`, evaluated after `ignore_*` allowlists) with hard prefix floors, staleness expiry, and live inotify reload — while keeping `spritz` core 100% network-free and running HTTPS fetching inside the optional zero-capability `spritz-cloud` companion ([`cloud.toml.example`](cloud.toml.example)).
 
 ## Benchmarks (`spritz` vs `fail2ban` vs `CrowdSec`)
 
@@ -130,14 +131,17 @@ sudo spritz status
 All subcommands:
 
 ```bash
-spritz check -c /etc/spritz/spritz.toml [--strict]                                   # Validate config & regex safety
+spritz init [-c /etc/spritz/spritz.toml] [--dry-run]                                 # Auto-detect services & generate config
+spritz jail list | show <name> | enable <name> | disable <name>                      # Manage curated jails.d/ drop-ins
+spritz check -c /etc/spritz/spritz.toml [--strict]                                   # Validate config, feeds & regex safety
 spritz test -c /etc/spritz/spritz.toml [--strict] [--unmatched] [-j <jail>] <file|-> # Offline regex & hit-count tester
 spritz run -c /etc/spritz/spritz.toml [--dry-run] [--log-format json]                # Run daemon (SIGHUP reloads)
-spritz status [--json | --prometheus]                                                # Inspect bans & drop counters
+spritz status [--json | --prometheus]                                                # Inspect bans, feeds & drop counters
 spritz ban 203.0.113.42 -t 1h -r manual                                              # Manual IPv4 or IPv6 /64 ban
 spritz unban 203.0.113.42                                                            # Remove a ban
 spritz flush                                                                         # Clear active bans
 spritz teardown                                                                      # Remove table inet spritz
+spritz-cloud check | sync | run -c /etc/spritz/cloud.toml                            # Optional zero-cap HTTPS feed sync
 ```
 
 ## Build & Test (Docker)

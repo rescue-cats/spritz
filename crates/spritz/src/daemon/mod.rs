@@ -1,3 +1,4 @@
+mod feeds;
 mod reload;
 mod writer;
 
@@ -23,6 +24,7 @@ use crate::source::{
 };
 use crate::tracker::FailureTracker;
 
+use feeds::FeedManager;
 use reload::{carry_over_failure_trackers, prepare_reload, refresh_self_ignores, ReloadPlan};
 use writer::{BanTrigger, NftWriterConfig, NftWriterHandle, WriterJailSpec, WriterReloadRequest};
 
@@ -79,8 +81,8 @@ struct CompiledRuntime {
 }
 
 fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String> {
-    if config.jails.is_empty() {
-        return Err("no enabled jails found in configuration".into());
+    if config.jails.is_empty() && config.feeds.is_empty() {
+        return Err("no enabled jails or feeds found in configuration".into());
     }
 
     let mut compiled_jails = Vec::with_capacity(config.jails.len());
@@ -227,12 +229,18 @@ pub fn run_daemon(
 
     let nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.nft_table, dry_run)?
         .with_log_format(log_format);
-    nft.init_with_interfaces(&active_cfg.global_ignores, &active_cfg.ignore_interfaces)?;
+    let enable_feeds = !active_cfg.feeds.is_empty();
+    nft.init_with_options(
+        &active_cfg.global_ignores,
+        &active_cfg.ignore_interfaces,
+        enable_feeds,
+    )?;
     match log_format {
         LogFormat::Text => eprintln!(
-            "[spritz] initialized nftables table 'inet {}' (dry_run={dry_run}, jails={}, ignore_interfaces={})",
+            "[spritz] initialized nftables table 'inet {}' (dry_run={dry_run}, jails={}, feeds={}, ignore_interfaces={})",
             active_cfg.nft_table,
             active_cfg.jails.len(),
+            active_cfg.feeds.len(),
             active_cfg.ignore_interfaces.len()
         ),
         LogFormat::Json => emit_json_log(
@@ -242,6 +250,7 @@ pub fn run_daemon(
                 "table": active_cfg.nft_table,
                 "dry_run": dry_run,
                 "jails": active_cfg.jails.len(),
+                "feeds": active_cfg.feeds.len(),
                 "ignore_interfaces": active_cfg.ignore_interfaces.len(),
             }),
         ),
@@ -260,10 +269,18 @@ pub fn run_daemon(
         nft,
         global_ignores: active_cfg.global_ignores.clone(),
         ignore_interfaces: active_cfg.ignore_interfaces.clone(),
+        enable_feeds,
         ban_set_policy: active_cfg.ban_set_policy,
         log_format,
         jail_specs: initial_writer_jails,
     });
+
+    let mut feed_manager = FeedManager::new(active_cfg.feeds.clone(), log_format);
+    if let Some((v4, v6)) = feed_manager.reload_all(log_format, true) {
+        nft_writer.refresh_feeds(v4, v6);
+    }
+
+    let mut has_log_sources = !initial_sources.is_empty();
     let mut tailers = spawn_tailers(&active_cfg, initial_sources, log_format);
 
     let mut last_prune = Instant::now();
@@ -298,6 +315,7 @@ pub fn run_daemon(
                     nft: new_nft,
                     ignores: new_cfg.global_ignores.clone(),
                     ignore_interfaces: new_cfg.ignore_interfaces.clone(),
+                    enable_feeds: !new_cfg.feeds.is_empty(),
                     ban_set_policy: new_cfg.ban_set_policy,
                     log_format: new_log_format,
                     full_init,
@@ -309,7 +327,12 @@ pub fn run_daemon(
                         carry_over_failure_trackers(old_jails, &mut new_jails, now);
                         tailers.shutdown();
                         log_format = new_log_format;
+                        has_log_sources = !new_sources.is_empty();
                         tailers = spawn_tailers(&new_cfg, new_sources, log_format);
+                        feed_manager = FeedManager::new(new_cfg.feeds.clone(), log_format);
+                        if let Some((v4, v6)) = feed_manager.reload_all(log_format, true) {
+                            nft_writer.refresh_feeds(v4, v6);
+                        }
                         active_cfg = new_cfg;
                         compiled_jails = new_jails;
                         source_subscribers = new_subs;
@@ -323,9 +346,10 @@ pub fn run_daemon(
                         last_self_refresh = Instant::now();
                         match log_format {
                             LogFormat::Text => eprintln!(
-                                "[spritz] reloaded config from '{}' (jails={}, ignored_v4={}, ignored_v6={}, ignore_interfaces={})",
+                                "[spritz] reloaded config from '{}' (jails={}, feeds={}, ignored_v4={}, ignored_v6={}, ignore_interfaces={})",
                                 config_path.display(),
                                 active_cfg.jails.len(),
+                                active_cfg.feeds.len(),
                                 active_cfg.global_ignores.v4_cidrs().len(),
                                 active_cfg.global_ignores.v6_cidrs().len(),
                                 active_cfg.ignore_interfaces.len()
@@ -336,6 +360,7 @@ pub fn run_daemon(
                                 json!({
                                     "config_path": config_path.display().to_string(),
                                     "jails": active_cfg.jails.len(),
+                                    "feeds": active_cfg.feeds.len(),
                                     "ignored_v4": active_cfg.global_ignores.v4_cidrs().len(),
                                     "ignored_v6": active_cfg.global_ignores.v6_cidrs().len(),
                                     "ignore_interfaces": active_cfg.ignore_interfaces.len(),
@@ -363,43 +388,58 @@ pub fn run_daemon(
             }
         }
 
-        match tailers.rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(first_event) => {
-                let now = Instant::now();
-                let mut triggers: Vec<BanTrigger> = Vec::new();
-                let mut lines_processed = process_log_event(
-                    &first_event,
-                    &source_subscribers,
-                    &mut compiled_jails,
-                    now,
-                    &mut triggers,
-                );
-                tailers.pool.recycle(first_event.data);
+        if has_log_sources {
+            match tailers.rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(first_event) => {
+                    let now = Instant::now();
+                    let mut triggers: Vec<BanTrigger> = Vec::new();
+                    let mut lines_processed = process_log_event(
+                        &first_event,
+                        &source_subscribers,
+                        &mut compiled_jails,
+                        now,
+                        &mut triggers,
+                    );
+                    tailers.pool.recycle(first_event.data);
 
-                // Drain any already-queued chunks without blocking so attack bursts coalesce into
-                // a single atomic `nft -f -` transaction while single bans dispatch immediately.
-                while lines_processed < MAX_LINES_PER_BATCH && triggers.len() < MAX_BANS_PER_BATCH {
-                    match tailers.rx.try_recv() {
-                        Ok(ev) => {
-                            lines_processed += process_log_event(
-                                &ev,
-                                &source_subscribers,
-                                &mut compiled_jails,
-                                now,
-                                &mut triggers,
-                            );
-                            tailers.pool.recycle(ev.data);
+                    // Drain any already-queued chunks without blocking so attack bursts coalesce into
+                    // a single atomic `nft -f -` transaction while single bans dispatch immediately.
+                    while lines_processed < MAX_LINES_PER_BATCH
+                        && triggers.len() < MAX_BANS_PER_BATCH
+                    {
+                        match tailers.rx.try_recv() {
+                            Ok(ev) => {
+                                lines_processed += process_log_event(
+                                    &ev,
+                                    &source_subscribers,
+                                    &mut compiled_jails,
+                                    now,
+                                    &mut triggers,
+                                );
+                                tailers.pool.recycle(ev.data);
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
+                    }
+
+                    if !triggers.is_empty() {
+                        nft_writer.send_bans(triggers);
                     }
                 }
-
-                if !triggers.is_empty() {
-                    nft_writer.send_bans(triggers);
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        } else {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        if !feed_manager.is_empty() && feed_manager.take_dirty() {
+            // Brief coalesce delay so simultaneous `.list` + `.sig` atomic renames settle together.
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = feed_manager.take_dirty();
+            if let Some((v4, v6)) = feed_manager.reload_all(log_format, false) {
+                nft_writer.refresh_feeds(v4, v6);
+            }
         }
 
         if active_cfg.ignore_self {
@@ -453,6 +493,11 @@ pub fn run_daemon(
                 jail.tracker.prune(now);
             }
             nft_writer.send_prune(now);
+            if !feed_manager.is_empty() {
+                if let Some((v4, v6)) = feed_manager.reload_all(log_format, false) {
+                    nft_writer.refresh_feeds(v4, v6);
+                }
+            }
             last_prune = now;
         }
     }

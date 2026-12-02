@@ -215,3 +215,23 @@ ban_time = "1h"
 fail_regexes = [
     '^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+postfix/smtpd\[\d+\]:\s+)?warning: [^\s\[]+\[<HOST>\]: SASL (?:LOGIN|PLAIN|CRAM-MD5) authentication failed(?:[: ].*)?$',
 ]
+
+# =============================================================================
+# Optional External Threat Feeds (`feed_v4` / `feed_v6` nftables interval sets)
+# =============================================================================
+# `spritz` core stays 100% network-free and watches local CIDR files via inotify.
+# Use the optional unprivileged `spritz-cloud` companion (`cloud.toml.example`)
+# or any external script to write atomic CIDR lists into `/var/lib/spritz/feeds/`.
+# All feeds are evaluated AFTER `ignore_interfaces` / `ignore_v4` / `ignore_v6`
+# and enforce hard prefix floors (refusing /0-/7 v4 & /0-/15 v6), special-range
+# stripping, entry caps, optional `max_age` staleness expiry, and optional Ed25519
+# detached `.sig` signature verification.
+#
+# [feeds.spamhaus-drop]
+# enabled = false
+# path = "/var/lib/spritz/feeds/spamhaus-drop.list"
+# min_v4_prefix = 8
+# min_v6_prefix = 16
+# max_entries = 100000
+# max_age = "48h"
+# # public_key = "<64-char-hex-ed25519-public-key>" # requires <path>.sig

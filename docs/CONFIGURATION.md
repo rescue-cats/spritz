@@ -172,13 +172,48 @@ Exported metrics:
 - `spritz_ignore_entries{table,family}` (gauge)
 - `spritz_dropped_packets_total{table,family}` (monotonic kernel rule counter)
 - `spritz_dropped_bytes_total{table,family}` (monotonic kernel rule counter)
+- `spritz_feed_entries{table,family}` (gauge — CIDR entries in `feed_v4` / `feed_v6`)
+- `spritz_feed_dropped_packets_total{table,family}` (monotonic kernel feed rule counter)
+- `spritz_feed_dropped_bytes_total{table,family}` (monotonic kernel feed rule counter)
 - `spritz_active_bans_by_jail{table,jail}` (gauge)
 
 ### JSON Status (`spritz status --json`)
-Returns a single JSON object containing `table`, `exists`, `ignore_v4`, `ignore_v6`, `bans` (each with `ip`, `family`, `timeout_secs`, `expires_secs`, `comment`), and `total_dropped_{packets,bytes}_{v4,v6}`.
+Returns a single JSON object containing `table`, `exists`, `ignore_v4`, `ignore_v6`, `bans` (each with `ip`, `family`, `timeout_secs`, `expires_secs`, `comment`), `total_dropped_{packets,bytes}_{v4,v6}`, `feed_{v4,v6}_count`, and `feed_dropped_{packets,bytes}_{v4,v6}`.
 
 ### Structured Daemon Logs (`--log-format json` / `log_format = "json"`)
 Emits one NDJSON object per line to `stderr` with UTC RFC 3339 `ts`, `level`, `event`, and event-specific fields (e.g. `"event": "ban"` includes `jail`, `ip`, `timeout_secs`, `strike`).
+
+---
+
+## External Threat Feeds (`[feeds.<name>]`) & `spritz-cloud`
+
+`spritz` core stays strictly offline (`RestrictAddressFamilies=AF_UNIX AF_NETLINK`) and enforces local IP/CIDR blocklist files in dedicated `feed_v4` / `feed_v6` `nftables` interval sets (`flags interval; auto-merge; policy memory;`), evaluated **after** `ignore_interfaces` / `ignore_v4` / `ignore_v6` `return` rules and **before** reactive `banned_*` rules. When no feeds are configured, zero feed sets or chain rules are emitted.
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `true` | Toggle feed without deleting config. |
+| `path` | *(required)* | Local CIDR file path (newline-delimited IPs/CIDRs; `#` and `;` inline comments supported, e.g. Spamhaus DROP). Relative paths resolve against `spritz.toml`'s directory. |
+| `min_v4_prefix` | `8` | Minimum allowed IPv4 CIDR prefix length (`8..=32`). Broader prefixes (e.g. `0.0.0.0/0`) reject the entire feed atomically. |
+| `min_v6_prefix` | `16` | Minimum allowed IPv6 CIDR prefix length (`16..=128`). |
+| `max_entries` | `100000` | Maximum parsed entries per feed. |
+| `max_file_bytes` | `8388608` | Maximum feed file size in bytes (8 MiB, enforced with `O_NONBLOCK` regular-file check). |
+| `max_age` | *(none)* | Optional staleness TTL (e.g. `"48h"`); expired feeds fail open cleanly. |
+| `public_key` | *(none)* | Optional 64-char hex Ed25519 public key. When set, requires a valid, unexpired detached `<path>.sig` signature verified inside `spritz` core. |
+
+To automatically sync public or signed HTTPS feeds with strict privilege separation, install the optional zero-capability companion **`spritz-cloud`** (`/etc/spritz/cloud.toml`, mode `0600` owned by `spritz-cloud:spritz-cloud`; see [`cloud.toml.example`](../cloud.toml.example)). `spritz-cloud` fetches feeds over HTTPS (`ETag`/`If-Modified-Since`), pre-validates syntax/prefix floors/signatures, and writes atomically into `/var/lib/spritz/feeds/`, where `spritz` reloads them live via inotify.
+
+---
+
+## Curated Jail Profiles (`spritz init` & `spritz jail`)
+
+`spritz` embeds 16 CI-audited jail profiles (also installed to `/usr/share/spritz/jails/` in `.deb` packages). There are no hidden runtime presets — `spritz init` and `spritz jail enable <name>` materialize explicit, human-editable `.toml` drop-in files into `jails_dir`:
+
+```bash
+sudo spritz init --dry-run                 # Preview auto-detected services & starter config
+sudo spritz jail list                      # List all 16 curated profiles and enabled status
+sudo spritz jail enable nginx-botsearch    # Write /etc/spritz/jails.d/nginx-botsearch.toml
+sudo spritz check --strict                 # Validate config, regex safety, and feeds
+```
 
 ---
 

@@ -1,0 +1,27 @@
+[package]
+name = "spritz-cloud"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Unprivileged, zero-capability HTTPS feed sync and cloud companion daemon for spritz"
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+keywords = ["spritz", "threat-intelligence", "blocklist", "firewall", "security"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "spritz-cloud"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+signal-hook = "0.4"
+spritz-proto = { path = "../spritz-proto" }
+toml = "1.2"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+
+[dev-dependencies]
+ed25519-compact = { version = "2.6", default-features = false }
+tempfile = "3.14"

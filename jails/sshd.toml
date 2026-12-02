@@ -1,0 +1,20 @@
+# Curated spritz jail: OpenSSH brute-force & preauth scanner protection
+# Drop into /etc/spritz/jails.d/sshd.toml and validate with:
+#   spritz check -c /etc/spritz/spritz.toml --strict
+
+[jails.sshd]
+enabled = true
+systemd_units = ["ssh.service", "sshd.service"]
+max_retries = 5
+find_time = "10m"
+ban_time = "1h"
+fail_regexes = [
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Invalid user .* from <HOST> port \d+$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Connection closed by (?:authenticating|invalid) user .* <HOST> port \d+(?: \[preauth\])?$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Disconnected from (?:authenticating|invalid) user .* <HOST> port \d+(?: \[preauth\])?$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?maximum authentication attempts exceeded for (?:invalid user )?.* from <HOST> port \d+ ssh2 \[preauth\]$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Unable to negotiate with <HOST> port \d+: .+ \[preauth\]$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Timeout before authentication for connection from <HOST> to [^\s,]+, pid = \d+$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?banner exchange: Connection from <HOST> port \d+: invalid format$',
+]

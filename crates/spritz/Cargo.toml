@@ -1,0 +1,34 @@
+[package]
+name = "spritz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux nftables timeout sets — zero database, zero timers, lockout-proof."
+license.workspace = true
+readme = "../../README.md"
+documentation.workspace = true
+repository.workspace = true
+keywords = ["fail2ban", "nftables", "firewall", "security", "intrusion-prevention"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "spritz"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+ipnet = "2.10"
+notify = { version = "9.0", default-features = false }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+signal-hook = "0.4"
+spritz-proto = { path = "../spritz-proto" }
+toml = "1.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+ed25519-compact = { version = "2.6", default-features = false }
+tempfile = "3.14"

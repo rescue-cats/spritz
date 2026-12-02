@@ -1,0 +1,11 @@
+# Curated spritz jail: Postfix SASL authentication failures
+
+[jails.postfix-sasl]
+enabled = true
+systemd_units = ["postfix.service", "postfix@-.service"]
+max_retries = 5
+find_time = "10m"
+ban_time = "1h"
+fail_regexes = [
+    '^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+postfix/smtpd\[\d+\]:\s+)?warning: [^\s\[]+\[<HOST>\]: SASL (?:LOGIN|PLAIN|CRAM-MD5) authentication failed(?:[: ].*)?$',
+]

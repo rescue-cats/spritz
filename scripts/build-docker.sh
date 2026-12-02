@@ -59,8 +59,9 @@ if [[ -n "${CROSS_TARGETS}" ]]; then
   for target in ${CROSS_TARGETS}; do
     mkdir -p "${ROOT_DIR}/dist/${target}"
     docker cp "${cid}:/out/${target}/spritz" "${ROOT_DIR}/dist/${target}/spritz"
-    chmod 0755 "${ROOT_DIR}/dist/${target}/spritz"
-    echo "==> Extracted ${target} binary to ${ROOT_DIR}/dist/${target}/spritz"
+    docker cp "${cid}:/out/${target}/spritz-cloud" "${ROOT_DIR}/dist/${target}/spritz-cloud"
+    chmod 0755 "${ROOT_DIR}/dist/${target}/spritz" "${ROOT_DIR}/dist/${target}/spritz-cloud"
+    echo "==> Extracted ${target} binaries to ${ROOT_DIR}/dist/${target}/{spritz,spritz-cloud}"
   done
   exit 0
 fi

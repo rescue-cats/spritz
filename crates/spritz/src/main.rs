@@ -7,6 +7,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use spritz::catalog::{
+    detect_local_jails, find_curated_jail, render_starter_config, CURATED_JAILS,
+};
 use spritz::config::{
     parse_duration_nonzero, validate_comment_safe, Config, LogFormat, LogSourceKind,
     DEFAULT_NFT_BIN, DEFAULT_NFT_TABLE,
@@ -18,6 +21,7 @@ use spritz::nft::{format_prometheus_metrics, NftClient};
 use spritz::source::{LineChunker, READ_BUF_BYTES};
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/spritz/spritz.toml";
+const DEFAULT_JAILS_DIR: &str = "/etc/spritz/jails.d";
 
 const VERSION: &str = match option_env!("SPRITZ_VERSION") {
     Some(v) => {
@@ -167,6 +171,69 @@ enum Commands {
         /// Path to log file, or '-' to read from stdin
         log_file: String,
     },
+    /// Detect installed services and generate a starter spritz.toml + curated jails.d/ drop-ins
+    Init {
+        /// Output path for spritz.toml
+        #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
+        /// Directory for curated jail drop-in files
+        #[arg(long, default_value = DEFAULT_JAILS_DIR)]
+        jails_dir: PathBuf,
+        /// Print detected jails and intended file writes without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite existing spritz.toml and jail drop-in files
+        #[arg(long)]
+        force: bool,
+    },
+    /// Inspect, enable, or disable curated security-audited jail drop-in profiles
+    Jail {
+        #[command(subcommand)]
+        action: JailAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum JailAction {
+    /// List all built-in curated jail profiles and whether each is enabled in jails_dir
+    List {
+        /// Optional config file to resolve jails_dir from
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Override jails.d drop-in directory
+        #[arg(long)]
+        jails_dir: Option<PathBuf>,
+    },
+    /// Print the full TOML definition of a curated jail profile
+    Show {
+        /// Curated jail name (see `spritz jail list`)
+        name: String,
+    },
+    /// Materialize a curated jail profile as an explicit editable TOML file inside jails_dir
+    Enable {
+        /// Curated jail name (see `spritz jail list`)
+        name: String,
+        /// Optional config file to resolve jails_dir from
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Override jails.d drop-in directory
+        #[arg(long)]
+        jails_dir: Option<PathBuf>,
+        /// Overwrite if the drop-in file already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove a jail drop-in TOML file from jails_dir
+    Disable {
+        /// Jail name to remove from jails_dir
+        name: String,
+        /// Optional config file to resolve jails_dir from
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Override jails.d drop-in directory
+        #[arg(long)]
+        jails_dir: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -256,6 +323,21 @@ fn execute(cli: Cli) -> Result<(), String> {
                 status.total_dropped_packets_v6,
                 status.total_dropped_bytes_v6
             );
+            if status.feed_v4_count > 0
+                || status.feed_v6_count > 0
+                || status.feed_dropped_packets_v4 > 0
+                || status.feed_dropped_packets_v6 > 0
+            {
+                println!(
+                    "Feed CIDRs: {} IPv4, {} IPv6 (dropped: {} IPv4 pkts / {} B, {} IPv6 pkts / {} B)",
+                    status.feed_v4_count,
+                    status.feed_v6_count,
+                    status.feed_dropped_packets_v4,
+                    status.feed_dropped_bytes_v4,
+                    status.feed_dropped_packets_v6,
+                    status.feed_dropped_bytes_v6
+                );
+            }
             println!("Active bans: {}", status.bans.len());
             if !status.bans.is_empty() {
                 println!(
@@ -380,13 +462,174 @@ fn execute(cli: Cli) -> Result<(), String> {
             unmatched,
             &log_file,
         ),
+        Commands::Init {
+            config,
+            jails_dir,
+            dry_run,
+            force,
+        } => run_init(&config, &jails_dir, dry_run, force),
+        Commands::Jail { action } => run_jail_action(action),
+    }
+}
+
+fn resolve_jails_dir(
+    config: Option<&Path>,
+    jails_dir_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = jails_dir_override {
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(cfg_path) = config {
+        let cfg = Config::from_file_with_options(cfg_path, true)?;
+        if let Some(dir) = cfg.jails_dir {
+            return Ok(dir);
+        }
+        return Err(format!(
+            "config '{}' does not set global.jails_dir (pass --jails-dir or add jails_dir = \"{DEFAULT_JAILS_DIR}\")",
+            cfg_path.display()
+        ));
+    }
+    Ok(PathBuf::from(DEFAULT_JAILS_DIR))
+}
+
+fn run_init(
+    config_path: &Path,
+    jails_dir: &Path,
+    dry_run: bool,
+    force: bool,
+) -> Result<(), String> {
+    let detected = detect_local_jails();
+    let starter = render_starter_config(jails_dir);
+
+    if dry_run {
+        println!(
+            "[dry-run] Would write {} and {} jail drop-in(s) under {}:",
+            config_path.display(),
+            detected.len(),
+            jails_dir.display()
+        );
+        for j in &detected {
+            println!("  - {}.toml ({})", j.name, j.description);
+        }
+        return Ok(());
+    }
+
+    if config_path.exists() && !force {
+        return Err(format!(
+            "config file '{}' already exists (pass --force to overwrite)",
+            config_path.display()
+        ));
+    }
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    std::fs::create_dir_all(jails_dir)
+        .map_err(|e| format!("failed to create '{}': {e}", jails_dir.display()))?;
+    std::fs::write(config_path, starter)
+        .map_err(|e| format!("failed to write '{}': {e}", config_path.display()))?;
+
+    let mut enabled_names = Vec::with_capacity(detected.len());
+    for jail in &detected {
+        let dest = jails_dir.join(format!("{}.toml", jail.name));
+        if dest.exists() && !force {
+            continue;
+        }
+        std::fs::write(&dest, jail.toml)
+            .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
+        enabled_names.push(jail.name);
+    }
+
+    println!(
+        "Initialized '{}' with jails_dir '{}' (enabled: {})",
+        config_path.display(),
+        jails_dir.display(),
+        enabled_names.join(", ")
+    );
+    println!(
+        "Next: run `spritz check -c {} --strict` to verify before enabling the service.",
+        config_path.display()
+    );
+    Ok(())
+}
+
+fn run_jail_action(action: JailAction) -> Result<(), String> {
+    match action {
+        JailAction::List { config, jails_dir } => {
+            let dir = resolve_jails_dir(config.as_deref(), jails_dir.as_deref())?;
+            println!("{:<20} {:<10} DESCRIPTION", "JAIL", "STATUS");
+            for j in CURATED_JAILS {
+                let installed = dir.join(format!("{}.toml", j.name)).exists();
+                let status = if installed { "enabled" } else { "available" };
+                println!("{:<20} {:<10} {}", j.name, status, j.description);
+            }
+            Ok(())
+        }
+        JailAction::Show { name } => {
+            let jail = find_curated_jail(&name).ok_or_else(|| {
+                format!("unknown curated jail '{name}' (run `spritz jail list` to see available profiles)")
+            })?;
+            print!("{}", jail.toml);
+            Ok(())
+        }
+        JailAction::Enable {
+            name,
+            config,
+            jails_dir,
+            force,
+        } => {
+            let jail = find_curated_jail(&name).ok_or_else(|| {
+                format!("unknown curated jail '{name}' (run `spritz jail list` to see available profiles)")
+            })?;
+            let dir = resolve_jails_dir(config.as_deref(), jails_dir.as_deref())?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
+            let dest = dir.join(format!("{}.toml", jail.name));
+            if dest.exists() && !force {
+                return Err(format!(
+                    "jail drop-in '{}' already exists (pass --force to overwrite)",
+                    dest.display()
+                ));
+            }
+            std::fs::write(&dest, jail.toml)
+                .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
+            println!(
+                "Enabled curated jail '{}' at '{}' (reload spritz with `systemctl reload spritz`)",
+                jail.name,
+                dest.display()
+            );
+            Ok(())
+        }
+        JailAction::Disable {
+            name,
+            config,
+            jails_dir,
+        } => {
+            validate_comment_safe(&name, "jail name")?;
+            if name.contains('/') || name.contains("..") {
+                return Err(format!("invalid jail name '{name}'"));
+            }
+            let dir = resolve_jails_dir(config.as_deref(), jails_dir.as_deref())?;
+            let dest = dir.join(format!("{name}.toml"));
+            if !dest.exists() {
+                return Err(format!("jail drop-in '{}' does not exist", dest.display()));
+            }
+            std::fs::remove_file(&dest)
+                .map_err(|e| format!("failed to remove '{}': {e}", dest.display()))?;
+            println!(
+                "Disabled jail '{}' (removed '{}'; reload spritz to apply)",
+                name,
+                dest.display()
+            );
+            Ok(())
+        }
     }
 }
 
 fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result<(), String> {
     let cfg = Config::from_file_with_options(config_path, include_disabled)?;
-    if cfg.jails.is_empty() {
-        return Err("no enabled jails found in configuration".into());
+    if cfg.jails.is_empty() && cfg.feeds.is_empty() {
+        return Err("no enabled jails or feeds found in configuration".into());
     }
 
     let mut warnings: Vec<String> = Vec::new();
@@ -417,6 +660,19 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
         }
     }
 
+    let now = std::time::SystemTime::now();
+    for feed in &cfg.feeds {
+        if !feed.path.exists() {
+            warnings.push(format!(
+                "feed '{}' file '{}' does not exist yet",
+                feed.name,
+                feed.path.display()
+            ));
+        } else if let Err(err) = spritz_proto::feed::load_feed_file(&feed.path, &feed.policy, now) {
+            warnings.push(format!("feed '{}' validation failed: {err}", feed.name));
+        }
+    }
+
     if !cfg.nft_bin.exists() {
         warnings.push(format!(
             "configured nft_bin '{}' does not exist on this host",
@@ -435,9 +691,10 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
     }
 
     println!(
-        "Config OK: table=inet {} jails={} ignored_v4={} ignored_v6={} warnings={}",
+        "Config OK: table=inet {} jails={} feeds={} ignored_v4={} ignored_v6={} warnings={}",
         cfg.nft_table,
         cfg.jails.len(),
+        cfg.feeds.len(),
         cfg.global_ignores.v4_cidrs().len(),
         cfg.global_ignores.v6_cidrs().len(),
         warnings.len()

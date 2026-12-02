@@ -34,7 +34,8 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-ReadOnlyPaths=-/etc/spritz -/var/log
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ReadOnlyPaths=-/etc/spritz -/var/log -/var/lib/spritz/feeds
 
 [Install]
 WantedBy=multi-user.target

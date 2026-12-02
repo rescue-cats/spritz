@@ -9,6 +9,10 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use clap::ValueEnum;
 use serde::Deserialize;
+use spritz_proto::feed::{
+    parse_ed25519_public_key, FeedPolicy, DEFAULT_MAX_FEED_BYTES, DEFAULT_MAX_FEED_ENTRIES,
+    DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX, HARD_MIN_V6_PREFIX,
+};
 
 use crate::ip::IgnoreList;
 use crate::source::MAX_LINE_BUF_BYTES;
@@ -66,6 +70,22 @@ struct RawConfig {
     global: RawGlobal,
     #[serde(default)]
     jails: BTreeMap<String, RawJail>,
+    #[serde(default)]
+    feeds: BTreeMap<String, RawFeed>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFeed {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    path: PathBuf,
+    min_v4_prefix: Option<u8>,
+    min_v6_prefix: Option<u8>,
+    max_entries: Option<usize>,
+    max_file_bytes: Option<usize>,
+    max_age: Option<String>,
+    public_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +210,13 @@ impl Default for BanSetPolicy {
 }
 
 #[derive(Debug, Clone)]
+pub struct FeedConfig {
+    pub name: String,
+    pub path: PathBuf,
+    pub policy: FeedPolicy,
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub nft_bin: PathBuf,
     pub journalctl_bin: PathBuf,
@@ -205,6 +232,7 @@ pub struct Config {
     pub ignore_interfaces: Vec<String>,
     pub global_ignores: IgnoreList,
     pub jails: Vec<JailConfig>,
+    pub feeds: Vec<FeedConfig>,
 }
 
 impl Config {
@@ -256,6 +284,14 @@ impl Config {
             jails.push(parse_jail(name, raw_jail, &global)?);
         }
 
+        let mut feeds = Vec::new();
+        for (name, raw_feed) in parsed.feeds {
+            if !include_disabled && !raw_feed.enabled {
+                continue;
+            }
+            feeds.push(parse_feed(name, raw_feed, base_dir)?);
+        }
+
         Ok(Config {
             nft_bin: global.nft_bin,
             journalctl_bin: global.journalctl_bin,
@@ -271,8 +307,73 @@ impl Config {
             ignore_interfaces: global.ignore_interfaces,
             global_ignores: global.global_ignores,
             jails,
+            feeds,
         })
     }
+}
+
+fn parse_feed(name: String, raw: RawFeed, base_dir: Option<&Path>) -> Result<FeedConfig, String> {
+    validate_comment_safe(&name, "feed name")?;
+    if raw.path.as_os_str().is_empty() {
+        return Err(format!("feeds.{name}.path cannot be empty"));
+    }
+    let path = if raw.path.is_relative() {
+        match base_dir {
+            Some(base) => base.join(raw.path),
+            None => raw.path,
+        }
+    } else {
+        raw.path
+    };
+
+    let min_v4_prefix = raw.min_v4_prefix.unwrap_or(DEFAULT_MIN_V4_PREFIX);
+    if !(HARD_MIN_V4_PREFIX..=32).contains(&min_v4_prefix) {
+        return Err(format!(
+            "feeds.{name}.min_v4_prefix must be between {HARD_MIN_V4_PREFIX} and 32 (got {min_v4_prefix})"
+        ));
+    }
+    let min_v6_prefix = raw.min_v6_prefix.unwrap_or(DEFAULT_MIN_V6_PREFIX);
+    if !(HARD_MIN_V6_PREFIX..=128).contains(&min_v6_prefix) {
+        return Err(format!(
+            "feeds.{name}.min_v6_prefix must be between {HARD_MIN_V6_PREFIX} and 128 (got {min_v6_prefix})"
+        ));
+    }
+    let max_entries = raw.max_entries.unwrap_or(DEFAULT_MAX_FEED_ENTRIES);
+    if max_entries == 0 {
+        return Err(format!("feeds.{name}.max_entries must be >= 1"));
+    }
+    let max_file_bytes = raw.max_file_bytes.unwrap_or(DEFAULT_MAX_FEED_BYTES);
+    if max_file_bytes < 1024 {
+        return Err(format!(
+            "feeds.{name}.max_file_bytes must be >= 1024 (got {max_file_bytes})"
+        ));
+    }
+    let max_age = match raw.max_age.as_deref() {
+        Some(s) => Some(parse_duration_nonzero(s, &format!("feeds.{name}.max_age"))?),
+        None => None,
+    };
+    let public_key_hex = match raw.public_key {
+        Some(pk) => {
+            let trimmed = pk.trim().to_string();
+            parse_ed25519_public_key(&trimmed)
+                .map_err(|e| format!("feeds.{name}.public_key: {e}"))?;
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    Ok(FeedConfig {
+        name,
+        path,
+        policy: FeedPolicy {
+            min_v4_prefix,
+            min_v6_prefix,
+            max_entries,
+            max_file_bytes,
+            max_age,
+            public_key_hex,
+        },
+    })
 }
 
 struct ParsedGlobal {
