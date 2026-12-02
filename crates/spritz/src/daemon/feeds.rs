@@ -9,8 +9,16 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
 use spritz_proto::feed::{load_feed_file_with_min_serial, signature_path_for, FeedError};
 
-use crate::config::{FeedConfig, LogFormat};
+use crate::config::{FeedConfig, FeedMode, LogFormat};
 use crate::logging::emit_log;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct FeedSnapshot {
+    pub(super) block_v4: Vec<Ipv4Net>,
+    pub(super) block_v6: Vec<Ipv6Net>,
+    pub(super) allow_v4: Vec<Ipv4Net>,
+    pub(super) allow_v6: Vec<Ipv6Net>,
+}
 
 #[derive(Default)]
 struct LoadedFeed {
@@ -25,7 +33,7 @@ pub(super) struct FeedManager {
     configs: Vec<FeedConfig>,
     loaded: Vec<LoadedFeed>,
     _watcher: Option<RecommendedWatcher>,
-    last_snapshot: (Vec<Ipv4Net>, Vec<Ipv6Net>),
+    last_snapshot: FeedSnapshot,
 }
 
 impl FeedManager {
@@ -44,7 +52,7 @@ impl FeedManager {
             configs,
             loaded: (0..count).map(|_| LoadedFeed::default()).collect(),
             _watcher: watcher,
-            last_snapshot: (Vec::new(), Vec::new()),
+            last_snapshot: FeedSnapshot::default(),
         }
     }
 
@@ -75,13 +83,13 @@ impl FeedManager {
     }
 
     /// Load all configured feeds from disk, apply guardrails/Ed25519 verification,
-    /// aggregate CIDRs across feeds, and return `Some((v4, v6))` if the active set changed
-    /// (or if `force_return` is true, e.g. at startup/reload).
+    /// aggregate blocklist and allowlist CIDRs across feeds, and return `Some(snapshot)` if the
+    /// active set changed (or if `force_return` is true, e.g. at startup/reload).
     pub(super) fn reload_all(
         &mut self,
         log_format: LogFormat,
         force_return: bool,
-    ) -> Option<(Vec<Ipv4Net>, Vec<Ipv6Net>)> {
+    ) -> Option<FeedSnapshot> {
         if self.configs.is_empty() {
             return None;
         }
@@ -89,6 +97,10 @@ impl FeedManager {
         let now_unix = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
         for (cfg, slot) in self.configs.iter().zip(self.loaded.iter_mut()) {
+            let mode_str = match cfg.mode {
+                FeedMode::Block => "block",
+                FeedMode::Allow => "allow",
+            };
             match load_feed_file_with_min_serial(&cfg.path, &cfg.policy, slot.last_serial, now) {
                 Ok(parsed) => {
                     let v4_len = parsed.v4.len();
@@ -110,7 +122,7 @@ impl FeedManager {
                             "feed_loaded",
                             || {
                                 format!(
-                                    "[spritz] loaded feed '{}' from '{}' (v4={v4_len}, v6={v6_len}, skipped_special={skipped})",
+                                    "[spritz] loaded {mode_str} feed '{}' from '{}' (v4={v4_len}, v6={v6_len}, skipped_special={skipped})",
                                     cfg.name,
                                     cfg.path.display()
                                 )
@@ -118,6 +130,7 @@ impl FeedManager {
                             || {
                                 json!({
                                     "feed": cfg.name,
+                                    "mode": mode_str,
                                     "path": cfg.path.display().to_string(),
                                     "v4_cidrs": v4_len,
                                     "v6_cidrs": v6_len,
@@ -217,13 +230,28 @@ impl FeedManager {
             }
         }
 
-        let mut all_v4: Vec<Ipv4Net> = Vec::new();
-        let mut all_v6: Vec<Ipv6Net> = Vec::new();
-        for slot in &self.loaded {
-            all_v4.extend_from_slice(&slot.v4);
-            all_v6.extend_from_slice(&slot.v6);
+        let mut block_v4: Vec<Ipv4Net> = Vec::new();
+        let mut block_v6: Vec<Ipv6Net> = Vec::new();
+        let mut allow_v4: Vec<Ipv4Net> = Vec::new();
+        let mut allow_v6: Vec<Ipv6Net> = Vec::new();
+        for (cfg, slot) in self.configs.iter().zip(self.loaded.iter()) {
+            match cfg.mode {
+                FeedMode::Block => {
+                    block_v4.extend_from_slice(&slot.v4);
+                    block_v6.extend_from_slice(&slot.v6);
+                }
+                FeedMode::Allow => {
+                    allow_v4.extend_from_slice(&slot.v4);
+                    allow_v6.extend_from_slice(&slot.v6);
+                }
+            }
         }
-        let agg = (Ipv4Net::aggregate(&all_v4), Ipv6Net::aggregate(&all_v6));
+        let agg = FeedSnapshot {
+            block_v4: Ipv4Net::aggregate(&block_v4),
+            block_v6: Ipv6Net::aggregate(&block_v6),
+            allow_v4: Ipv4Net::aggregate(&allow_v4),
+            allow_v6: Ipv6Net::aggregate(&allow_v6),
+        };
         if force_return || agg != self.last_snapshot {
             self.last_snapshot = agg.clone();
             Some(agg)

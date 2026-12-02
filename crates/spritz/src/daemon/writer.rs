@@ -10,13 +10,13 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use serde_json::json;
 use spritz_proto::ipc::{IpcEvent, SignalEmitter, IPC_PROTOCOL_VERSION};
 
-use crate::config::{BanEscalation, BanSetPolicy, FeedConfig, LogFormat};
+use crate::config::{BanEscalation, BanSetPolicy, FeedConfig, FeedMode, LogFormat};
 use crate::ip::{IgnoreList, IpKey};
 use crate::logging::emit_json_log;
 use crate::nft::{NftClient, NftError};
 use crate::tracker::EscalationTracker;
 
-use super::feeds::FeedManager;
+use super::feeds::{FeedManager, FeedSnapshot};
 use super::MAX_BANS_PER_BATCH;
 
 const NFT_RECOVER_COOLDOWN: Duration = Duration::from_secs(5);
@@ -417,12 +417,13 @@ pub(super) fn build_writer_jails(
 
 struct NftWriterState {
     nft: NftClient,
-    global_ignores: IgnoreList,
+    base_global_ignores: IgnoreList,
+    effective_ignores: IgnoreList,
     ignore_interfaces: Vec<String>,
     enable_feeds: bool,
     feed_dirty: Arc<AtomicBool>,
     feed_manager: FeedManager,
-    last_feeds: (Vec<Ipv4Net>, Vec<Ipv6Net>),
+    last_feeds: FeedSnapshot,
     ban_set_policy: BanSetPolicy,
     log_format: LogFormat,
     signal_emitter: Option<SignalEmitter>,
@@ -458,17 +459,19 @@ impl NftWriterState {
     fn new(cfg: NftWriterConfig, feed_dirty: Arc<AtomicBool>, now: Instant) -> Self {
         let mut empty = Vec::new();
         let jails = build_writer_jails(cfg.jail_specs, &mut empty, now);
-        let enable_feeds = !cfg.feeds.is_empty();
+        let enable_feeds = cfg.feeds.iter().any(|f| f.mode == FeedMode::Block);
         let feed_manager = FeedManager::new(cfg.feeds, Arc::clone(&feed_dirty), cfg.log_format);
         let signal_emitter = build_signal_emitter(cfg.signal_socket, cfg.log_format);
+        let effective_ignores = cfg.global_ignores.clone();
         Self {
             nft: cfg.nft,
-            global_ignores: cfg.global_ignores,
+            base_global_ignores: cfg.global_ignores,
+            effective_ignores,
             ignore_interfaces: cfg.ignore_interfaces,
             enable_feeds,
             feed_dirty,
             feed_manager,
-            last_feeds: (Vec::new(), Vec::new()),
+            last_feeds: FeedSnapshot::default(),
             ban_set_policy: cfg.ban_set_policy,
             log_format: cfg.log_format,
             signal_emitter,
@@ -539,8 +542,62 @@ impl NftWriterState {
         if self.feed_manager.is_empty() {
             return;
         }
-        if let Some((v4, v6)) = self.feed_manager.reload_all(self.log_format, force) {
-            self.apply_feed_refresh(v4, v6);
+        let Some(snap) = self.feed_manager.reload_all(self.log_format, force) else {
+            return;
+        };
+
+        let allow_changed =
+            snap.allow_v4 != self.last_feeds.allow_v4 || snap.allow_v6 != self.last_feeds.allow_v6;
+        if allow_changed || (force && (!snap.allow_v4.is_empty() || !snap.allow_v6.is_empty())) {
+            let new_effective = self
+                .base_global_ignores
+                .with_extra_cidrs(&snap.allow_v4, &snap.allow_v6);
+            match self.apply_ignore_sets(&new_effective) {
+                Ok(()) => {
+                    self.effective_ignores = new_effective;
+                    self.last_feeds.allow_v4 = snap.allow_v4;
+                    self.last_feeds.allow_v6 = snap.allow_v6;
+                }
+                Err(e) => match self.log_format {
+                    LogFormat::Text => {
+                        eprintln!(
+                            "[spritz] ERROR failed to refresh allowlist feed ignore sets: {e}"
+                        )
+                    }
+                    LogFormat::Json => {
+                        emit_json_log("error", "allow_feed_nft_error", json!({ "error": e }))
+                    }
+                },
+            }
+        }
+
+        if self.enable_feeds
+            && (force
+                || snap.block_v4 != self.last_feeds.block_v4
+                || snap.block_v6 != self.last_feeds.block_v6)
+        {
+            self.apply_feed_refresh(snap.block_v4, snap.block_v6);
+        }
+    }
+
+    fn apply_ignore_sets(&mut self, ignores: &IgnoreList) -> Result<(), String> {
+        match self.nft.refresh_ignores(ignores) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_missing_table_or_set() => {
+                self.nft
+                    .init_with_options(ignores, &self.ignore_interfaces, self.enable_feeds)?;
+                self.active_bans.clear();
+                if self.enable_feeds
+                    && (!self.last_feeds.block_v4.is_empty()
+                        || !self.last_feeds.block_v6.is_empty())
+                {
+                    let _ = self
+                        .nft
+                        .refresh_feeds(&self.last_feeds.block_v4, &self.last_feeds.block_v6);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -553,7 +610,7 @@ impl NftWriterState {
             if err.is_missing_table_or_set()
                 && self
                     .nft
-                    .init_with_options(&self.global_ignores, &self.ignore_interfaces, true)
+                    .init_with_options(&self.effective_ignores, &self.ignore_interfaces, true)
                     .is_ok()
             {
                 self.active_bans.clear();
@@ -562,7 +619,8 @@ impl NftWriterState {
         }
         match res {
             Ok(()) => {
-                self.last_feeds = (v4, v6);
+                self.last_feeds.block_v4 = v4;
+                self.last_feeds.block_v6 = v6;
             }
             Err(e) => match self.log_format {
                 LogFormat::Text => eprintln!("[spritz] ERROR failed to refresh feed sets: {e}"),
@@ -584,31 +642,16 @@ impl NftWriterState {
     }
 
     fn refresh_ignores(&mut self, ignores: IgnoreList) -> Result<(), String> {
-        match self.nft.refresh_ignores(&ignores) {
-            Ok(()) => {
-                self.global_ignores = ignores;
-                Ok(())
-            }
-            Err(e) if e.is_missing_table_or_set() => {
-                self.nft
-                    .init_with_options(&ignores, &self.ignore_interfaces, self.enable_feeds)?;
-                self.global_ignores = ignores;
-                self.active_bans.clear();
-                if self.enable_feeds
-                    && (!self.last_feeds.0.is_empty() || !self.last_feeds.1.is_empty())
-                {
-                    let _ = self
-                        .nft
-                        .refresh_feeds(&self.last_feeds.0, &self.last_feeds.1);
-                }
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
+        let combined =
+            ignores.with_extra_cidrs(&self.last_feeds.allow_v4, &self.last_feeds.allow_v6);
+        self.apply_ignore_sets(&combined)?;
+        self.base_global_ignores = ignores;
+        self.effective_ignores = combined;
+        Ok(())
     }
 
     fn apply_reload(&mut self, req: WriterReloadRequest) -> Result<(), String> {
-        let enable_feeds = !req.feeds.is_empty();
+        let enable_feeds = req.feeds.iter().any(|f| f.mode == FeedMode::Block);
         let mut table_recreated = false;
         let apply_res = if req.full_init {
             req.nft
@@ -629,17 +672,15 @@ impl NftWriterState {
 
         apply_res?;
         self.nft = req.nft;
-        self.global_ignores = req.ignores;
+        self.base_global_ignores = req.ignores.clone();
+        self.effective_ignores = req.ignores;
         self.ignore_interfaces = req.ignore_interfaces;
         self.enable_feeds = enable_feeds;
         let mut new_feed_manager =
             FeedManager::new(req.feeds, Arc::clone(&self.feed_dirty), req.log_format);
         new_feed_manager.carry_over_serials(&self.feed_manager);
         self.feed_manager = new_feed_manager;
-        if !self.enable_feeds {
-            self.last_feeds.0.clear();
-            self.last_feeds.1.clear();
-        }
+        self.last_feeds = FeedSnapshot::default();
         self.ban_set_policy = req.ban_set_policy;
         self.log_format = req.log_format;
         let socket_changed = self.signal_emitter.as_ref().map(SignalEmitter::target_path)
@@ -672,8 +713,8 @@ impl NftWriterState {
             ts_unix,
             table: self.nft.table_name().to_string(),
             active_bans: self.active_bans.len(),
-            feed_v4_cidrs: self.last_feeds.0.len(),
-            feed_v6_cidrs: self.last_feeds.1.len(),
+            feed_v4_cidrs: self.last_feeds.block_v4.len(),
+            feed_v6_cidrs: self.last_feeds.block_v6.len(),
             jails_count: self.jails.len(),
             feeds_count: self.feed_manager.len(),
         });
@@ -710,7 +751,7 @@ impl NftWriterState {
 
         let mut promoted_parents: HashMap<IpKey, PendingWriterBan> = HashMap::new();
         for (parent, indices) in pending_by_parent {
-            if parent.is_unbannable_special() || self.global_ignores.contains_key(parent) {
+            if parent.is_unbannable_special() || self.effective_ignores.contains_key(parent) {
                 continue;
             }
             let (thresh, existing_children) = match parent {
@@ -839,6 +880,9 @@ impl NftWriterState {
         let mut latest_now: Option<Instant> = None;
         for trig in triggers {
             latest_now = Some(latest_now.map_or(trig.now, |prev| prev.max(trig.now)));
+            if self.effective_ignores.contains_key(trig.key) {
+                continue;
+            }
             let Some(jail) = self.jails.get(trig.jail_idx) else {
                 continue;
             };
@@ -966,7 +1010,7 @@ impl NftWriterState {
             ),
         }
         match self.nft.init_with_options(
-            &self.global_ignores,
+            &self.effective_ignores,
             &self.ignore_interfaces,
             self.enable_feeds,
         ) {
@@ -974,11 +1018,12 @@ impl NftWriterState {
                 self.active_bans.clear();
                 self.nft_evictions.clear();
                 if self.enable_feeds
-                    && (!self.last_feeds.0.is_empty() || !self.last_feeds.1.is_empty())
+                    && (!self.last_feeds.block_v4.is_empty()
+                        || !self.last_feeds.block_v6.is_empty())
                 {
                     let _ = self
                         .nft
-                        .refresh_feeds(&self.last_feeds.0, &self.last_feeds.1);
+                        .refresh_feeds(&self.last_feeds.block_v4, &self.last_feeds.block_v6);
                 }
                 match self.log_format {
                     LogFormat::Text => eprintln!(
@@ -1621,5 +1666,79 @@ fail_regexes = ['from <HOST>$']
             }
             other => panic!("expected StatusSnapshot IPC event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn allowlist_feed_blocks_bans_and_prefix_coalescing_over_allowed_cidrs() {
+        let dir = tempfile::tempdir().unwrap();
+        let allow_path = dir.path().join("cloudflare.list");
+        std::fs::write(&allow_path, "198.51.100.10/32\n2001:db8:cafe:1234::/64\n").unwrap();
+
+        let t0 = Instant::now();
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+[global]
+ban_time = "60s"
+coalesce_v4_24_threshold = 2
+coalesce_v6_48_threshold = 2
+
+[jails.sshd]
+log_path = "/tmp/sshd.log"
+fail_regexes = ['from <HOST>$']
+
+[feeds.cloudflare]
+mode = "allow"
+path = "{}"
+"#,
+            allow_path.display()
+        ))
+        .unwrap();
+        assert!(!cfg.has_block_feeds());
+        let rt = compile_jails_and_sources(&cfg).unwrap();
+        let mut writer = NftWriterState::new(
+            NftWriterConfig {
+                nft: NftClient::new("/usr/sbin/nft", "spritz", true).unwrap(),
+                global_ignores: cfg.global_ignores.clone(),
+                ignore_interfaces: Vec::new(),
+                feeds: cfg.feeds.clone(),
+                ban_set_policy: cfg.ban_set_policy,
+                log_format: LogFormat::Text,
+                signal_socket: None,
+                jail_specs: rt.writer_jails,
+            },
+            Arc::new(AtomicBool::new(false)),
+            t0,
+        );
+        writer.reload_and_apply_feeds(true);
+
+        // Directly allowlisted IP is never banned; sibling IPs in the same /24 are banned
+        // individually WITHOUT coalescing into 198.51.100.0/24 (which would overlap .10!).
+        let allowed = IpKey::V4("198.51.100.10".parse().unwrap());
+        let peer1 = IpKey::V4("198.51.100.11".parse().unwrap());
+        let peer2 = IpKey::V4("198.51.100.12".parse().unwrap());
+        writer.apply_ban_triggers(&[
+            BanTrigger {
+                key: allowed,
+                jail_idx: 0,
+                now: t0,
+            },
+            BanTrigger {
+                key: peer1,
+                jail_idx: 0,
+                now: t0,
+            },
+            BanTrigger {
+                key: peer2,
+                jail_idx: 0,
+                now: t0,
+            },
+        ]);
+        assert!(!writer.active_bans.bans.contains_key(&allowed));
+        assert!(writer.active_bans.bans.contains_key(&peer1));
+        assert!(writer.active_bans.bans.contains_key(&peer2));
+        assert!(!writer
+            .active_bans
+            .bans
+            .contains_key(&IpKey::from_v4_prefix24("198.51.100.0".parse().unwrap())));
     }
 }

@@ -1019,6 +1019,7 @@ pub struct JournaldSourceSpec {
     pub journalctl_bin: PathBuf,
     pub units: Vec<String>,
     pub syslog_identifier: Option<String>,
+    pub matches: Vec<String>,
     pub log_format: LogFormat,
 }
 
@@ -1038,7 +1039,11 @@ pub fn spawn_journald_tailer(
         .expect("failed to spawn journald tailer thread")
 }
 
-pub fn build_journalctl_args(units: &[String], syslog_identifier: Option<&str>) -> Vec<String> {
+pub fn build_journalctl_args(
+    units: &[String],
+    syslog_identifier: Option<&str>,
+    matches: &[String],
+) -> Vec<String> {
     let mut args = vec![
         "--follow".to_string(),
         "--lines=0".to_string(),
@@ -1050,15 +1055,31 @@ pub fn build_journalctl_args(units: &[String], syslog_identifier: Option<&str>) 
     if let Some(ident) = syslog_identifier {
         args.push(format!("--identifier={ident}"));
     }
+    for m in matches {
+        args.push(m.clone());
+    }
     args
 }
 
-fn format_journal_desc(units: &[String], syslog_identifier: Option<&str>) -> String {
-    match (units.is_empty(), syslog_identifier) {
-        (false, Some(ident)) => format!("units=[{}] identifier={ident}", units.join(",")),
-        (false, None) => format!("units=[{}]", units.join(",")),
-        (true, Some(ident)) => format!("identifier={ident}"),
-        (true, None) => "journald".to_string(),
+fn format_journal_desc(
+    units: &[String],
+    syslog_identifier: Option<&str>,
+    matches: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    if !units.is_empty() {
+        parts.push(format!("units=[{}]", units.join(",")));
+    }
+    if let Some(ident) = syslog_identifier {
+        parts.push(format!("identifier={ident}"));
+    }
+    if !matches.is_empty() {
+        parts.push(format!("matches=[{}]", matches.join(",")));
+    }
+    if parts.is_empty() {
+        "journald".to_string()
+    } else {
+        parts.join(" ")
     }
 }
 
@@ -1073,11 +1094,12 @@ fn run_journald_tailer(
     let journalctl_bin = spec.journalctl_bin.as_path();
     let units = spec.units.as_slice();
     let syslog_identifier = spec.syslog_identifier.as_deref();
+    let matches = spec.matches.as_slice();
     let log_format = spec.log_format;
 
     let mut backoff = Duration::from_secs(1);
-    let args = build_journalctl_args(units, syslog_identifier);
-    let desc = format_journal_desc(units, syslog_identifier);
+    let args = build_journalctl_args(units, syslog_identifier, matches);
+    let desc = format_journal_desc(units, syslog_identifier, matches);
 
     while !shutdown.load(Ordering::Relaxed) {
         emit_log(
@@ -1094,6 +1116,7 @@ fn run_journald_tailer(
                 json!({
                     "units": units,
                     "syslog_identifier": syslog_identifier,
+                    "matches": matches,
                     "journalctl_bin": journalctl_bin.display().to_string(),
                 })
             },
@@ -1149,6 +1172,7 @@ fn run_journald_tailer(
                         json!({
                             "units": units,
                             "syslog_identifier": syslog_identifier,
+                            "matches": matches,
                             "status": format!("{status:?}"),
                             "retry_secs": backoff.as_secs(),
                         })
@@ -1171,6 +1195,7 @@ fn run_journald_tailer(
                         json!({
                             "units": units,
                             "syslog_identifier": syslog_identifier,
+                            "matches": matches,
                             "journalctl_bin": journalctl_bin.display().to_string(),
                             "error": e.to_string(),
                             "retry_secs": backoff.as_secs(),
@@ -1424,8 +1449,11 @@ mod tests {
 
     #[test]
     fn journalctl_args_and_bounded_stream_cap_giant_lines() {
-        let args =
-            build_journalctl_args(&["ssh.service".into(), "sshd.service".into()], Some("sshd"));
+        let args = build_journalctl_args(
+            &["ssh.service".into(), "sshd.service".into()],
+            Some("sshd"),
+            &["CONTAINER_NAME=web".into()],
+        );
         assert_eq!(
             args,
             vec![
@@ -1435,6 +1463,7 @@ mod tests {
                 "--unit=ssh.service",
                 "--unit=sshd.service",
                 "--identifier=sshd",
+                "CONTAINER_NAME=web",
             ]
         );
 

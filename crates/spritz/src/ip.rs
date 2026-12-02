@@ -497,6 +497,19 @@ impl IgnoreList {
         self.v6.extend_from_slice(&other.v6);
         self.normalize();
     }
+
+    /// Return a new `IgnoreList` combining `self` with additional CIDR prefixes (e.g. from
+    /// `mode = "allow"` threat feeds) while keeping `self` immutable.
+    pub fn with_extra_cidrs(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> Self {
+        if v4.is_empty() && v6.is_empty() {
+            return self.clone();
+        }
+        let mut combined = self.clone();
+        combined.v4.extend_from_slice(v4);
+        combined.v6.extend_from_slice(v6);
+        combined.normalize();
+        combined
+    }
 }
 
 #[cfg(test)]

@@ -36,7 +36,7 @@ pub(super) fn prepare_reload(
     let new_nft =
         NftClient::new(&new_cfg.nft_bin, &new_cfg.nft_table, dry_run)?.with_log_format(log_format);
     let full_init = new_cfg.ignore_interfaces != current_cfg.ignore_interfaces
-        || new_cfg.feeds.is_empty() != current_cfg.feeds.is_empty();
+        || new_cfg.has_block_feeds() != current_cfg.has_block_feeds();
     Ok(ReloadPlan {
         config: new_cfg,
         nft: new_nft,
