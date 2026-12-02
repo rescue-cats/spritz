@@ -9,6 +9,13 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-02
+
+Patch release fixing `aarch64-unknown-linux-musl` cross-compilation of `spritz-cloud` in `Dockerfile`.
+
+### Fixed
+- Installed `libc6-dev-arm64-cross` and enabled `set -eu` in the `cross-builder` stage of `Dockerfile` so `aarch64-unknown-linux-musl` static musl builds of `spritz` and `spritz-cloud` compile cleanly and fail fast on build errors.
+
 ## [2.1.0] - 2026-12-02
 
 Feature release introducing privilege-separated threat & allowlist feeds via the zero-capability `spritz-cloud` companion (`CapEff=0`, Ed25519 verification, strict HTTPS/SSRF guardrails), local `AF_UNIX` ban-signal IPC, opt-in alert webhooks and batched HTTPS upstream reporting, zero-port `spritz-cloud` observability (`status`, JSON, Prometheus textfile), 16 curated embedded jails (`spritz init` / `spritz jail`), container `journald_matches`, RPM/DNF signed repo & multi-arch GHCR packaging, and an expanded 22-vector live security gate.
@@ -187,7 +194,8 @@ First production-ready general availability release of `spritz`, establishing th
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/rescue-cats/spritz/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/rescue-cats/spritz/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/rescue-cats/spritz/compare/v1.0.0...v1.0.1
