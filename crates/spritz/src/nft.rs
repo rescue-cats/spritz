@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as FmtWrite};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -193,16 +193,8 @@ impl NftClient {
         self
     }
 
-    pub fn set_log_format(&mut self, log_format: LogFormat) {
-        self.log_format = log_format;
-    }
-
     pub fn table_name(&self) -> &str {
         &self.table_name
-    }
-
-    pub fn nft_bin(&self) -> &Path {
-        &self.nft_bin
     }
 
     /// Build the idempotent initialization script (without interface ignore rules).
@@ -600,14 +592,6 @@ impl NftClient {
         )
     }
 
-    pub fn init_with_interfaces(
-        &self,
-        ignores: &IgnoreList,
-        ignore_interfaces: &[String],
-    ) -> Result<(), NftError> {
-        self.init_with_options(ignores, ignore_interfaces, false)
-    }
-
     pub fn init_with_options(
         &self,
         ignores: &IgnoreList,
@@ -846,172 +830,142 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
         .and_then(|v| v.as_array())
         .ok_or_else(|| "unexpected nft JSON: missing 'nftables' array".to_string())?;
 
-    let mut ignore_v4 = Vec::new();
-    let mut ignore_v6 = Vec::new();
-    let mut bans = Vec::new();
-    let mut total_dropped_packets_v4 = 0u64;
-    let mut total_dropped_bytes_v4 = 0u64;
-    let mut total_dropped_packets_v6 = 0u64;
-    let mut total_dropped_bytes_v6 = 0u64;
-    let mut feed_v4_count = 0usize;
-    let mut feed_v6_count = 0usize;
-    let mut feed_dropped_packets_v4 = 0u64;
-    let mut feed_dropped_bytes_v4 = 0u64;
-    let mut feed_dropped_packets_v6 = 0u64;
-    let mut feed_dropped_bytes_v6 = 0u64;
+    let mut status = TableStatus {
+        table: table_name.to_string(),
+        exists: true,
+        ignore_v4: Vec::new(),
+        ignore_v6: Vec::new(),
+        bans: Vec::new(),
+        total_dropped_packets_v4: 0,
+        total_dropped_bytes_v4: 0,
+        total_dropped_packets_v6: 0,
+        total_dropped_bytes_v6: 0,
+        feed_v4_count: 0,
+        feed_v6_count: 0,
+        feed_dropped_packets_v4: 0,
+        feed_dropped_bytes_v4: 0,
+        feed_dropped_packets_v6: 0,
+        feed_dropped_bytes_v6: 0,
+    };
 
     for item in items {
         if let Some(rule_obj) = item.get("rule") {
-            if rule_obj.get("chain").and_then(|v| v.as_str()) == Some(CHAIN_PREROUTING) {
-                if let Some(exprs) = rule_obj.get("expr").and_then(|v| v.as_array()) {
-                    let mut target_set: Option<&str> = None;
-                    let mut rule_packets = 0u64;
-                    let mut rule_bytes = 0u64;
-                    for expr in exprs {
-                        if let Some(m) = expr.get("match") {
-                            if let Some(right) = m.get("right").and_then(|v| v.as_str()) {
-                                if right == format!("@{SET_BANNED_V4}")
-                                    || right == format!("@{SET_BANNED_V4_24}")
-                                {
-                                    target_set = Some(SET_BANNED_V4);
-                                } else if right == format!("@{SET_BANNED_V6}")
-                                    || right == format!("@{SET_BANNED_V6_48}")
-                                {
-                                    target_set = Some(SET_BANNED_V6);
-                                } else if right == format!("@{SET_FEED_V4}") {
-                                    target_set = Some(SET_FEED_V4);
-                                } else if right == format!("@{SET_FEED_V6}") {
-                                    target_set = Some(SET_FEED_V6);
-                                }
-                            }
-                        } else if let Some(c) = expr.get("counter") {
-                            rule_packets = json_number_as_u64(c.get("packets")).unwrap_or(0);
-                            rule_bytes = json_number_as_u64(c.get("bytes")).unwrap_or(0);
-                        }
-                    }
-                    match target_set {
-                        Some(SET_BANNED_V4) => {
-                            total_dropped_packets_v4 =
-                                total_dropped_packets_v4.saturating_add(rule_packets);
-                            total_dropped_bytes_v4 =
-                                total_dropped_bytes_v4.saturating_add(rule_bytes);
-                        }
-                        Some(SET_BANNED_V6) => {
-                            total_dropped_packets_v6 =
-                                total_dropped_packets_v6.saturating_add(rule_packets);
-                            total_dropped_bytes_v6 =
-                                total_dropped_bytes_v6.saturating_add(rule_bytes);
-                        }
-                        Some(SET_FEED_V4) => {
-                            feed_dropped_packets_v4 =
-                                feed_dropped_packets_v4.saturating_add(rule_packets);
-                            feed_dropped_bytes_v4 =
-                                feed_dropped_bytes_v4.saturating_add(rule_bytes);
-                        }
-                        Some(SET_FEED_V6) => {
-                            feed_dropped_packets_v6 =
-                                feed_dropped_packets_v6.saturating_add(rule_packets);
-                            feed_dropped_bytes_v6 =
-                                feed_dropped_bytes_v6.saturating_add(rule_bytes);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            continue;
-        }
-
-        let Some(set_obj) = item.get("set") else {
-            continue;
-        };
-        let Some(name) = set_obj.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(elems) = set_obj.get("elem").and_then(|v| v.as_array()) else {
-            continue;
-        };
-
-        match name {
-            SET_IGNORE_V4 => {
-                for e in elems {
-                    if let Some(s) = format_ignore_elem(e) {
-                        ignore_v4.push(s);
-                    }
-                }
-            }
-            SET_IGNORE_V6 => {
-                for e in elems {
-                    if let Some(s) = format_ignore_elem(e) {
-                        ignore_v6.push(s);
-                    }
-                }
-            }
-            SET_FEED_V4 => {
-                feed_v4_count = elems.len();
-            }
-            SET_FEED_V6 => {
-                feed_v6_count = elems.len();
-            }
-            SET_BANNED_V4 => {
-                for e in elems {
-                    if let Some(entry) = parse_ban_elem(e, "ipv4") {
-                        bans.push(entry);
-                    }
-                }
-            }
-            SET_BANNED_V4_24 => {
-                for e in elems {
-                    if let Some(mut entry) = parse_ban_elem(e, "ipv4") {
-                        if !entry.ip.contains('/') {
-                            entry.ip.push_str("/24");
-                        }
-                        bans.push(entry);
-                    }
-                }
-            }
-            SET_BANNED_V6 => {
-                for e in elems {
-                    if let Some(mut entry) = parse_ban_elem(e, "ipv6") {
-                        if !entry.ip.contains('/') {
-                            entry.ip.push_str("/64");
-                        }
-                        bans.push(entry);
-                    }
-                }
-            }
-            SET_BANNED_V6_48 => {
-                for e in elems {
-                    if let Some(mut entry) = parse_ban_elem(e, "ipv6") {
-                        if !entry.ip.contains('/') {
-                            entry.ip.push_str("/48");
-                        }
-                        bans.push(entry);
-                    }
-                }
-            }
-            _ => {}
+            accumulate_prerouting_rule_drops(rule_obj, &mut status);
+        } else if let Some(set_obj) = item.get("set") {
+            accumulate_set_elements(set_obj, &mut status);
         }
     }
 
-    bans.sort_by(|a, b| a.ip.cmp(&b.ip));
+    status.bans.sort_by(|a, b| a.ip.cmp(&b.ip));
+    Ok(status)
+}
 
-    Ok(TableStatus {
-        table: table_name.to_string(),
-        exists: true,
-        ignore_v4,
-        ignore_v6,
-        bans,
-        total_dropped_packets_v4,
-        total_dropped_bytes_v4,
-        total_dropped_packets_v6,
-        total_dropped_bytes_v6,
-        feed_v4_count,
-        feed_v6_count,
-        feed_dropped_packets_v4,
-        feed_dropped_bytes_v4,
-        feed_dropped_packets_v6,
-        feed_dropped_bytes_v6,
-    })
+fn match_drop_target_set(right: &str) -> Option<&'static str> {
+    let set_name = right.strip_prefix('@')?;
+    match set_name {
+        SET_BANNED_V4 | SET_BANNED_V4_24 => Some(SET_BANNED_V4),
+        SET_BANNED_V6 | SET_BANNED_V6_48 => Some(SET_BANNED_V6),
+        SET_FEED_V4 => Some(SET_FEED_V4),
+        SET_FEED_V6 => Some(SET_FEED_V6),
+        _ => None,
+    }
+}
+
+fn accumulate_prerouting_rule_drops(rule_obj: &Value, status: &mut TableStatus) {
+    if rule_obj.get("chain").and_then(Value::as_str) != Some(CHAIN_PREROUTING) {
+        return;
+    }
+    let Some(exprs) = rule_obj.get("expr").and_then(Value::as_array) else {
+        return;
+    };
+
+    let mut target_set: Option<&str> = None;
+    let mut rule_packets = 0u64;
+    let mut rule_bytes = 0u64;
+
+    for expr in exprs {
+        if let Some(right) = expr
+            .get("match")
+            .and_then(|m| m.get("right"))
+            .and_then(Value::as_str)
+        {
+            if let Some(target) = match_drop_target_set(right) {
+                target_set = Some(target);
+            }
+        } else if let Some(c) = expr.get("counter") {
+            rule_packets = json_number_as_u64(c.get("packets")).unwrap_or(0);
+            rule_bytes = json_number_as_u64(c.get("bytes")).unwrap_or(0);
+        }
+    }
+
+    match target_set {
+        Some(SET_BANNED_V4) => {
+            status.total_dropped_packets_v4 =
+                status.total_dropped_packets_v4.saturating_add(rule_packets);
+            status.total_dropped_bytes_v4 =
+                status.total_dropped_bytes_v4.saturating_add(rule_bytes);
+        }
+        Some(SET_BANNED_V6) => {
+            status.total_dropped_packets_v6 =
+                status.total_dropped_packets_v6.saturating_add(rule_packets);
+            status.total_dropped_bytes_v6 =
+                status.total_dropped_bytes_v6.saturating_add(rule_bytes);
+        }
+        Some(SET_FEED_V4) => {
+            status.feed_dropped_packets_v4 =
+                status.feed_dropped_packets_v4.saturating_add(rule_packets);
+            status.feed_dropped_bytes_v4 = status.feed_dropped_bytes_v4.saturating_add(rule_bytes);
+        }
+        Some(SET_FEED_V6) => {
+            status.feed_dropped_packets_v6 =
+                status.feed_dropped_packets_v6.saturating_add(rule_packets);
+            status.feed_dropped_bytes_v6 = status.feed_dropped_bytes_v6.saturating_add(rule_bytes);
+        }
+        _ => {}
+    }
+}
+
+fn push_ban_elems(
+    elems: &[Value],
+    family: &str,
+    cidr_suffix: Option<&str>,
+    out: &mut Vec<BanEntry>,
+) {
+    for e in elems {
+        if let Some(mut entry) = parse_ban_elem(e, family) {
+            if let Some(suffix) = cidr_suffix {
+                if !entry.ip.contains('/') {
+                    entry.ip.push_str(suffix);
+                }
+            }
+            out.push(entry);
+        }
+    }
+}
+
+fn accumulate_set_elements(set_obj: &Value, status: &mut TableStatus) {
+    let Some(name) = set_obj.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(elems) = set_obj.get("elem").and_then(Value::as_array) else {
+        return;
+    };
+
+    match name {
+        SET_IGNORE_V4 => status
+            .ignore_v4
+            .extend(elems.iter().filter_map(format_ignore_elem)),
+        SET_IGNORE_V6 => status
+            .ignore_v6
+            .extend(elems.iter().filter_map(format_ignore_elem)),
+        SET_FEED_V4 => status.feed_v4_count = elems.len(),
+        SET_FEED_V6 => status.feed_v6_count = elems.len(),
+        SET_BANNED_V4 => push_ban_elems(elems, "ipv4", None, &mut status.bans),
+        SET_BANNED_V4_24 => push_ban_elems(elems, "ipv4", Some("/24"), &mut status.bans),
+        SET_BANNED_V6 => push_ban_elems(elems, "ipv6", Some("/64"), &mut status.bans),
+        SET_BANNED_V6_48 => push_ban_elems(elems, "ipv6", Some("/48"), &mut status.bans),
+        _ => {}
+    }
 }
 
 /// Format a `TableStatus` snapshot in Prometheus text exposition format (version 0.0.4).

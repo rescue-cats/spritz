@@ -1,12 +1,14 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use spritz_proto::feed::{parse_feed_str, signature_path_for, verify_feed_signature};
+use spritz_proto::feed::{
+    parse_feed_str, read_verified_serial, signature_path_for, verify_feed_signature,
+};
+use spritz_proto::util::{is_blocked_ssrf_ip, read_regular_file_bounded};
 use ureq::config::Config as UreqConfig;
 use ureq::http::Uri;
 use ureq::tls::{parse_pem, Certificate, PemItem, RootCerts, TlsConfig};
@@ -24,6 +26,17 @@ pub struct FeedHttpCache {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub last_serial: Option<u64>,
+}
+
+impl FeedHttpCache {
+    /// Seed `last_serial` from any already-verified signed feed on disk so restarts and one-shot
+    /// `spritz-cloud sync` invocations never regress monotonic anti-rollback protection.
+    pub fn seeded_from_disk(feed: &FeedSourceConfig) -> Self {
+        Self {
+            last_serial: read_verified_serial(&feed.output_path, &feed.policy),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,48 +103,8 @@ impl Resolver for SafeResolver {
     }
 }
 
-fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ssrf_v4(v4, allow_loopback),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_ssrf_v4(mapped, allow_loopback);
-            }
-            let octets = v6.octets();
-            if v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            if v6.is_loopback() {
-                return !allow_loopback;
-            }
-            // Link-local fe80::/10
-            octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
-        }
-    }
-}
-
-fn is_blocked_ssrf_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
-    let o = v4.octets();
-    // 0.0.0.0/8 (unspecified / "this" network)
-    if o[0] == 0 {
-        return true;
-    }
-    // 127.0.0.0/8 (loopback)
-    if o[0] == 127 {
-        return !allow_loopback;
-    }
-    // 169.254.0.0/16 (link-local / cloud metadata IMDS)
-    if o[0] == 169 && o[1] == 254 {
-        return true;
-    }
-    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved / broadcast)
-    o[0] >= 224
-}
-
 fn load_ca_certs_pem(path: &Path) -> Result<Vec<Certificate<'static>>, String> {
-    let file = fs::File::open(path)
-        .map_err(|e| format!("failed to open ca_cert '{}': {e}", path.display()))?;
-    let pem_bytes = read_bounded(file, MAX_CA_CERT_BYTES)
+    let (pem_bytes, _) = read_regular_file_bounded(path, MAX_CA_CERT_BYTES)
         .map_err(|e| format!("failed to read ca_cert '{}': {e}", path.display()))?;
     let mut certs = Vec::new();
     for item in parse_pem(&pem_bytes) {
@@ -369,7 +342,7 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
+    use std::net::{IpAddr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
@@ -544,10 +517,10 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
         // 1: GET /feed.list with If-None-Match (304) -> 1 request
         // 2: GET /feed.list (200, 0.0.0.0/0) + GET /feed.list.sig (200, serial=11) -> 2 requests
         // 3: GET /feed.list (200) + GET /feed.list.sig (200, feed=other-feed, serial=12) -> 2 requests
-        // 4: GET /feed.list (200) + GET /feed.list.sig (200, serial=9 rollback) -> 2 requests
+        // 4: GET /feed.list (200) + GET /feed.list.sig (200, serial=9 rollback) x2 -> 4 requests
         // 5: GET /feed.list (302 -> http://127.0.0.1/downgraded.list) -> 1 request
         let srv = thread::spawn(move || {
-            for stream in listener.incoming().take(10) {
+            for stream in listener.incoming().take(12) {
                 let mut tcp = stream.unwrap();
                 let mut conn = rustls::ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
                 let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
@@ -687,6 +660,12 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
         let err = sync_feed(&agent, &feed, &mut cache).unwrap_err();
         assert!(err.contains("rollback detected"), "got: {err}");
         assert_eq!(cache.last_serial, Some(10));
+
+        // 5b. Simulated restart / one-shot `sync`: fresh cache seeded from disk ALSO rejects serial=9!
+        let mut restarted_cache = FeedHttpCache::seeded_from_disk(&feed);
+        assert_eq!(restarted_cache.last_serial, Some(10));
+        let err = sync_feed(&agent, &feed, &mut restarted_cache).unwrap_err();
+        assert!(err.contains("rollback detected"), "got: {err}");
 
         // 6. HTTPS -> HTTP 302 downgrade redirect is hard-rejected by https_only(true)
         stage.store(5, Ordering::Relaxed);

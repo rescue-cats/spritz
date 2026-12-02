@@ -24,24 +24,25 @@ struct LoadedFeed {
 pub(super) struct FeedManager {
     configs: Vec<FeedConfig>,
     loaded: Vec<LoadedFeed>,
-    dirty: Arc<AtomicBool>,
     _watcher: Option<RecommendedWatcher>,
     last_snapshot: (Vec<Ipv4Net>, Vec<Ipv6Net>),
 }
 
 impl FeedManager {
-    pub(super) fn new(configs: Vec<FeedConfig>, log_format: LogFormat) -> Self {
+    pub(super) fn new(
+        configs: Vec<FeedConfig>,
+        dirty: Arc<AtomicBool>,
+        log_format: LogFormat,
+    ) -> Self {
         let count = configs.len();
-        let dirty = Arc::new(AtomicBool::new(false));
         let watcher = if configs.is_empty() {
             None
         } else {
-            build_feed_watcher(&configs, Arc::clone(&dirty), log_format)
+            build_feed_watcher(&configs, dirty, log_format)
         };
         Self {
             configs,
             loaded: (0..count).map(|_| LoadedFeed::default()).collect(),
-            dirty,
             _watcher: watcher,
             last_snapshot: (Vec::new(), Vec::new()),
         }
@@ -49,10 +50,6 @@ impl FeedManager {
 
     pub(super) fn is_empty(&self) -> bool {
         self.configs.is_empty()
-    }
-
-    pub(super) fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
     }
 
     /// Preserve monotonic anti-rollback serial watermarks across SIGHUP config reloads
