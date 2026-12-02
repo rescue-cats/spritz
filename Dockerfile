@@ -64,7 +64,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 WORKDIR /src
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu \
+    && apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
     && rm -rf /var/lib/apt/lists/*
 
 COPY rust-toolchain.toml ./
@@ -80,7 +80,8 @@ ARG SPRITZ_VERSION=""
 ENV SPRITZ_VERSION=${SPRITZ_VERSION}
 ARG TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
 
-RUN mkdir -p /out && \
+RUN set -eu; \
+    mkdir -p /out; \
     for target in ${TARGETS}; do \
       echo "==> Building static musl release binaries for ${target}..."; \
       cargo build --workspace --release --locked --target "${target}"; \
