@@ -9,6 +9,7 @@ use spritz_proto::feed::{
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
+use spritz_proto::ipc::{validate_node_id, MAX_SIGNAL_BATCH_EVENTS};
 use spritz_proto::util::{parse_duration_nonzero, read_regular_utf8_file_bounded};
 
 pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
@@ -16,6 +17,8 @@ pub const DEFAULT_FEEDS_DIR: &str = "/var/lib/spritz/feeds";
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 3600;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_WEBHOOK_MAX_PER_MINUTE: u32 = 30;
+pub const DEFAULT_UPSTREAM_FLUSH_SECS: u64 = 30;
+pub const DEFAULT_UPSTREAM_MAX_BATCH: usize = 50;
 const MAX_WEBHOOK_PER_MINUTE: u32 = 600;
 const MAX_CLOUD_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
@@ -52,6 +55,24 @@ struct RawCloudConfig {
     feeds: BTreeMap<String, RawFeedSource>,
     #[serde(default)]
     webhooks: BTreeMap<String, RawWebhook>,
+    upstream: Option<RawUpstream>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUpstream {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    url: String,
+    node_id: Option<String>,
+    bearer_token: Option<String>,
+    #[serde(default)]
+    events: Vec<WebhookEventKind>,
+    #[serde(default)]
+    jails: Vec<String>,
+    min_strike: Option<u32>,
+    flush_interval: Option<String>,
+    max_batch_size: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +101,8 @@ struct RawGlobal {
     ca_cert: Option<PathBuf>,
     log_format: Option<LogFormat>,
     signal_socket: Option<PathBuf>,
+    state_path: Option<PathBuf>,
+    metrics_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,14 +153,29 @@ pub struct WebhookConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct UpstreamConfig {
+    pub url: String,
+    pub node_id: Option<String>,
+    pub bearer_token: Option<String>,
+    pub events: Vec<WebhookEventKind>,
+    pub jails: Vec<String>,
+    pub min_strike: u32,
+    pub flush_interval: Duration,
+    pub max_batch_size: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct CloudConfig {
     pub output_dir: PathBuf,
     pub request_timeout: Duration,
     pub ca_cert: Option<PathBuf>,
     pub log_format: LogFormat,
     pub signal_socket: Option<PathBuf>,
+    pub state_path: Option<PathBuf>,
+    pub metrics_path: Option<PathBuf>,
     pub feeds: Vec<FeedSourceConfig>,
     pub webhooks: Vec<WebhookConfig>,
+    pub upstream: Option<UpstreamConfig>,
 }
 
 impl CloudConfig {
@@ -195,6 +233,24 @@ impl CloudConfig {
             Some(p) => {
                 if p.as_os_str().is_empty() {
                     return Err("global.signal_socket cannot be empty".into());
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let state_path = match parsed.global.state_path {
+            Some(p) => {
+                if p.as_os_str().is_empty() {
+                    return Err("global.state_path cannot be empty".into());
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let metrics_path = match parsed.global.metrics_path {
+            Some(p) => {
+                if p.as_os_str().is_empty() {
+                    return Err("global.metrics_path cannot be empty".into());
                 }
                 Some(p)
             }
@@ -337,14 +393,70 @@ impl CloudConfig {
             );
         }
 
+        let upstream = match parsed.upstream {
+            Some(raw) if raw.enabled => {
+                validate_https_url(&raw.url, "upstream.url")?;
+                if let Some(ref node_id) = raw.node_id {
+                    validate_node_id(node_id).map_err(|e| format!("upstream.node_id: {e}"))?;
+                }
+                if let Some(ref token) = raw.bearer_token {
+                    if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
+                        return Err(
+                            "upstream.bearer_token must be non-empty without control characters"
+                                .into(),
+                        );
+                    }
+                }
+                let events = if raw.events.is_empty() {
+                    vec![WebhookEventKind::Ban]
+                } else {
+                    raw.events
+                };
+                let min_strike = raw.min_strike.unwrap_or(1);
+                if min_strike == 0 {
+                    return Err("upstream.min_strike must be >= 1".into());
+                }
+                let flush_interval = match raw.flush_interval.as_deref() {
+                    Some(s) => parse_duration_nonzero(s, "upstream.flush_interval")?,
+                    None => Duration::from_secs(DEFAULT_UPSTREAM_FLUSH_SECS),
+                };
+                let max_batch_size = raw.max_batch_size.unwrap_or(DEFAULT_UPSTREAM_MAX_BATCH);
+                if !(1..=MAX_SIGNAL_BATCH_EVENTS).contains(&max_batch_size) {
+                    return Err(format!(
+                        "upstream.max_batch_size must be in 1..={MAX_SIGNAL_BATCH_EVENTS}"
+                    ));
+                }
+                if signal_socket.is_none() {
+                    return Err(
+                        "enabled [upstream] requires global.signal_socket to receive IPC events from spritz"
+                            .into(),
+                    );
+                }
+                Some(UpstreamConfig {
+                    url: raw.url,
+                    node_id: raw.node_id,
+                    bearer_token: raw.bearer_token,
+                    events,
+                    jails: raw.jails,
+                    min_strike,
+                    flush_interval,
+                    max_batch_size,
+                })
+            }
+            _ => None,
+        };
+
         Ok(CloudConfig {
             output_dir,
             request_timeout,
             ca_cert,
             log_format,
             signal_socket,
+            state_path,
+            metrics_path,
             feeds,
             webhooks,
+            upstream,
         })
     }
 }
@@ -427,6 +539,91 @@ allow_insecure_http = true
 [feeds.traversal]
 url = "https://example.invalid/drop.txt"
 filename = "../evil.list"
+"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_upstream_and_observability_paths_and_enforces_validation() {
+        let cfg = CloudConfig::from_toml_str(
+            r#"
+[global]
+output_dir = "/tmp/feeds"
+signal_socket = "/run/spritz/signals.sock"
+state_path = "/run/spritz/cloud-status.json"
+metrics_path = "/var/lib/node_exporter/textfile_collector/spritz-cloud.prom"
+
+[upstream]
+enabled = true
+url = "https://hub.example.invalid/v1/signals"
+node_id = "edge-01.prod"
+bearer_token = "tok_live_123"
+events = ["ban", "status"]
+jails = ["sshd"]
+min_strike = 2
+flush_interval = "15s"
+max_batch_size = 100
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.state_path,
+            Some(PathBuf::from("/run/spritz/cloud-status.json"))
+        );
+        assert_eq!(
+            cfg.metrics_path,
+            Some(PathBuf::from(
+                "/var/lib/node_exporter/textfile_collector/spritz-cloud.prom"
+            ))
+        );
+        let up = cfg.upstream.unwrap();
+        assert_eq!(up.url, "https://hub.example.invalid/v1/signals");
+        assert_eq!(up.node_id.as_deref(), Some("edge-01.prod"));
+        assert_eq!(up.flush_interval, Duration::from_secs(15));
+        assert_eq!(up.max_batch_size, 100);
+        assert_eq!(up.min_strike, 2);
+
+        // Upstream requires signal_socket when enabled
+        assert!(CloudConfig::from_toml_str(
+            r#"
+[upstream]
+enabled = true
+url = "https://hub.example.invalid/v1/signals"
+"#
+        )
+        .is_err());
+
+        // Upstream rejects plain HTTP, bad node_id, and over-limit batch size
+        assert!(CloudConfig::from_toml_str(
+            r#"
+[global]
+signal_socket = "/run/spritz/signals.sock"
+[upstream]
+enabled = true
+url = "http://hub.example.invalid/v1/signals"
+"#
+        )
+        .is_err());
+        assert!(CloudConfig::from_toml_str(
+            r#"
+[global]
+signal_socket = "/run/spritz/signals.sock"
+[upstream]
+enabled = true
+url = "https://hub.example.invalid/v1/signals"
+node_id = "../evil"
+"#
+        )
+        .is_err());
+        assert!(CloudConfig::from_toml_str(
+            r#"
+[global]
+signal_socket = "/run/spritz/signals.sock"
+[upstream]
+enabled = true
+url = "https://hub.example.invalid/v1/signals"
+max_batch_size = 5000
 "#
         )
         .is_err());

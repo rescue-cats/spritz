@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ use ureq::Agent;
 
 use crate::config::{LogFormat, WebhookConfig, WebhookEventKind, WebhookFormat};
 use crate::emit_log;
+use crate::metrics::CloudTelemetry;
 
 const WEBHOOK_QUEUE_CAP: usize = 256;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -30,12 +32,17 @@ pub struct WebhookDispatcherHandle {
 }
 
 impl WebhookDispatcherHandle {
-    pub fn spawn(agent: Agent, webhooks: Vec<WebhookConfig>, log_format: LogFormat) -> Self {
+    pub fn spawn(
+        agent: Agent,
+        webhooks: Vec<WebhookConfig>,
+        log_format: LogFormat,
+        telemetry: Arc<CloudTelemetry>,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel::<WebhookCommand>(WEBHOOK_QUEUE_CAP);
         let handle = thread::Builder::new()
             .name("webhook-dispatch".to_string())
             .spawn(move || {
-                run_dispatcher(rx, agent, webhooks, log_format);
+                run_dispatcher(rx, agent, webhooks, log_format, telemetry);
             })
             .expect("failed to spawn webhook dispatcher thread");
         Self {
@@ -118,6 +125,7 @@ fn run_dispatcher(
     mut agent: Agent,
     initial_webhooks: Vec<WebhookConfig>,
     mut log_format: LogFormat,
+    telemetry: Arc<CloudTelemetry>,
 ) {
     let mut slots: Vec<WebhookSlot> = initial_webhooks.into_iter().map(WebhookSlot::new).collect();
 
@@ -142,6 +150,7 @@ fn run_dispatcher(
                         continue;
                     }
                     if !slot.allow_send(now) {
+                        telemetry.record_webhook_rate_limited(&slot.cfg.name);
                         if slot.dropped_rate_limit == 1
                             || slot.dropped_rate_limit.is_multiple_of(50)
                         {
@@ -168,19 +177,25 @@ fn run_dispatcher(
                         }
                         continue;
                     }
-                    if let Err(e) = send_webhook(&agent, &slot.cfg, &event) {
-                        let name = slot.cfg.name.clone();
-                        emit_log(
-                            log_format,
-                            "error",
-                            "webhook_error",
-                            || {
-                                format!(
-                                    "[spritz-cloud] ERROR webhook '{name}' delivery failed: {e}"
-                                )
-                            },
-                            || json!({ "webhook": name, "error": e }),
-                        );
+                    match send_webhook(&agent, &slot.cfg, &event) {
+                        Ok(()) => {
+                            telemetry.record_webhook_ok(&slot.cfg.name);
+                        }
+                        Err(e) => {
+                            telemetry.record_webhook_error(&slot.cfg.name, &e);
+                            let name = slot.cfg.name.clone();
+                            emit_log(
+                                log_format,
+                                "error",
+                                "webhook_error",
+                                || {
+                                    format!(
+                                        "[spritz-cloud] ERROR webhook '{name}' delivery failed: {e}"
+                                    )
+                                },
+                                || json!({ "webhook": name, "error": e }),
+                            );
+                        }
                     }
                 }
             }
