@@ -1082,15 +1082,34 @@ EOF
 
   # Start real HTTPS feed + webhook receiver server on SELF_IP:18443 + TCP 8088 / UDP 5354 responders
   python3 -u -c "
-import functools, http.server, json, ssl
+import functools, gzip, http.server, json, ssl
 class FeedAndWebhookHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        expected = \"Bearer \" + open(\"/etc/spritz/feed.tok\").read().strip()
+        if self.headers.get(\"Authorization\", \"\") != expected:
+            self.send_response(401)
+            self.end_headers()
+            return
+        super().do_GET()
     def do_POST(self):
         length = int(self.headers.get(\"Content-Length\", \"0\"))
-        raw = self.rfile.read(length).decode(\"utf-8\", errors=\"replace\")
+        raw_bytes = self.rfile.read(length)
+        enc = self.headers.get(\"Content-Encoding\", \"\")
+        if enc == \"gzip\":
+            raw_bytes = gzip.decompress(raw_bytes)
+        raw = raw_bytes.decode(\"utf-8\", errors=\"replace\")
+        ct = self.headers.get(\"Content-Type\", \"\")
         rec = {
             \"path\": self.path,
             \"auth\": self.headers.get(\"Authorization\", \"\"),
-            \"body\": json.loads(raw) if raw else {},
+            \"content_type\": ct,
+            \"content_encoding\": enc,
+            \"idempotency_key\": self.headers.get(\"Idempotency-Key\", \"\"),
+            \"title\": self.headers.get(\"Title\", \"\"),
+            \"priority\": self.headers.get(\"Priority\", \"\"),
+            \"tags\": self.headers.get(\"Tags\", \"\"),
+            \"body\": json.loads(raw) if (raw and \"application/json\" in ct) else {},
+            \"text\": raw if \"text/plain\" in ct else \"\",
         }
         with open(\"/tmp/feed-e2e/webhooks.jsonl\", \"a\") as f:
             f.write(json.dumps(rec) + \"\\n\")
@@ -1129,6 +1148,11 @@ threading.Event().wait()
   chown spritz-cloud:spritz /run/spritz
   chmod 0750 /run/spritz
 
+  echo "e2e-feed-token" > /etc/spritz/feed.tok
+  echo "e2e-upstream-token" > /etc/spritz/upstream.tok
+  chown spritz-cloud:spritz /etc/spritz/feed.tok /etc/spritz/upstream.tok
+  chmod 0600 /etc/spritz/feed.tok /etc/spritz/upstream.tok
+
   cat > /etc/spritz/cloud.toml << EOF
 [global]
 output_dir = "/var/lib/spritz/feeds"
@@ -1142,6 +1166,7 @@ metrics_path = "/run/spritz/spritz-cloud.prom"
 url = "https://${SELF_IP}:18443/signed-drop.list"
 signature_url = "https://${SELF_IP}:18443/signed-drop.list.sig"
 public_key = "${PUBKEY}"
+bearer_token_file = "/etc/spritz/feed.tok"
 interval = "10m"
 
 [webhooks.ops-slack]
@@ -1153,11 +1178,18 @@ min_strike = 1
 max_per_minute = 30
 bearer_token = "e2e-webhook-token"
 
+[webhooks.ops-ntfy]
+enabled = false
+url = "https://${SELF_IP}:18443/ntfy"
+format = "ntfy"
+bearer_token_file = "/etc/spritz/feed.tok"
+
 [upstream]
 enabled = true
 url = "https://${SELF_IP}:18443/upstream"
 node_id = "e2e-edge-01"
-bearer_token = "e2e-upstream-token"
+bearer_token_file = "/etc/spritz/upstream.tok"
+compress = "gzip"
 events = ["ban", "status"]
 flush_interval = "1s"
 max_batch_size = 10
@@ -1452,8 +1484,44 @@ matched_up = [
     if any(ev.get("type") == "ban" and ev.get("target") == "198.51.100.77" for ev in rec.get("body", {}).get("events", []))
 ][0]
 assert matched_up["auth"] == "Bearer e2e-upstream-token", f"missing bearer auth on upstream: {matched_up}"
+assert matched_up["content_encoding"] == "gzip", f"expected gzip content_encoding on upstream: {matched_up}"
+assert len(matched_up.get("idempotency_key", "")) == 32, f"missing 32-hex Idempotency-Key: {matched_up}"
 assert matched_up["body"].get("v") == 1, f"unexpected upstream batch version: {matched_up}"
 assert matched_up["body"].get("node_id") == "e2e-edge-01", f"unexpected upstream node_id: {matched_up}"
+
+# 9c. Verify `spritz-cloud test-webhook` with disabled ntfy webhook + bearer_token_file, and SIGHUP token rotation
+rtw = dexec(
+    "setpriv", "--reuid=spritz-cloud", "--regid=spritz", "--init-groups", "--inh-caps=-all", "--bounding-set=-all",
+    "/usr/local/bin/spritz-cloud", "test-webhook", "-c", "/etc/spritz/cloud.toml", "ops-ntfy",
+)
+assert rtw.returncode == 0 and "format=ntfy" in rtw.stdout, f"test-webhook failed: {rtw.stdout} {rtw.stderr}"
+all_recs = [json.loads(line) for line in dexec("cat", "/tmp/feed-e2e/webhooks.jsonl").stdout.splitlines() if line.strip()]
+ntfy_recs = [rec for rec in all_recs if rec.get("path") == "/ntfy"]
+assert len(ntfy_recs) == 1, f"expected 1 ntfy test webhook, got: {ntfy_recs}"
+assert ntfy_recs[0]["auth"] == "Bearer e2e-feed-token", ntfy_recs[0]
+assert ntfy_recs[0]["title"] == "spritz ban: 198.51.100.1", ntfy_recs[0]
+assert ntfy_recs[0]["priority"] == "default", ntfy_recs[0]
+assert ntfy_recs[0]["tags"] == "shield,rotating_light", ntfy_recs[0]
+assert "198.51.100.1" in ntfy_recs[0]["text"], ntfy_recs[0]
+
+# Rotate /etc/spritz/feed.tok, publish serial=21, and SIGHUP spritz-cloud to verify secret-file reload
+assert dexec("bash", "-c", 'printf "e2e-feed-token-rotated\\n" > /etc/spritz/feed.tok && chown spritz-cloud:spritz /etc/spritz/feed.tok && chmod 0600 /etc/spritz/feed.tok').returncode == 0
+r21 = dexec(
+    "python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "signed-drop", "21", "3600",
+    input_data="198.51.100.0/24\n"
+)
+assert r21.returncode == 0, r21.stderr
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
+deadline = time.monotonic() + 6.0
+while time.monotonic() < deadline:
+    r = dexec("/usr/local/bin/spritz-cloud", "status", "-c", "/etc/spritz/cloud.toml", "--json")
+    if r.returncode == 0 and r.stdout.strip():
+        st21 = json.loads(r.stdout)
+        if st21.get("feeds", {}).get("signed-drop", {}).get("signature_serial") == 21:
+            break
+    time.sleep(0.2)
+else:
+    raise AssertionError(f"SIGHUP rotated bearer_token_file did not sync serial=21: {dexec('cat', '/tmp/feed-e2e/cloud.log').stdout}")
 
 # Wait for periodic telemetry flush (every 2s) and verify `spritz-cloud status` + Prometheus textfile
 deadline = time.monotonic() + 5.0

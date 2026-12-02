@@ -48,7 +48,7 @@ jobs:
         run: ./scripts/test-docker.sh
 
   security-gate:
-    name: Cargo Audit & Live 22-Vector Security Gate
+    name: Cargo Audit & Live 24-Vector Security Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -62,7 +62,7 @@ jobs:
       - name: Audit Cargo dependencies (RustSec)
         run: cargo audit
 
-      - name: Run live 22-vector spritz security gate
+      - name: Run live 24-vector spritz security gate
         run: ./scripts/security-check-docker.sh
 
   test-deb:

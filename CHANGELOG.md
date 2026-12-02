@@ -9,6 +9,12 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+### Added
+- **Secret-file support (`bearer_token_file`) & redirect auth isolation in `spritz-cloud`**: Support `bearer_token_file` (mutually exclusive with inline `bearer_token`, bounded `O_NONBLOCK` + `S_ISREG` read, zero-downtime `SIGHUP` rotation, world-readable warning in `check`, and CRLF/control-char rejection) across `[feeds.*]`, `[webhooks.*]`, and `[upstream]`, and explicitly enforce `RedirectAuthHeaders::Never` so `Authorization: Bearer` tokens never leak across HTTP redirects.
+- **Hub-grade `[upstream]` HTTP semantics (`compress = "gzip"`, `Idempotency-Key`, `Retry-After`, poison-batch dropping)**: Added opt-in `compress = "gzip"` (`Content-Encoding: gzip`, pure-Rust `flate2`), stable per-batch 128-bit `Idempotency-Key` headers preserved across retries and `SIGHUP` token rotation, clamped `Retry-After` handling on `429`/`503` (delta-seconds and RFC 7231 HTTP-date, `1s..=3600s`), and immediate dropping of permanently rejected `400`/`413`/`422` batches with `batches_rejected_total` / `spritz_cloud_upstream_batches_total{outcome="rejected"}` telemetry.
+- **`ntfy` webhook formatter & `spritz-cloud test-webhook <name>`**: Added `format = "ntfy"` (plain-text body with `Title`, `Priority`, and `Tags` headers) and a one-shot `spritz-cloud test-webhook <name>` CLI subcommand for verifying webhook URLs, TLS, and auth before enabling.
+- **Formal wire-protocol spec & 24-vector live security gate**: Added `docs/PROTOCOL.md` specifying `AF_UNIX` IPC v1, `SignalBatch` v1, HTTP retry/idempotency semantics, and Ed25519 `.sig` v1 feeds, and expanded `scripts/security-check-docker.sh` from 22 to **24 vectors** (adding Vector 23 for `bearer_token_file` FIFO/CRLF & cross-origin redirect auth stripping, and Vector 24 for `[upstream]` `Retry-After` capping, `Idempotency-Key` preservation, `400` poison-batch drop, and gzip delivery).
+
 ### Fixed
 - Suppressed redundant child `/64` and `/32` kernel ban insertions while an enclosing `/48` or `/24` prefix ban is already active, preventing ongoing IPv6/IPv4 rotation floods from re-populating child sets after promotion.
 
