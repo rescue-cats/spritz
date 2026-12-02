@@ -311,6 +311,10 @@ order = [
     ("fifo_and_device_tailer_isolation", "11. Non-Regular Log File (FIFO & `/dev/zero`) Isolation"),
     ("truncation_spoofing_and_oversized_evasion", "12. Truncation-`$` Spoofing & >4 KiB Web-Scanner Evasion"),
     ("postfix_sasl_log_injection", "13. Postfix `non-SMTP command` Log-Injection IP Spoofing"),
+    ("sshd_disconnect_and_kex_spoofing", "14. OpenSSH `SSH2_MSG_DISCONNECT` & `KEXINIT` `[` Spoofing"),
+    ("nginx_auth_referer_spoofing", "15. Nginx Basic Auth Trailing `Referer:` IP Spoofing"),
+    ("ipv6_48_prefix_coalescing", "16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing"),
+    ("kernel_ban_set_flood_cap", "17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)"),
 ]
 
 rb_pass = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")

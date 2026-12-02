@@ -128,6 +128,11 @@ rb_b, f2b_b = rb["attack_burst_200"], f2b["attack_burst_200"]
 rb_f, f2b_f = rb["spoofed_ip_flood_50k"], f2b["spoofed_ip_flood_50k"]
 rb_e, f2b_e = rb["ban_expiration_100"], f2b["ban_expiration_100"]
 rb_o, f2b_o = rb["offline_regex_100k"], f2b["offline_regex_100k"]
+rb_hc, f2b_hc = rb["high_cardinality_2k"], f2b["high_cardinality_2k"]
+rb_v6, f2b_v6 = rb["ipv6_48_flood_256"], f2b["ipv6_48_flood_256"]
+
+def fmt_kib(b: int) -> str:
+    return f"{b / 1024:.1f} KiB"
 
 md = f"""# Benchmark Results: `spritz` vs `fail2ban`
 
@@ -175,6 +180,9 @@ Reproducible head-to-head benchmark comparing **`spritz`** (release build compil
 | **50k Spoofed-IP Flood** | Peak RSS (`VmHWM`) | {fmt_kib_mb(rb_f['memory']['hwm_kib'])} | {fmt_kib_mb(f2b_f['memory']['hwm_kib'])} | {ratio_mem(rb_f['memory']['hwm_kib'], f2b_f['memory']['hwm_kib'])} |
 | **100-Ban Expiration (5s TTL)** | Userspace + child CPU during expiration | {rb_e['expiration_cpu']['total_cpu_ms']:.1f} ms | {f2b_e['expiration_cpu']['total_cpu_ms']:.1f} ms | {ratio_lower_better(rb_e['expiration_cpu']['total_cpu_ms'], f2b_e['expiration_cpu']['total_cpu_ms'])} |
 | **Offline Regex (100k lines)** | `spritz test` vs `fail2ban-regex` (10k matches) | {rb_o['median_secs']:.3f}s ({rb_o['lines_per_sec']:,.0f} lines/s) | {f2b_o['median_secs']:.3f}s ({f2b_o['lines_per_sec']:,.0f} lines/s) | {ratio_higher_better(rb_o['lines_per_sec'], f2b_o['lines_per_sec'])} |
+| **2k High-Cardinality Bans** | Wall time / Total CPU (2,000 live IPv4 bans) | {rb_hc['wall_secs']:.3f}s / {rb_hc['cpu']['total_cpu_ms']:.0f} ms | {f2b_hc['wall_secs']:.3f}s / {f2b_hc['cpu']['total_cpu_ms']:.0f} ms | {ratio_lower_better(rb_hc['wall_secs'], f2b_hc['wall_secs'])} |
+| **2k High-Cardinality Bans** | `nft -j` dump size / CLI `status` latency | {fmt_kib(rb_hc['nft_json_bytes'])} / {rb_hc['cli_status_ms_median']} ms | {fmt_kib(f2b_hc['nft_json_bytes'])} / {f2b_hc['cli_status_ms_median']} ms | {ratio_lower_better(rb_hc['cli_status_ms_median'], f2b_hc['cli_status_ms_median'])} |
+| **IPv6 `/48` Rotation Flood** | Wall time / Kernel IPv6 elements (256 `/64`s) | {rb_v6['wall_secs']:.3f}s / **{rb_v6['kernel_v6_elements']} elem** | {f2b_v6['wall_secs']:.3f}s / {f2b_v6['kernel_v6_elements']} elems | {ratio_lower_better(rb_v6['kernel_v6_elements'], f2b_v6['kernel_v6_elements'])} |
 
 ---
 
@@ -211,6 +219,16 @@ Directly tests `spritz`'s core thesis — offloading ban expiration to the Linux
 ### 7. Offline Regex Engine (`spritz test` vs `fail2ban-regex`, 100k lines / 10k matches)
 - **`spritz test`**: median `{rb_o['median_secs']:.3f}s` (`{rb_o['lines_per_sec']:,.0f} lines/s`, runs: `{rb_o['runs_secs']}`).
 - **`fail2ban-regex`**: median `{f2b_o['median_secs']:.3f}s` (`{f2b_o['lines_per_sec']:,.0f} lines/s`, runs: `{f2b_o['runs_secs']}`).
+
+### 8. High-Cardinality Ban Flood (2,000 live IPv4 bans across distinct `/24`s)
+Measures kernel set insertion, `nft -j` wire/JSON overhead, and `status` latency at 2,000 concurrent bans:
+- **`spritz`**: `{rb_hc['wall_secs']:.3f}s` (`{rb_hc['bans_per_sec']:,.1f} bans/s`), total CPU `{rb_hc['cpu']['total_cpu_ms']:.1f} ms`, peak RSS `{fmt_kib_mb(rb_hc['memory']['hwm_kib'])}`, `nft -j` dump `{fmt_kib(rb_hc['nft_json_bytes'])}` (per-element counters: `{rb_hc['nft_has_elem_counters']}`), CLI `status` median `{rb_hc['cli_status_ms_median']} ms`.
+- **`fail2ban`**: `{f2b_hc['wall_secs']:.3f}s` (`{f2b_hc['bans_per_sec']:,.1f} bans/s`), total CPU `{f2b_hc['cpu']['total_cpu_ms']:.1f} ms`, peak RSS `{fmt_kib_mb(f2b_hc['memory']['hwm_kib'])}`, `nft -j` dump `{fmt_kib(f2b_hc['nft_json_bytes'])}` (per-element counters: `{f2b_hc['nft_has_elem_counters']}`), CLI `status` median `{f2b_hc['cli_status_ms_median']} ms`.
+
+### 9. IPv6 `/48` Prefix-Rotation Flood (256 distinct `/64` prefixes inside one `/48`)
+Tests kernel set cardinality resilience when an attacker rotates across 256 `/64` subnets inside a single `/48` allocation:
+- **`spritz`**: `{rb_v6['wall_secs']:.3f}s`, total CPU `{rb_v6['cpu']['total_cpu_ms']:.1f} ms`, peak RSS `{fmt_kib_mb(rb_v6['memory']['hwm_kib'])}`, **`{rb_v6['kernel_v6_elements']}` kernel IPv6 element(s)** (coalesced into `banned_v6_48`), `nft -j` dump `{fmt_kib(rb_v6['nft_json_bytes'])}`.
+- **`fail2ban`**: `{f2b_v6['wall_secs']:.3f}s`, total CPU `{f2b_v6['cpu']['total_cpu_ms']:.1f} ms`, peak RSS `{fmt_kib_mb(f2b_v6['memory']['hwm_kib'])}`, **`{f2b_v6['kernel_v6_elements']}` kernel IPv6 element(s)**, `nft -j` dump `{fmt_kib(f2b_v6['nft_json_bytes'])}`.
 """
 
 with open(out_md, "w") as f:

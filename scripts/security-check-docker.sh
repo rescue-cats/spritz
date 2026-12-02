@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--out-dir <dir>]"
-      echo "  Runs the live 13-vector security & exploit check suite against spritz only."
+      echo "  Runs the live 17-vector security & exploit check suite against spritz only."
       echo "  Exits non-zero if any security vector is not PROTECTED."
       exit 0
       ;;
@@ -43,7 +43,7 @@ trap cleanup EXIT
 echo "==> [1/4] Building release spritz E2E Docker image..."
 docker build --target e2e --build-arg "SPRITZ_VERSION=${SPRITZ_VERSION:-}" -t "${SPRITZ_E2E_IMAGE}" "${ROOT_DIR}" >/dev/null
 
-echo "==> [2/4] Running in-container live exploit suite (12 vectors) against spritz..."
+echo "==> [2/4] Running in-container live exploit suite (16 vectors) against spritz..."
 docker run --rm --cap-add=NET_ADMIN --entrypoint python3 \
   -v "${BENCH_DIR}/security_compare.py:/security_compare.py:ro" \
   "${SPRITZ_E2E_IMAGE}" /security_compare.py spritz > "${TMP_RB_IN}"
@@ -202,7 +202,7 @@ PY
 
 docker rm -f "${NET_CONTAINER}" >/dev/null 2>&1 || true
 
-echo "==> [4/4] Writing security report and verifying 13/13 vectors are PROTECTED..."
+echo "==> [4/4] Writing security report and verifying 17/17 vectors are PROTECTED..."
 python3 - "${TMP_RB_IN}" "${TMP_RB_NET}" "${OUT_JSON}" "${OUT_MD}" << 'PY'
 import json, platform, subprocess, sys
 from datetime import datetime, timezone
@@ -228,6 +228,10 @@ order = [
     ("fifo_and_device_tailer_isolation", "11. Non-Regular Log File (FIFO & `/dev/zero`) Isolation"),
     ("truncation_spoofing_and_oversized_evasion", "12. Truncation-`$` Spoofing & >4 KiB Web-Scanner Evasion"),
     ("postfix_sasl_log_injection", "13. Postfix `non-SMTP command` Log-Injection IP Spoofing"),
+    ("sshd_disconnect_and_kex_spoofing", "14. OpenSSH `SSH2_MSG_DISCONNECT` & `KEXINIT` `[` Spoofing"),
+    ("nginx_auth_referer_spoofing", "15. Nginx Basic Auth Trailing `Referer:` IP Spoofing"),
+    ("ipv6_48_prefix_coalescing", "16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing"),
+    ("kernel_ban_set_flood_cap", "17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)"),
 ]
 
 passed = sum(1 for k, _ in order if rb["tests"][k]["status"] == "PROTECTED")

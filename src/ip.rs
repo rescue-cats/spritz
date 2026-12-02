@@ -6,12 +6,16 @@ use std::str::FromStr;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 /// Normalized ban target stored in nftables O(1) hash sets:
-/// - IPv4: exact `/32` host address
-/// - IPv6: `/64` network prefix (upper 64 bits only; keeps `size_of::<IpKey>()` at 9 bytes)
+/// - IPv4: exact `/32` host address, or coalesced `/24` network prefix
+/// - IPv6: `/64` network prefix, or coalesced `/48` network prefix
+///
+/// Keeps `size_of::<IpKey>()` at 9 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IpKey {
     V4(Ipv4Addr),
+    V4Prefix24([u8; 3]),
     V6Prefix([u8; 8]),
+    V6Prefix48([u8; 6]),
 }
 
 impl IpKey {
@@ -31,12 +35,42 @@ impl IpKey {
         }
     }
 
+    /// Construct an IPv4 `/24` prefix key from an `Ipv4Addr` (clearing the lowest 8 host bits).
+    pub fn from_v4_prefix24(v4: Ipv4Addr) -> Self {
+        let o = v4.octets();
+        IpKey::V4Prefix24([o[0], o[1], o[2]])
+    }
+
     /// Construct an IPv6 `/64` prefix key from an `Ipv6Addr` (masking off the lower 64 host bits).
     pub fn from_v6_prefix(v6: Ipv6Addr) -> Self {
         IpKey::V6Prefix(v6_prefix_bytes(v6))
     }
 
-    /// Parse an IP address or IPv6 `/64` notation (e.g. `2001:db8:abcd:1234::/64`) into an `IpKey`.
+    /// Construct an IPv6 `/48` prefix key from an `Ipv6Addr` (masking off the lower 80 bits).
+    pub fn from_v6_prefix48(v6: Ipv6Addr) -> Self {
+        IpKey::V6Prefix48(v6_prefix48_bytes(v6))
+    }
+
+    /// Return the enclosing IPv4 `/24` prefix if this key is an individual IPv4 `/32`.
+    #[inline]
+    pub fn parent_v4_24(&self) -> Option<Self> {
+        match *self {
+            IpKey::V4(v4) => Some(Self::from_v4_prefix24(v4)),
+            _ => None,
+        }
+    }
+
+    /// Return the enclosing IPv6 `/48` prefix if this key is an IPv6 `/64`.
+    #[inline]
+    pub fn parent_v6_48(&self) -> Option<Self> {
+        match *self {
+            IpKey::V6Prefix(p) => Some(IpKey::V6Prefix48([p[0], p[1], p[2], p[3], p[4], p[5]])),
+            _ => None,
+        }
+    }
+
+    /// Parse an IP address or supported CIDR (`IPv4 /32` or `/24`, `IPv6 /48` or `/64..=/128`)
+    /// into an `IpKey`.
     pub fn parse_user_input(s: &str) -> Result<Self, String> {
         let trimmed = s.trim().trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = IpAddr::from_str(trimmed) {
@@ -45,11 +79,28 @@ impl IpKey {
         if let Ok(net) = IpNet::from_str(trimmed) {
             return match net {
                 IpNet::V4(v4) if v4.prefix_len() == 32 => Ok(IpKey::V4(v4.addr())),
-                IpNet::V6(v6) if v6.prefix_len() >= 64 => {
-                    Ok(Self::from_ip(IpAddr::V6(v6.addr())))
+                IpNet::V4(v4) if v4.prefix_len() == 24 => Ok(Self::from_v4_prefix24(v4.addr())),
+                IpNet::V6(v6) => {
+                    if v6.addr().to_ipv4_mapped().is_some() {
+                        if v6.prefix_len() == 128 {
+                            Ok(Self::from_ip(IpAddr::V6(v6.addr())))
+                        } else {
+                            Err(format!(
+                                "unsupported IPv4-mapped CIDR '{s}': only exact /128 host addresses are supported"
+                            ))
+                        }
+                    } else if v6.prefix_len() == 48 {
+                        Ok(Self::from_v6_prefix48(v6.addr()))
+                    } else if v6.prefix_len() >= 64 {
+                        Ok(Self::from_ip(IpAddr::V6(v6.addr())))
+                    } else {
+                        Err(format!(
+                            "unsupported CIDR '{s}': spritz supports IPv4 /32 or /24 and IPv6 /48 or /64..=/128"
+                        ))
+                    }
                 }
                 _ => Err(format!(
-                    "unsupported CIDR '{s}': spritz uses O(1) host/64 sets (IPv4 /32 or IPv6 /64..=/128)"
+                    "unsupported CIDR '{s}': spritz supports IPv4 /32 or /24 and IPv6 /48 or /64..=/128"
                 )),
             };
         }
@@ -57,12 +108,15 @@ impl IpKey {
     }
 
     /// Returns `true` for non-routable / special-use targets that must NEVER be banned:
-    /// - IPv4: `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`)
-    /// - IPv6: `::/64` (unspecified, loopback `::1`, IPv4-compatible), `fe80::/10`, `ff00::/8`
+    /// - IPv4: `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` (link-local / cloud IMDS),
+    ///   `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`)
+    /// - IPv6: `::/64` (and `::/48`), `fe80::/10`, `ff00::/8`
     pub fn is_unbannable_special(&self) -> bool {
         match *self {
             IpKey::V4(v4) => is_unbannable_v4(v4),
+            IpKey::V4Prefix24(p) => is_unbannable_v4(Ipv4Addr::new(p[0], p[1], p[2], 0)),
             IpKey::V6Prefix(prefix) => is_unbannable_v6_prefix_bytes(prefix),
+            IpKey::V6Prefix48(prefix) => is_unbannable_v6_prefix48_bytes(prefix),
         }
     }
 
@@ -70,26 +124,32 @@ impl IpKey {
     pub fn nft_element(&self) -> String {
         match *self {
             IpKey::V4(v4) => v4.to_string(),
+            IpKey::V4Prefix24(p) => Ipv4Addr::new(p[0], p[1], p[2], 0).to_string(),
             IpKey::V6Prefix(prefix) => v6_prefix_to_addr(prefix).to_string(),
+            IpKey::V6Prefix48(prefix) => v6_prefix48_to_addr(prefix).to_string(),
         }
     }
 
-    /// Human-readable representation (shows `/64` suffix for IPv6 prefixes).
+    /// Human-readable representation (shows CIDR suffix for prefix targets).
     pub fn display_cidr(&self) -> String {
         match *self {
             IpKey::V4(v4) => v4.to_string(),
+            IpKey::V4Prefix24(p) => format!("{}.{}.{}.0/24", p[0], p[1], p[2]),
             IpKey::V6Prefix(prefix) => format!("{}/64", v6_prefix_to_addr(prefix)),
+            IpKey::V6Prefix48(prefix) => format!("{}/48", v6_prefix48_to_addr(prefix)),
         }
     }
 
     pub fn is_v4(&self) -> bool {
-        matches!(self, IpKey::V4(_))
+        matches!(self, IpKey::V4(_) | IpKey::V4Prefix24(_))
     }
 
     pub fn as_ip(&self) -> IpAddr {
         match *self {
             IpKey::V4(v4) => IpAddr::V4(v4),
+            IpKey::V4Prefix24(p) => IpAddr::V4(Ipv4Addr::new(p[0], p[1], p[2], 0)),
             IpKey::V6Prefix(prefix) => IpAddr::V6(v6_prefix_to_addr(prefix)),
+            IpKey::V6Prefix48(prefix) => IpAddr::V6(v6_prefix48_to_addr(prefix)),
         }
     }
 }
@@ -116,8 +176,9 @@ pub fn is_unbannable_special(ip: IpAddr) -> bool {
 fn is_unbannable_v4(v4: Ipv4Addr) -> bool {
     let first = v4.octets()[0];
     // 0.0.0.0/8 (this network / unspecified), 127.0.0.0/8 (loopback),
+    // 169.254.0.0/16 (RFC 3927 link-local, incl. cloud IMDS 169.254.169.254 & VPC DNS),
     // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
-    first == 0 || first == 127 || first >= 224
+    first == 0 || first == 127 || v4.is_link_local() || first >= 224
 }
 
 #[inline]
@@ -125,6 +186,14 @@ fn v6_prefix_bytes(v6: Ipv6Addr) -> [u8; 8] {
     let octets = v6.octets();
     [
         octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6], octets[7],
+    ]
+}
+
+#[inline]
+fn v6_prefix48_bytes(v6: Ipv6Addr) -> [u8; 6] {
+    let octets = v6.octets();
+    [
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5],
     ]
 }
 
@@ -137,6 +206,14 @@ fn v6_prefix_to_addr(prefix: [u8; 8]) -> Ipv6Addr {
 }
 
 #[inline]
+fn v6_prefix48_to_addr(prefix: [u8; 6]) -> Ipv6Addr {
+    Ipv6Addr::from([
+        prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ])
+}
+
+#[inline]
 fn is_unbannable_v6_prefix_bytes(prefix: [u8; 8]) -> bool {
     // ::/64 (unspecified, ::1 loopback, IPv4-compatible)
     let is_zero_64 = prefix == [0u8; 8];
@@ -145,6 +222,14 @@ fn is_unbannable_v6_prefix_bytes(prefix: [u8; 8]) -> bool {
     // ff00::/8 (multicast)
     let is_multicast = prefix[0] == 0xff;
     is_zero_64 || is_link_local || is_multicast
+}
+
+#[inline]
+fn is_unbannable_v6_prefix48_bytes(prefix: [u8; 6]) -> bool {
+    let is_zero_48 = prefix == [0u8; 6];
+    let is_link_local = prefix[0] == 0xfe && (prefix[1] & 0xc0) == 0x80;
+    let is_multicast = prefix[0] == 0xff;
+    is_zero_48 || is_link_local || is_multicast
 }
 
 /// Mask an IPv6 address down to its `/64` network prefix (clearing the lower 64 bits).
@@ -254,8 +339,10 @@ pub struct IgnoreList {
     v4: Vec<Ipv4Net>,
     v6: Vec<Ipv6Net>,
     v4_ranges: Vec<(u32, u32)>,
+    v4_prefix24_ranges: Vec<(u32, u32)>,
     v6_ranges: Vec<(u128, u128)>,
     v6_prefix64_ranges: Vec<(u64, u64)>,
+    v6_prefix48_ranges: Vec<(u64, u64)>,
 }
 
 fn merge_u32_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
@@ -333,6 +420,9 @@ impl IgnoreList {
             list.push_net(IpNet::V4(
                 Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap(),
             ));
+            list.push_net(IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
+            ));
             list.push_net(IpNet::V6(Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).unwrap()));
             list.push_net(IpNet::V6(
                 Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
@@ -388,6 +478,16 @@ impl IgnoreList {
                 .map(|net| (u32::from(net.network()), u32::from(net.broadcast())))
                 .collect(),
         );
+        self.v4_prefix24_ranges = merge_u32_ranges(
+            self.v4
+                .iter()
+                .map(|net| {
+                    let start = u32::from(net.network()) >> 8;
+                    let end = u32::from(net.broadcast()) >> 8;
+                    (start, end)
+                })
+                .collect(),
+        );
         self.v6_ranges = merge_u128_ranges(
             self.v6
                 .iter()
@@ -400,6 +500,16 @@ impl IgnoreList {
                 .map(|net| {
                     let start = (u128::from(net.network()) >> 64) as u64;
                     let end = (u128::from(net.broadcast()) >> 64) as u64;
+                    (start, end)
+                })
+                .collect(),
+        );
+        self.v6_prefix48_ranges = merge_u64_ranges(
+            self.v6
+                .iter()
+                .map(|net| {
+                    let start = (u128::from(net.network()) >> 80) as u64;
+                    let end = (u128::from(net.broadcast()) >> 80) as u64;
                     (start, end)
                 })
                 .collect(),
@@ -431,8 +541,16 @@ impl IgnoreList {
     pub fn contains_key(&self, key: IpKey) -> bool {
         match key {
             IpKey::V4(v4) => contains_in_ranges(&self.v4_ranges, u32::from(v4)),
+            IpKey::V4Prefix24(p) => {
+                let val = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | (p[2] as u32);
+                contains_in_ranges(&self.v4_prefix24_ranges, val)
+            }
             IpKey::V6Prefix(prefix) => {
                 contains_in_ranges(&self.v6_prefix64_ranges, u64::from_be_bytes(prefix))
+            }
+            IpKey::V6Prefix48(p) => {
+                let val = u64::from_be_bytes([0, 0, p[0], p[1], p[2], p[3], p[4], p[5]]);
+                contains_in_ranges(&self.v6_prefix48_ranges, val)
             }
         }
     }
@@ -550,6 +668,8 @@ Local:
             "0.0.0.0",
             "0.1.2.3",
             "127.0.0.1",
+            "169.254.0.1",
+            "169.254.169.254",
             "224.0.0.1",
             "255.255.255.255",
             "::",
@@ -570,5 +690,62 @@ Local:
         }
         assert!(!is_unbannable_special("203.0.113.42".parse().unwrap()));
         assert!(!is_unbannable_special("2001:db8:1::1".parse().unwrap()));
+
+        // Default ignore list must include IPv4 link-local (169.254.0.0/16)
+        let defaults = IgnoreList::from_strings(&[], true).unwrap();
+        assert!(defaults.contains_key(IpKey::from_ip("169.254.169.254".parse().unwrap())));
+
+        // CLI parse_user_input must reject non-/128 IPv4-mapped IPv6 CIDRs
+        assert!(IpKey::parse_user_input("::ffff:203.0.113.0/120").is_err());
+        assert!(IpKey::parse_user_input("::ffff:0:0/96").is_err());
+        assert_eq!(
+            IpKey::parse_user_input("::ffff:203.0.113.42/128").unwrap(),
+            IpKey::V4("203.0.113.42".parse().unwrap())
+        );
+
+        // Coalesced /24 and /48 prefix parsing, display, special checks, and IgnoreList overlap
+        let v4_24 = IpKey::parse_user_input("203.0.113.99/24").unwrap();
+        assert_eq!(v4_24.nft_element(), "203.0.113.0");
+        assert_eq!(v4_24.display_cidr(), "203.0.113.0/24");
+        assert!(!v4_24.is_unbannable_special());
+        assert_eq!(
+            IpKey::V4("203.0.113.99".parse().unwrap()).parent_v4_24(),
+            Some(v4_24)
+        );
+        assert!(IpKey::parse_user_input("127.0.0.0/24")
+            .unwrap()
+            .is_unbannable_special());
+        assert!(IpKey::parse_user_input("169.254.169.0/24")
+            .unwrap()
+            .is_unbannable_special());
+        assert!(IpKey::parse_user_input("203.0.113.0/16").is_err());
+
+        let v6_48 = IpKey::parse_user_input("2001:db8:abcd:9999::1/48").unwrap();
+        assert_eq!(v6_48.nft_element(), "2001:db8:abcd::");
+        assert_eq!(v6_48.display_cidr(), "2001:db8:abcd::/48");
+        assert!(!v6_48.is_unbannable_special());
+        assert_eq!(
+            IpKey::from_ip("2001:db8:abcd:1234::1".parse().unwrap()).parent_v6_48(),
+            Some(v6_48)
+        );
+        assert!(IpKey::parse_user_input("::/48")
+            .unwrap()
+            .is_unbannable_special());
+        assert!(IpKey::parse_user_input("fe80::/48")
+            .unwrap()
+            .is_unbannable_special());
+        assert!(IpKey::parse_user_input("2001:db8::/32").is_err());
+
+        let overlap_ignores = IgnoreList::from_strings(
+            &["203.0.113.42".into(), "2001:db8:abcd:ffff::1".into()],
+            true,
+        )
+        .unwrap();
+        assert!(overlap_ignores.contains_key(v4_24));
+        assert!(!overlap_ignores.contains_key(IpKey::parse_user_input("198.51.100.0/24").unwrap()));
+        assert!(overlap_ignores.contains_key(v6_48));
+        assert!(
+            !overlap_ignores.contains_key(IpKey::parse_user_input("2001:db8:beef::/48").unwrap())
+        );
     }
 }

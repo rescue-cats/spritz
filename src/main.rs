@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -73,9 +74,9 @@ enum Commands {
         #[arg(long, conflicts_with = "json")]
         prometheus: bool,
     },
-    /// Manually ban an IPv4 address or IPv6 /64 prefix directly in nftables
+    /// Manually ban an IPv4 address/prefix (/32, /24) or IPv6 prefix (/64, /48) in nftables
     Ban {
-        /// IPv4 address, IPv6 address, or IPv6 /64 prefix
+        /// IPv4 address (/32, /24) or IPv6 address/prefix (/64, /48)
         ip: String,
         /// Ban duration (e.g. 10m, 1h, 24h)
         #[arg(short, long, default_value = "1h")]
@@ -96,9 +97,9 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Manually remove an IPv4 address or IPv6 /64 prefix from nftables ban sets
+    /// Manually remove an IPv4 address/prefix (/32, /24) or IPv6 prefix (/64, /48) from nftables
     Unban {
-        /// IPv4 address, IPv6 address, or IPv6 /64 prefix
+        /// IPv4 address (/32, /24) or IPv6 address/prefix (/64, /48)
         ip: String,
         /// Optional config file to inherit nft_table and nft_bin from
         #[arg(short, long)]
@@ -248,11 +249,18 @@ fn execute(cli: Cli) -> Result<(), String> {
                 status.ignore_v4.len(),
                 status.ignore_v6.len()
             );
+            println!(
+                "Total dropped: {} IPv4 pkts ({} B), {} IPv6 pkts ({} B)",
+                status.total_dropped_packets_v4,
+                status.total_dropped_bytes_v4,
+                status.total_dropped_packets_v6,
+                status.total_dropped_bytes_v6
+            );
             println!("Active bans: {}", status.bans.len());
             if !status.bans.is_empty() {
                 println!(
-                    "{:<38} {:<16} {:<12} {:<12} {:>12} {:>13}",
-                    "IP / PREFIX", "REASON", "EXPIRES", "TIMEOUT", "DROPPED PKTS", "DROPPED BYTES"
+                    "{:<38} {:<16} {:<12} {:<12}",
+                    "IP / PREFIX", "REASON", "EXPIRES", "TIMEOUT"
                 );
                 for b in &status.bans {
                     let expires = b
@@ -265,8 +273,8 @@ fn execute(cli: Cli) -> Result<(), String> {
                         .unwrap_or_else(|| "-".into());
                     let reason = b.comment.as_deref().unwrap_or("-");
                     println!(
-                        "{:<38} {:<16} {:<12} {:<12} {:>12} {:>13}",
-                        b.ip, reason, expires, timeout, b.packets, b.bytes
+                        "{:<38} {:<16} {:<12} {:<12}",
+                        b.ip, reason, expires, timeout
                     );
                 }
             }
@@ -386,8 +394,20 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
 
     for jail in &cfg.jails {
         JailMatcher::compile(&jail.fail_regexes, &jail.ignore_regexes, cfg.max_line_bytes)?;
-        if matches!(jail.source, LogSourceKind::Journald { .. }) {
+        if let LogSourceKind::Journald {
+            units,
+            syslog_identifier,
+        } = &jail.source
+        {
             uses_journald = true;
+            if units.is_empty() {
+                if let Some(ident) = syslog_identifier {
+                    warnings.push(format!(
+                        "jail '{}' uses syslog_identifier '{}' without systemd_units — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units to bind to a trusted systemd unit)",
+                        jail.name, ident
+                    ));
+                }
+            }
         }
         for w in lint_fail_regexes(&jail.fail_regexes) {
             warnings.push(format!(
@@ -460,6 +480,18 @@ fn run_test(
         let matcher = JailMatcher::compile(&j.fail_regexes, &j.ignore_regexes, cfg.max_line_bytes)?;
         let scratch = matcher.new_scratch();
         matchers.push((matcher, scratch));
+        if let LogSourceKind::Journald {
+            units,
+            syslog_identifier: Some(ident),
+        } = &j.source
+        {
+            if units.is_empty() {
+                warnings.push(format!(
+                    "jail '{}' uses syslog_identifier '{}' without systemd_units — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units to bind to a trusted systemd unit)",
+                    j.name, ident
+                ));
+            }
+        }
         for w in lint_fail_regexes(&j.fail_regexes) {
             warnings.push(format!(
                 "jail '{}' pattern '{}': {}",
@@ -521,7 +553,7 @@ fn run_test(
                         if unmatched_lines == 1 {
                             let _ = writeln!(out, "Unmatched lines:");
                         }
-                        let _ = writeln!(out, "  {line}");
+                        let _ = writeln!(out, "  {}", sanitize_terminal_line(line));
                     }
                 }
             }
@@ -584,6 +616,25 @@ fn run_test(
     Ok(())
 }
 
+/// Escape ASCII/Unicode control characters (including ANSI ESC `0x1B` and C1 controls)
+/// before echoing untrusted log lines to an operator terminal.
+fn sanitize_terminal_line(line: &str) -> Cow<'_, str> {
+    if !line.chars().any(char::is_control) {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c.is_control() {
+            for esc in c.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn format_secs(secs: u64) -> String {
     if secs >= 86_400 {
         let days = secs / 86_400;
@@ -608,6 +659,24 @@ fn format_secs(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitizes_terminal_control_sequences_in_unmatched_lines() {
+        assert_eq!(
+            sanitize_terminal_line("clean log line 123"),
+            "clean log line 123"
+        );
+        assert!(matches!(
+            sanitize_terminal_line("clean log line 123"),
+            Cow::Borrowed(_)
+        ));
+        let sanitized = sanitize_terminal_line("bad \x1b[31mred\x1b]52;c;YQ==\x07\r\u{009b}2J");
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\u{009b}'));
+        assert!(sanitized.contains("\\u{1b}[31mred"));
+    }
 
     #[test]
     fn formats_seconds_minutes_hours_and_days() {

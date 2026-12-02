@@ -9,6 +9,41 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-01
+
+Major security hardening and kernel scalability release introducing 4-layer `nftables` ban-set flood protection, complete removal of per-element `nftables` counters (eliminating per-CPU slab allocation per banned IP), hardened shipped log-matching patterns, and expanded 9-workload performance and 17-vector live security suites.
+
+### Breaking Changes
+- **Removed per-element `nftables` counters (`counter;`)** from all ban sets to eliminate `16 B × nr_possible_cpus` kernel `alloc_percpu` slab overhead per banned IP:
+  - Removed `packets` and `bytes` fields from each item in `spritz status --json` (`bans[]`).
+  - Removed `spritz_active_ban_dropped_packets` and `spritz_active_ban_dropped_bytes` gauges from `spritz status --prometheus`.
+  - Removed `DROPPED PKTS` and `DROPPED BYTES` columns from human-readable `spritz status` output, replacing them with a header summary of monotonic per-family drop totals (`Total dropped: ... IPv4 pkts (... B), ... IPv6 pkts (... B)`).
+  - Exact monotonic drop totals (`total_dropped_{packets,bytes}_{v4,v6}` in `--json` and `spritz_dropped_{packets,bytes}_total` in `--prometheus`) remain maintained at O(1) cost by the `prerouting` drop rules.
+  - **Seamless upgrade from `v1.0.x`**: existing `v1.0.x` tables whose ban sets still carry `counter;` are automatically migrated on startup while preserving all active kernel bans; existing `spritz.toml` files require no changes.
+
+### Added
+- **4-layer kernel ban-set flood protection** against distributed botnet and IPv6 prefix-rotation slab exhaustion:
+  - **Layer 1 (always on)**: `policy memory;` on all 4 ban sets (`banned_v4`, `banned_v4_24`, `banned_v6`, `banned_v6_48`) with zero per-element counters.
+  - **Layer 2 (prefix coalescing)**: automatic IPv6 `/64` → `/48` promotion (`[global].coalesce_v6_48_threshold`, default `16`, `0` disables) and opt-in IPv4 `/32` → `/24` promotion (`[global].coalesce_v4_24_threshold`, default `0`, `2..=256` enables) backed by O(1) masked `prerouting` drop rules, strictly refusing any prefix overlapping `ignore_ips`, `ignore_self`, or special/non-routable ranges. CLI `spritz ban` / `spritz unban` now also accept IPv4 `/24` and IPv6 `/48` prefixes.
+  - **Layer 3 (high-watermark pressure shedding)**: above `[global].ban_pressure_watermark` (default `8192`), sheds element `comment` strings and linearly scales first-strike ban TTLs down to `[global].ban_pressure_min_time` (default `"5m"`), while repeat offenders (`strike > 1`) retain their full escalated duration.
+  - **Layer 4 (fail-closed eviction cap)**: `[global].max_active_bans` (default `65536`) prunes expired entries and atomically evicts soonest-to-expire entries in the same `nft -f -` transaction so new attackers are always banned while kernel memory stays strictly bounded.
+- Expanded live benchmark and security verification suites:
+  - Performance suite expanded from 7 to **9 workloads** (adding 2,000 high-cardinality IPv4 bans with `nft -j` wire size / `status` latency and a 256-subnet IPv6 `/48` rotation flood).
+  - Live security suite expanded from 13 to **17 vectors** (`17/17 PROTECTED`), adding OpenSSH `SSH2_MSG_DISCONNECT` & `KEXINIT` `[` spoofing, Nginx Basic Auth trailing `Referer:` spoofing, IPv6 `/48` coalescing + ignore-overlap safety, and kernel ban-set flood cap verification.
+
+### Security
+- **OpenSSH log-injection hardening**: `^`-anchored all shipped `[jails.sshd]` patterns in `spritz.toml.example` (supporting both journald and syslog/ISO-8601 prefixes) and replaced `[^\[]+` with `.+` on `Unable to negotiate` to block preauth `SSH2_MSG_DISCONNECT` and `KEXINIT` `[` victim-IP spoofing.
+- **Nginx Basic Auth `Referer:` spoofing fix**: tightened shipped `[jails.nginx-auth]` patterns to bind usernames with `[^:]*` and match the real `, client: <HOST>, server: [^,]+, request: "` position before attacker-controlled trailing `referrer:` headers.
+- **Regex safety linter**: extended `spritz check --strict` to warn on unanchored patterns without `^`/`\A`, unanchored `syslog_identifier`-only journald jails (forgeable by unprivileged local users), and risky trailing `.*$` after `<HOST>` on `^`-anchored patterns.
+- **Cross-jail / delayed-log ban downgrade prevention**: tracked active ban deadlines in the writer so shorter jails or delayed auth logs (e.g. `LoginGraceTime`) cannot overwrite and shorten an active longer ban.
+- **IPv4 link-local / cloud IMDS protection**: added `169.254.0.0/16` (including `169.254.169.254`) to `is_unbannable_special` and `ignore_defaults`, and rejected non-`/128` IPv4-mapped IPv6 CIDRs in CLI `ban`/`unban`.
+- **CLI & config hardening**: sanitized ANSI/control sequences in `spritz test --unmatched` output, rejected non-regular files and >4 MiB inputs when reading `spritz.toml` and `jails_dir` drop-ins (`O_NONBLOCK` + `S_ISREG`), and bounded `systemd_units` / `ignore_interfaces` / comment inputs.
+- **Supply-chain CI hardening**: pinned all GitHub Actions to full commit SHAs, pinned Docker base images to digests, scoped `release.yml` job permissions to least privilege, and avoided leaking git credentials in `gh-pages` push URLs.
+
+### Performance
+- Factored common regex prefixes in `compile_combined_fail` and used ASCII character classes in shipped `sshd` / `<HOST>` patterns, eliminating redundant prefix scans in multi-pattern jails.
+- Dropping per-element `nftables` counters reduced `nft -j` dump payload size by ~31% and sped up `spritz status` by 1.34×–1.56× at 200–2,000 active bans.
+
 ## [1.0.1] - 2026-11-30
 
 ### Fixed

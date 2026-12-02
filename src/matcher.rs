@@ -8,7 +8,7 @@ use crate::source::MAX_LINE_BUF_BYTES;
 /// Linear-time IPv4 or IPv6 capture token replacing `<HOST>` in jail patterns.
 /// - IPv4 matches dotted quads without consuming trailing `:port`.
 /// - IPv6 matches standard and IPv4-mapped IPv6 addresses (e.g. `::ffff:203.0.113.42`).
-pub const HOST_PATTERN: &str = r"(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{0,4}))";
+pub const HOST_PATTERN: &str = r"(?P<ip>(?:[0-9]{1,3}\.){3}[0-9]{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-fA-F]{0,4}))";
 
 #[derive(Debug, Clone)]
 struct CompiledFailRegex {
@@ -53,16 +53,95 @@ fn rename_ip_capture(expanded: &str, idx: usize) -> Option<String> {
     }
 }
 
+/// Extract an identical leading `^(?:...)?` / `^(?:...)` prefix shared by every pattern in
+/// `expanded_fails` so multi-pattern jails with a common syslog header compile onto one shared
+/// DFA prefix instead of duplicating the header N times.
+fn common_anchored_group_prefix(expanded_fails: &[String]) -> Option<&str> {
+    let first = expanded_fails.first()?;
+    if !first.starts_with("^(?:") {
+        return None;
+    }
+    let bytes = first.as_bytes();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut class_start = 0usize;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (i, &b) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if b == b']' && i > class_start {
+                in_class = false;
+            }
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_class = true;
+                class_start = i + 1;
+                if bytes.get(i + 1) == Some(&b'^') {
+                    class_start = i + 2;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut end = close_idx? + 1;
+    if bytes.get(end) == Some(&b'?') {
+        end += 1;
+    }
+    let prefix = &first[..end];
+    if prefix.contains("(?P<") || prefix.contains("(?<") {
+        return None;
+    }
+    for pat in expanded_fails {
+        let rest = pat.strip_prefix(prefix)?;
+        if rest.is_empty()
+            || rest.starts_with('*')
+            || rest.starts_with('+')
+            || rest.starts_with('?')
+            || rest.starts_with('{')
+            || rest.starts_with('|')
+        {
+            return None;
+        }
+    }
+    Some(prefix)
+}
+
 fn compile_combined_fail(expanded_fails: &[String]) -> Option<CombinedFailRegex> {
     if expanded_fails.len() <= 1 {
         return None;
     }
+    let shared_prefix = common_anchored_group_prefix(expanded_fails);
     let mut parts = Vec::with_capacity(expanded_fails.len());
     for (idx, expanded) in expanded_fails.iter().enumerate() {
-        let renamed = rename_ip_capture(expanded, idx)?;
+        let body = match shared_prefix {
+            Some(prefix) => expanded.strip_prefix(prefix)?,
+            None => expanded.as_str(),
+        };
+        let renamed = rename_ip_capture(body, idx)?;
         parts.push(format!("(?:{renamed})"));
     }
-    let combined_src = parts.join("|");
+    let combined_src = match shared_prefix {
+        Some(prefix) => format!("{prefix}(?:{})", parts.join("|")),
+        None => parts.join("|"),
+    };
     // May fail if user patterns share duplicate custom capture names or exceed regex's size limit;
     // in that case we cleanly fall back to `RegexSet` + per-pattern `Regex`es.
     let regex = Regex::new(&combined_src).ok()?;
@@ -107,7 +186,7 @@ impl JailMatcher {
             fail_regexes.push(CompiledFailRegex {
                 regex: re,
                 ip_group,
-                end_anchored: ends_with_unescaped_dollar(raw),
+                end_anchored: has_any_end_anchor(raw),
             });
             expanded_fails.push(expanded);
         }
@@ -427,58 +506,184 @@ pub struct RegexWarning {
     pub message: String,
 }
 
-fn ends_with_unescaped_dollar(pattern: &str) -> bool {
+fn starts_with_start_anchor(pattern: &str) -> bool {
     let trimmed = pattern.trim();
-    if !trimmed.ends_with('$') {
-        return false;
+    trimmed.starts_with('^') || trimmed.starts_with("\\A")
+}
+
+fn ends_with_end_anchor(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if let Some(prefix) = trimmed.strip_suffix('$') {
+        let backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        return backslashes % 2 == 0;
     }
-    let backslashes = trimmed[..trimmed.len() - 1]
-        .bytes()
-        .rev()
-        .take_while(|&b| b == b'\\')
-        .count();
-    backslashes % 2 == 0
+    if let Some(prefix) = trimmed.strip_suffix('z') {
+        let backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        return backslashes % 2 == 1;
+    }
+    false
+}
+
+/// Split a regex into top-level `|` alternation branches (outside `(...)` and `[...]`).
+fn split_top_level_alternations(pattern: &str) -> Vec<&str> {
+    let bytes = pattern.as_bytes();
+    let mut branches = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_class = false;
+    let mut class_start = 0usize;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if b == b']' && i > class_start {
+                in_class = false;
+            }
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_class = true;
+                class_start = i + 1;
+                if bytes.get(i + 1) == Some(&b'^') {
+                    class_start = i + 2;
+                }
+            }
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'|' if paren_depth == 0 => {
+                branches.push(&pattern[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    branches.push(&pattern[start..]);
+    branches
+}
+
+fn has_any_end_anchor(pattern: &str) -> bool {
+    split_top_level_alternations(pattern.trim())
+        .into_iter()
+        .any(ends_with_end_anchor)
+}
+
+fn find_host_token(s: &str) -> Option<(usize, usize)> {
+    s.find("<HOST>")
+        .map(|pos| (pos, "<HOST>".len()))
+        .or_else(|| s.find("(?P<ip>").map(|pos| (pos, "(?P<ip>".len())))
+        .or_else(|| s.find("(?<ip>").map(|pos| (pos, "(?<ip>".len())))
+}
+
+fn has_unbounded_dot_wildcard(s: &str) -> bool {
+    s.contains(".*") || s.contains(".+")
+}
+
+fn has_trailing_wildcard(suffix: &str) -> bool {
+    if has_unbounded_dot_wildcard(suffix) || suffix.contains(r"\S+") || suffix.contains(r"\S*") {
+        return true;
+    }
+    let bytes = suffix.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b'^') {
+            // Find closing `]` of negated character class
+            let mut j = i + 2;
+            let mut esc = false;
+            while j < bytes.len() {
+                if esc {
+                    esc = false;
+                } else if bytes[j] == b'\\' {
+                    esc = true;
+                } else if bytes[j] == b']' && j > i + 2 {
+                    if matches!(bytes.get(j + 1), Some(b'+') | Some(b'*')) {
+                        return true;
+                    }
+                    i = j;
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Inspect a `fail_regexes` pattern for common log-injection / spoofing footguns:
-/// - Unanchored end (`$`) when `<HOST>` is not anchored at start-of-line (`^<HOST>`).
-/// - Non-greedy wildcard (`.*?` or `.+?`) preceding `<HOST>` / `(?P<ip>...)`, which can let
-///   attacker-controlled usernames or URIs inject a spoofed victim IP earlier on the line.
-/// - Unanchored start (`^`) combined with a trailing wildcard (`.*` or `.+`) after `<HOST>`,
-///   which defeats `$` end-anchoring and allows attacker-controlled log fields to spoof `<HOST>`.
+/// - Missing start-of-line anchor (`^` or `\A`), including inside top-level `|` alternations,
+///   which lets attacker-controlled text in other log messages from the same daemon spoof `<HOST>`.
+/// - Missing end-of-line anchor (`$` or `\z`) when an unbounded wildcard (`.*` or `.+`) precedes
+///   `<HOST>` / `(?P<ip>...)` / `(?<ip>...)`.
+/// - Non-greedy wildcard (`.*?` or `.+?`) preceding `<HOST>`, which can let attacker-controlled
+///   usernames or URIs inject a spoofed victim IP earlier on the line.
+/// - Unanchored start combined with a trailing wildcard after `<HOST>`.
 pub fn lint_fail_regex(pattern: &str) -> Vec<RegexWarning> {
     let mut warnings = Vec::new();
     let trimmed = pattern.trim();
 
-    let host_token = trimmed
-        .find("<HOST>")
-        .map(|pos| (pos, "<HOST>".len()))
-        .or_else(|| trimmed.find("(?P<ip>").map(|pos| (pos, "(?P<ip>".len())));
+    let branches = split_top_level_alternations(trimmed);
+    let mut warned_start = false;
+    let mut warned_end = false;
+    let mut warned_nongreedy = false;
+    let mut warned_trailing = false;
 
-    let anchored_at_start_host = trimmed.starts_with("^<HOST>")
-        || trimmed.starts_with("^(?P<ip>")
-        || trimmed.starts_with("^\\[?<HOST>");
+    for raw_branch in branches {
+        let b = raw_branch.trim();
+        let start_anchored = starts_with_start_anchor(b);
+        let end_anchored = ends_with_end_anchor(b);
 
-    if !anchored_at_start_host && !ends_with_unescaped_dollar(trimmed) {
-        warnings.push(RegexWarning {
-            pattern: pattern.to_string(),
-            message: "fail_regexes pattern does not end with '$' — consider anchoring to end-of-line to prevent trailing log-injection spoofing".to_string(),
-        });
-    }
-
-    if let Some((pos, token_len)) = host_token {
-        let prefix = &trimmed[..pos];
-        if prefix.contains(".*?") || prefix.contains(".+?") {
+        if !start_anchored && !warned_start {
+            warned_start = true;
             warnings.push(RegexWarning {
                 pattern: pattern.to_string(),
-                message: "non-greedy wildcard (.*? or .+?) before <HOST> may match a spoofed IP inside attacker-controlled text (use greedy .* or .+ with an end anchor instead)".to_string(),
+                message: "fail_regexes pattern is not anchored at start-of-line ('^') — attacker-controlled text in other log messages from the same service can spoof <HOST> (anchor with '^' and an optional syslog prefix)".to_string(),
             });
         }
-        let suffix = &trimmed[pos + token_len..];
-        if !trimmed.starts_with('^') && (suffix.contains(".*") || suffix.contains(".+")) {
+
+        if let Some((pos, token_len)) = find_host_token(b) {
+            let prefix = &b[..pos];
+            let suffix = &b[pos + token_len..];
+
+            if !end_anchored
+                && (!start_anchored || has_unbounded_dot_wildcard(prefix))
+                && !warned_end
+            {
+                warned_end = true;
+                warnings.push(RegexWarning {
+                    pattern: pattern.to_string(),
+                    message: "fail_regexes pattern does not end with '$' — consider anchoring to end-of-line to prevent trailing log-injection spoofing".to_string(),
+                });
+            }
+
+            if (prefix.contains(".*?") || prefix.contains(".+?")) && !warned_nongreedy {
+                warned_nongreedy = true;
+                warnings.push(RegexWarning {
+                    pattern: pattern.to_string(),
+                    message: "non-greedy wildcard (.*? or .+?) before <HOST> may match a spoofed IP inside attacker-controlled text (use greedy .* or .+ with an end anchor instead)".to_string(),
+                });
+            }
+
+            if !start_anchored && has_trailing_wildcard(suffix) && !warned_trailing {
+                warned_trailing = true;
+                warnings.push(RegexWarning {
+                    pattern: pattern.to_string(),
+                    message: "fail_regexes pattern is not anchored at start-of-line ('^') and has a trailing wildcard after <HOST> — attacker-controlled text can inject a spoofed IP while matching '$' (anchor with '^')".to_string(),
+                });
+            }
+        } else if !end_anchored && !start_anchored && !warned_end {
+            warned_end = true;
             warnings.push(RegexWarning {
                 pattern: pattern.to_string(),
-                message: "fail_regexes pattern is not anchored at start-of-line ('^') and has a trailing wildcard (.* or .+) after <HOST> — attacker-controlled text can inject a spoofed IP while matching '$' (anchor with '^')".to_string(),
+                message: "fail_regexes pattern does not end with '$' — consider anchoring to end-of-line to prevent trailing log-injection spoofing".to_string(),
             });
         }
     }
@@ -567,33 +772,77 @@ mod tests {
 
     #[test]
     fn lints_unanchored_and_non_greedy_fail_regexes() {
-        // Anchored greedy sshd pattern -> clean
-        assert!(lint_fail_regex(r"Failed password for .+ from <HOST> port \d+ ssh2$").is_empty());
-        // Start-anchored <HOST> pattern (nginx access log) -> clean
+        // Start- and end-anchored greedy sshd pattern -> clean
+        assert!(lint_fail_regex(r"^Failed password for .+ from <HOST> port \d+ ssh2$").is_empty());
+        // Start-anchored <HOST> pattern (nginx access log) -> clean without `$`
         assert!(lint_fail_regex(r#"^<HOST> \S+ \S+ "GET /\.env" 404 "#).is_empty());
+        // Start-anchored structured prefix without wildcard before <HOST> -> clean without `$`
+        assert!(lint_fail_regex(
+            r#"^\{[^{}]*"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/\.env".*"status":404"#
+        )
+        .is_empty());
 
-        // Missing end anchor -> 1 warning
+        // Missing start anchor (even with `$`) -> warns about start-of-line
+        let w_no_start = lint_fail_regex(r"Failed password for .+ from <HOST> port \d+ ssh2$");
+        assert_eq!(w_no_start.len(), 1);
+        assert!(w_no_start[0].message.contains("start-of-line"));
+
+        // Missing both start and end anchor -> 2 warnings
         let w_unanchored = lint_fail_regex(r"Failed password for .+ from <HOST> port \d+");
-        assert_eq!(w_unanchored.len(), 1);
-        assert!(w_unanchored[0].message.contains("end with '$'"));
+        assert_eq!(w_unanchored.len(), 2);
+        assert!(w_unanchored
+            .iter()
+            .any(|w| w.message.contains("start-of-line")));
+        assert!(w_unanchored
+            .iter()
+            .any(|w| w.message.contains("end with '$'")));
 
-        // Non-greedy wildcard before <HOST> -> warning even if anchored
-        let w_nongreedy = lint_fail_regex(r"Failed password for .+? from <HOST> port \d+$");
+        // Start-anchored with greedy wildcard before <HOST> but missing `$` -> warns about `$`
+        let w_no_end = lint_fail_regex(r"^Failed password for .+ from <HOST> port \d+");
+        assert_eq!(w_no_end.len(), 1);
+        assert!(w_no_end[0].message.contains("end with '$'"));
+
+        // Non-greedy wildcard before <HOST> or `(?<ip>...)` -> warns even if anchored
+        let w_nongreedy = lint_fail_regex(r"^Failed password for .+? from <HOST> port \d+$");
         assert_eq!(w_nongreedy.len(), 1);
         assert!(w_nongreedy[0].message.contains("non-greedy"));
 
-        // Unanchored start + trailing wildcard after <HOST> -> warning even with '$'
+        let w_short_cap = lint_fail_regex(r"^Failed password for .+? from (?<ip>\S+) port \d+$");
+        assert_eq!(w_short_cap.len(), 1);
+        assert!(w_short_cap[0].message.contains("non-greedy"));
+
+        // Unanchored start + trailing wildcard (including negated class `[^...]+`) -> warns
         let w_trailing_wild = lint_fail_regex(
             r"warning: [^\s\[]+\[<HOST>\]: SASL LOGIN authentication failed(?:[: ].*)?$",
         );
-        assert_eq!(w_trailing_wild.len(), 1);
-        assert!(w_trailing_wild[0].message.contains("start-of-line"));
+        assert!(w_trailing_wild
+            .iter()
+            .any(|w| w.message.contains("start-of-line")));
+        assert!(w_trailing_wild
+            .iter()
+            .any(|w| w.message.contains("trailing wildcard")));
+
+        let w_neg_class =
+            lint_fail_regex(r"Unable to negotiate with <HOST> port \d+: [^\[\]]+ \[preauth\]$");
+        assert!(w_neg_class
+            .iter()
+            .any(|w| w.message.contains("trailing wildcard")));
+
+        // Top-level unanchored alternation bypass -> warns
+        let w_alt = lint_fail_regex(r"unanchored <HOST>|^anchored from <HOST>$");
+        assert!(w_alt.iter().any(|w| w.message.contains("start-of-line")));
+        assert!(w_alt.iter().any(|w| w.message.contains("end with '$'")));
 
         // Same pattern start-anchored -> clean
         assert!(lint_fail_regex(
             r"^warning: [^\s\[]+\[<HOST>\]: SASL LOGIN authentication failed(?:[: ].*)?$"
         )
         .is_empty());
+
+        // `\z` end anchor is recognized as end-anchored
+        assert!(lint_fail_regex(r"^Failed password for .+ from <HOST> port \d+\z").is_empty());
+        assert!(has_any_end_anchor(r"^from <HOST>\z"));
+        assert!(!has_any_end_anchor(r"^from <HOST>\\z"));
     }
 
     #[test]
@@ -634,6 +883,17 @@ mod tests {
             start_m.match_line_with_scratch(&long_req, &mut start_scratch),
             Some("198.51.100.66".parse().unwrap())
         );
+
+        // `\z` end anchor must also be treated as end-anchored on truncated lines
+        let z_m = JailMatcher::compile(
+            &[r"^Failed password for .+ from <HOST> port \d+ ssh2\z".into()],
+            &[],
+            128,
+        )
+        .unwrap();
+        let mut z_scratch = z_m.new_scratch();
+        assert_eq!(z_m.match_line(&line), None);
+        assert_eq!(z_m.match_line_with_scratch(&line, &mut z_scratch), None);
     }
 
     #[test]

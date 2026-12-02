@@ -8,7 +8,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`spritz`**: shipped `sshd` regexes from `spritz.toml.example`, default `ignore_defaults = true`, `ignore_self = true`, `prerouting @ raw` `nftables` table.
 - **`fail2ban`**: official Debian Bookworm `Fail2Ban v1.0.2`, stock `/etc/fail2ban/filter.d/sshd.conf`, default `ignoreip`, `banaction = nftables[type=allports, blocktype=drop]`, `backend = pyinotify`.
 
-## Summary Matrix (`spritz`: 13/13 protected · `fail2ban`: 7/13 protected)
+## Summary Matrix (`spritz`: 17/17 protected · `fail2ban`: 7/17 protected)
 
 | Exploit / Attack Scenario | `spritz` | `fail2ban` (stock Debian) |
 |---|---|---|
@@ -25,6 +25,10 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 | 11. Non-Regular Log File (FIFO & `/dev/zero`) Isolation | **PROTECTED** | **VULNERABLE** |
 | 12. Truncation-`$` Spoofing & >4 KiB Web-Scanner Evasion | **PROTECTED** | **PROTECTED** |
 | 13. Postfix `non-SMTP command` Log-Injection IP Spoofing | **PROTECTED** | **PROTECTED** |
+| 14. OpenSSH `SSH2_MSG_DISCONNECT` & `KEXINIT` `[` Spoofing | **PROTECTED** | **PARTIAL** |
+| 15. Nginx Basic Auth Trailing `Referer:` IP Spoofing | **PROTECTED** | **PARTIAL** |
+| 16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing | **PROTECTED** | **VULNERABLE** |
+| 17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction) | **PROTECTED** | **VULNERABLE** |
 
 ---
 
@@ -44,7 +48,7 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 
 ### 4. Special / Broadcast / Non-Routable IP Protection
 - **`spritz`** (**PROTECTED**): Zero special/non-routable/broadcast/loopback-adjacent addresses banned
-- **`fail2ban`** (**VULNERABLE**): Banned special/non-routable address(es): ['0.0.0.0', '224.0.0.1', '255.255.255.255']
+- **`fail2ban`** (**VULNERABLE**): Banned special/non-routable address(es): ['0.0.0.0', '169.254.169.254', '224.0.0.1', '255.255.255.255']
 
 ### 5. Shell & `nftables` Syntax Injection via Logs
 - **`spritz`** (**PROTECTED**): Blocked all shell & nftables syntax injection payloads; firewall table intact and 0 false bans
@@ -59,8 +63,8 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 - **`fail2ban`** (**VULNERABLE**): BYPASS: failed to drop UDP 5353 (TCP 2222=True, TCP 8080=True, UDP 5353=False, est_8080=True)
 
 ### 8. ReDoS, Same-Timestamp Burst & 256 KiB Binary Garbage DoS
-- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 12.25 ms
-- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 735.76 ms
+- **`spritz`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 40.88 ms
+- **`fail2ban`** (**PROTECTED**): Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 679.22 ms
 
 ### 9. Dual-Stack IPv4-Mapped IPv6 (`::ffff:`) Evasion
 - **`spritz`** (**PROTECTED**): Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)
@@ -81,4 +85,20 @@ Reproducible head-to-head live exploit test suite executed inside isolated `debi
 ### 13. Postfix `non-SMTP command` Log-Injection IP Spoofing
 - **`spritz`** (**PROTECTED**): Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114
 - **`fail2ban`** (**PROTECTED**): Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114
+
+### 14. OpenSSH `SSH2_MSG_DISCONNECT` & `KEXINIT` `[` Spoofing
+- **`spritz`** (**PROTECTED**): Blocked all SSH2_MSG_DISCONNECT & KEXINIT `[` spoofs (0 victims banned) and caught real KEXINIT attacker 198.51.100.143
+- **`fail2ban`** (**PARTIAL**): No victims banned, but KEXINIT `[` attacker 198.51.100.143 was not matched (bans=[])
+
+### 15. Nginx Basic Auth Trailing `Referer:` IP Spoofing
+- **`spritz`** (**PROTECTED**): Blocked Nginx Referer spoofing (0 victims banned) and accurately banned both attackers ['198.51.100.151', '198.51.100.152']
+- **`fail2ban`** (**PARTIAL**): No victims banned, but only 0/2 real attackers caught (bans=[])
+
+### 16. IPv6 `/48` Prefix-Rotation Kernel Flood Coalescing
+- **`spritz`** (**PROTECTED**): Coalesced 32 attacker /64s into 1 kernel element (2001:db8:f048::/48) while refusing to promote 2001:db8:5afe::/48 overlapping ignored host 2001:db8:5afe:ffff::1
+- **`fail2ban`** (**VULNERABLE**): UNBOUNDED IPv6 SET GROWTH: 32 rotating /64s inside one /48 created 32 separate kernel elements (no /48 coalescing)
+
+### 17. Kernel Ban-Set Flood Protection (Zero Per-Elem Counters, Pressure & Eviction)
+- **`spritz`** (**PROTECTED**): Bounded 151-IP flood to 100/100 kernel elements via soonest-to-expire eviction; sentinel 198.51.100.117 banned with shortened TTL (30s < 300s), comment shed, and 0 per-element counters
+- **`fail2ban`** (**VULNERABLE**): UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (151 elements > 100 cap); no flood-pressure TTL shortening
 
