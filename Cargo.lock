@@ -642,6 +642,7 @@ version = "2.1.1"
 dependencies = [
  "clap",
  "ed25519-compact",
+ "flate2",
  "rustls",
  "rustls-pki-types",
  "serde",

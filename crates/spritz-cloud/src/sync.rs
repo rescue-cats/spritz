@@ -136,6 +136,7 @@ fn build_agent_with_resolver(
         .https_only(true)
         .timeout_global(Some(timeout))
         .max_redirects(3)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .user_agent(format!("spritz-cloud/{}", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false);
 
@@ -345,7 +346,7 @@ pub fn atomic_write_file_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::{IpAddr, TcpListener};
@@ -395,7 +396,7 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
 -----END PRIVATE KEY-----
 ";
 
-    fn test_server_tls_config() -> Arc<rustls::ServerConfig> {
+    pub(crate) fn test_server_tls_config() -> Arc<rustls::ServerConfig> {
         let cert = CertificateDer::from_pem_slice(TEST_LEAF_CERT_PEM).unwrap();
         let key = PrivateKeyDer::from_pem_slice(TEST_LEAF_KEY_PEM).unwrap();
         let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -407,6 +408,26 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
         .with_single_cert(vec![cert], key)
         .unwrap();
         Arc::new(cfg)
+    }
+
+    pub(crate) fn build_loopback_test_agent(dir: &Path) -> Agent {
+        let ca_path = dir.path_or_self().join("test-ca.pem");
+        fs::write(&ca_path, TEST_CA_PEM).unwrap();
+        build_agent_with_resolver(
+            Duration::from_secs(5),
+            Some(&ca_path),
+            SafeResolver::with_loopback_for_test(true),
+        )
+        .unwrap()
+    }
+
+    trait PathExt {
+        fn path_or_self(&self) -> &Path;
+    }
+    impl PathExt for Path {
+        fn path_or_self(&self) -> &Path {
+            self
+        }
     }
 
     #[test]
@@ -689,5 +710,140 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
         assert_eq!(still_good.v6.len(), 1);
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn authenticated_feed_sends_bearer_and_strips_auth_across_redirects() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = build_loopback_test_agent(dir.path());
+        let tls_cfg = test_server_tls_config();
+
+        // Origin server + redirect target server (different port = cross-origin)
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+
+        let tls_origin = Arc::clone(&tls_cfg);
+        let tls_target = Arc::clone(&tls_cfg);
+        let leaked_auth = Arc::new(AtomicUsize::new(0));
+        let leaked_auth_srv = Arc::clone(&leaked_auth);
+
+        // Origin handles 2 requests:
+        // 1) /auth-ok -> requires Bearer tok-v22, returns 200
+        // 2) /redirect -> requires Bearer tok-v22, returns 302 to target server
+        let origin_srv = thread::spawn(move || {
+            for stream in origin.incoming().take(2) {
+                let mut tcp = stream.unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&tls_origin)).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req_line = String::new();
+                let mut auth_header = String::new();
+                {
+                    let mut reader = BufReader::new(&mut tls);
+                    reader.read_line(&mut req_line).unwrap();
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        if h == "\r\n" || h.is_empty() {
+                            break;
+                        }
+                        if h.to_ascii_lowercase().starts_with("authorization:") {
+                            auth_header = h.trim().to_string();
+                        }
+                    }
+                }
+                if auth_header != "authorization: Bearer tok-v22"
+                    && auth_header != "Authorization: Bearer tok-v22"
+                {
+                    tls.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .unwrap();
+                    continue;
+                }
+                if req_line.starts_with("GET /auth-ok ") {
+                    let body = b"198.51.100.42/32\n";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    tls.write_all(hdr.as_bytes()).unwrap();
+                    tls.write_all(body).unwrap();
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{}/final.list\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        target_addr.port()
+                    );
+                    tls.write_all(hdr.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let target_srv = thread::spawn(move || {
+            for stream in target.incoming().take(1) {
+                let mut tcp = stream.unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&tls_target)).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req_line = String::new();
+                {
+                    let mut reader = BufReader::new(&mut tls);
+                    reader.read_line(&mut req_line).unwrap();
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        if h == "\r\n" || h.is_empty() {
+                            break;
+                        }
+                        if h.to_ascii_lowercase().starts_with("authorization:") {
+                            leaked_auth_srv.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let body = b"203.0.113.99/32\n";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                tls.write_all(hdr.as_bytes()).unwrap();
+                tls.write_all(body).unwrap();
+            }
+        });
+
+        // 1. Direct authenticated feed succeeds
+        let mut cache = FeedHttpCache::default();
+        let feed_ok = FeedSourceConfig {
+            name: "priv".into(),
+            url: format!("https://127.0.0.1:{}/auth-ok", origin_addr.port()),
+            signature_url: None,
+            interval: Duration::from_secs(60),
+            output_path: dir.path().join("priv.list"),
+            policy: spritz_proto::feed::FeedPolicy::default(),
+            bearer_token: Some("tok-v22".into()),
+        };
+        let out = sync_feed(&agent, &feed_ok, &mut cache).unwrap();
+        assert!(matches!(out, SyncOutcome::Updated { v4_cidrs: 1, .. }));
+
+        // 2. Redirected authenticated feed MUST strip Authorization header before hitting redirect target
+        let mut cache2 = FeedHttpCache::default();
+        let feed_redir = FeedSourceConfig {
+            name: "redir".into(),
+            url: format!("https://127.0.0.1:{}/redirect", origin_addr.port()),
+            signature_url: None,
+            interval: Duration::from_secs(60),
+            output_path: dir.path().join("redir.list"),
+            policy: spritz_proto::feed::FeedPolicy::default(),
+            bearer_token: Some("tok-v22".into()),
+        };
+        let out2 = sync_feed(&agent, &feed_redir, &mut cache2).unwrap();
+        assert!(matches!(out2, SyncOutcome::Updated { v4_cidrs: 1, .. }));
+
+        origin_srv.join().unwrap();
+        target_srv.join().unwrap();
+        assert_eq!(
+            leaked_auth.load(Ordering::Relaxed),
+            0,
+            "Authorization header leaked across HTTP redirect!"
+        );
     }
 }
