@@ -200,10 +200,9 @@ jobs:
       contents: write
     if: github.event.release.tag_name != '' || inputs.release_tag != ''
     steps:
-      - name: Checkout release tag
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
 
       - name: Download release binaries and .deb/.rpm packages
