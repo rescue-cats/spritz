@@ -38,7 +38,7 @@ IP / PREFIX                            REASON           EXPIRES      TIMEOUT
 - **Lockout-proof by default**: Hooks `prerouting` at `raw` priority (`-300`) to drop traffic before `conntrack` (immediately severing established TCP sessions and protecting Docker/Podman/LXC containers), while enforcing loopback, link-local (`169.254.0.0/16`, `fe80::/10`), `ignore_self` host interface IPs, `ignore_ips`, and `ignore_interfaces` in both userspace and kernel `return` rules.
 - **Resilient & stateless**: Active bans survive daemon restarts, package upgrades, and `SIGHUP` reloads without interruption; external `nft flush ruleset` is auto-recovered; opt-in zero-DB progressive ban escalation (`ban_time_multiplier`) scales repeat offenders automatically.
 - **Fast, safe log ingestion & curated jails**: Tails files (rotation & `copytruncate`) and `systemd-journald` (including Docker/Podman `journald_matches` container selectors) with bounded buffers, non-blocking regular-file checks, linear-time ReDoS-safe regexes, 16 CI-audited drop-in jail profiles (`spritz init`, `spritz jail list|enable|disable`), and optional `jails_dir` drop-ins ([`spritz.toml.example`](spritz.toml.example) · [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
-- **Privilege-separated feeds & webhooks (`[feeds]` + optional `spritz-cloud`)**: Load public or Ed25519-signed CIDR blocklists (`mode = "block"`) into dedicated kernel `feed_v4` / `feed_v6` interval sets and dynamic CDN/edge allowlists (`mode = "allow"`) into `ignore_v4` / `ignore_v6` with hard prefix floors, staleness expiry, and live inotify reload — while keeping `spritz` core 100% network-free and running HTTPS feed syncing and Slack/Discord/JSON ban webhooks inside the optional zero-capability `spritz-cloud` companion ([`cloud.toml.example`](cloud.toml.example)).
+- **Privilege-separated feeds, webhooks & fleet telemetry (`[feeds]` + optional `spritz-cloud`)**: Load public or Ed25519-signed CIDR blocklists (`mode = "block"`) into dedicated kernel `feed_v4` / `feed_v6` interval sets and dynamic CDN/edge allowlists (`mode = "allow"`) into `ignore_v4` / `ignore_v6` with hard prefix floors, staleness expiry, and live inotify reload — while keeping `spritz` core 100% network-free and running HTTPS feed syncing, Slack/Discord/JSON ban webhooks, batched HTTPS `[upstream]` signal sharing (over local `AF_UNIX` `signal_socket` IPC), and zero-port JSON/Prometheus observability (`spritz-cloud status`) inside the optional zero-capability `spritz-cloud` companion ([`cloud.toml.example`](cloud.toml.example)).
 
 ## Benchmarks (`spritz` vs `fail2ban` vs `CrowdSec`)
 
@@ -71,6 +71,8 @@ curl -fsSL https://rescue-cats.github.io/spritz/gpg.key | sudo gpg --dearmor -o 
 echo "deb [signed-by=/usr/share/keyrings/spritz.gpg] https://rescue-cats.github.io/spritz stable main" \
   | sudo tee /etc/apt/sources.list.d/spritz.list
 sudo apt-get update && sudo apt-get install -y spritz
+# Optional zero-capability HTTPS feed sync, webhook & upstream companion:
+# sudo apt-get install -y spritz-cloud
 sudo systemctl enable --now spritz
 ```
 
@@ -156,7 +158,7 @@ spritz check -c /etc/spritz/spritz.toml [--strict]                              
 spritz test -c /etc/spritz/spritz.toml [--strict] [--unmatched] [-j <jail>] <file|-> # Offline regex & hit-count tester
 spritz run -c /etc/spritz/spritz.toml [--dry-run] [--log-format json]                # Run daemon (SIGHUP reloads)
 spritz status [--json | --prometheus]                                                # Inspect bans, feeds & drop counters
-spritz ban 203.0.113.42 -t 1h -r manual                                              # Manual IPv4 or IPv6 /64 ban
+spritz ban 203.0.113.42 -t 1h -r manual                                              # Manual IPv4 (/32, /24) or IPv6 (/64, /48) ban
 spritz unban 203.0.113.42                                                            # Remove a ban
 spritz flush                                                                         # Clear active bans
 spritz teardown                                                                      # Remove table inet spritz
@@ -182,11 +184,11 @@ All builds produce static Linux `musl` release binaries (`x86_64` / `aarch64`):
 
 ## Documentation & Stability
 
-- **Configuration & Operations**: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (full `spritz.toml` reference, `jails_dir`, IPv6 `/64`, `raw` prerouting, `SIGHUP`, Prometheus & JSON schemas)
-- **Example Config**: [`spritz.toml.example`](spritz.toml.example) (every `[global]` and `[jails.<name>]` option documented inline)
+- **Configuration & Operations**: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (full `spritz.toml` & `cloud.toml` reference, `jails_dir`, `[feeds]`, `[webhooks]`, `[upstream]`, `raw` prerouting, `SIGHUP`, Prometheus & JSON schemas)
+- **Example Configs & Deploy Templates**: [`spritz.toml.example`](spritz.toml.example) · [`cloud.toml.example`](cloud.toml.example) · [`deploy/docker-compose.yml`](deploy/docker-compose.yml) · [`deploy/kubernetes-daemonset.yaml`](deploy/kubernetes-daemonset.yaml)
 - **Changelog**: [`CHANGELOG.md`](CHANGELOG.md)
 - **Security Policy**: [`SECURITY.md`](SECURITY.md)
-- **Versioning**: `spritz` is distributed as a standalone binary. Starting with `v1.0.0`, SemVer covers the CLI, `spritz.toml` schema, and machine-readable outputs (`--json`, `--prometheus`, `--log-format json`); internal Rust modules in `src/lib.rs` are not a public library API.
+- **Versioning**: `spritz` and `spritz-cloud` are distributed as standalone binaries. Starting with `v1.0.0`, SemVer covers the CLI, `spritz.toml` / `cloud.toml` schemas, and machine-readable outputs (`--json`, `--prometheus`, `--log-format json`); internal Rust modules under `crates/*/src/` are not a public library API.
 
 ## License
 
