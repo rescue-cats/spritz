@@ -74,6 +74,23 @@ impl SafeResolver {
     }
 }
 
+/// Redact URL userinfo (`user:pass@`), path, query, and fragment before writing to logs,
+/// errors, stdout, or `state_path`, retaining only `scheme://host[:port]` (or `<redacted-url>`
+/// if the input cannot be parsed as a URI with scheme and host).
+pub(crate) fn redact_url_for_log(raw: &str) -> String {
+    let without_fragment = raw.trim().split('#').next().unwrap_or("");
+    let Ok(uri) = without_fragment.parse::<Uri>() else {
+        return "<redacted-url>".to_string();
+    };
+    let (Some(scheme), Some(host)) = (uri.scheme_str(), uri.host()) else {
+        return "<redacted-url>".to_string();
+    };
+    match uri.port_u16() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
 impl Resolver for SafeResolver {
     fn resolve(
         &self,
@@ -81,10 +98,11 @@ impl Resolver for SafeResolver {
         config: &UreqConfig,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let redacted = redact_url_for_log(&uri.to_string());
         if uri.scheme_str() != Some("https") {
             return Err(ureq::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("refusing non-HTTPS URI '{uri}'"),
+                format!("refusing non-HTTPS URI '{redacted}'"),
             )));
         }
         let addrs = self.inner.resolve(uri, config, timeout)?;
@@ -93,7 +111,7 @@ impl Resolver for SafeResolver {
                 return Err(ureq::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
-                        "refusing to connect to blocked address '{}' for '{uri}'",
+                        "refusing to connect to blocked address '{}' for '{redacted}'",
                         addr.ip()
                     ),
                 )));
@@ -124,18 +142,27 @@ fn load_ca_certs_pem(path: &Path) -> Result<Vec<Certificate<'static>>, String> {
 }
 
 pub fn build_agent(timeout: Duration, ca_cert: Option<&Path>) -> Result<Agent, String> {
-    build_agent_with_resolver(timeout, ca_cert, SafeResolver::production())
+    build_agent_with_resolver(timeout, ca_cert, SafeResolver::production(), 3)
+}
+
+/// Build an HTTPS-only, SSRF-hardened agent with HTTP redirects disabled (`max_redirects = 0`).
+/// Used for `POST` endpoints (`[webhooks.*]` and `[upstream]`) so `301`/`302`/`303` cannot
+/// silently convert `POST` into `GET` and discard payloads, and `307`/`308` cannot re-POST
+/// alerts or telemetry batches to an unconfigured host.
+pub fn build_no_redirect_agent(timeout: Duration, ca_cert: Option<&Path>) -> Result<Agent, String> {
+    build_agent_with_resolver(timeout, ca_cert, SafeResolver::production(), 0)
 }
 
 fn build_agent_with_resolver(
     timeout: Duration,
     ca_cert: Option<&Path>,
     resolver: SafeResolver,
+    max_redirects: u32,
 ) -> Result<Agent, String> {
     let mut builder = Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(timeout))
-        .max_redirects(3)
+        .max_redirects(max_redirects)
         .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .user_agent(format!("spritz-cloud/{}", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false);
@@ -163,16 +190,17 @@ pub fn sync_feed(
     feed: &FeedSourceConfig,
     cache: &mut FeedHttpCache,
 ) -> Result<SyncOutcome, String> {
+    let redacted_url = redact_url_for_log(&feed.url);
     if !feed.url.trim().starts_with("https://") {
         return Err(format!(
-            "refusing non-HTTPS feed URL '{}' (plain http:// is never allowed)",
-            feed.url
+            "refusing non-HTTPS feed URL '{redacted_url}' (plain http:// is never allowed)"
         ));
     }
     if let Some(ref sig_url) = feed.signature_url {
         if !sig_url.trim().starts_with("https://") {
+            let redacted_sig_url = redact_url_for_log(sig_url);
             return Err(format!(
-                "refusing non-HTTPS signature URL '{sig_url}' (plain http:// is never allowed)"
+                "refusing non-HTTPS signature URL '{redacted_sig_url}' (plain http:// is never allowed)"
             ));
         }
     }
@@ -190,14 +218,14 @@ pub fn sync_feed(
 
     let resp = req
         .call()
-        .map_err(|e| format!("HTTPS request to '{}' failed: {e}", feed.url))?;
+        .map_err(|e| format!("HTTPS request to '{redacted_url}' failed: {e}"))?;
 
     let status = resp.status().as_u16();
     if status == 304 {
         return Ok(SyncOutcome::NotModified);
     }
     if !(200..300).contains(&status) {
-        return Err(format!("HTTP {} while fetching '{}'", status, feed.url));
+        return Err(format!("HTTP {status} while fetching '{redacted_url}'"));
     }
 
     let new_etag = resp
@@ -212,26 +240,27 @@ pub fn sync_feed(
         .map(String::from);
 
     let feed_bytes = read_bounded(resp.into_body().into_reader(), feed.policy.max_file_bytes)
-        .map_err(|e| format!("failed reading body from '{}': {e}", feed.url))?;
+        .map_err(|e| format!("failed reading body from '{redacted_url}': {e}"))?;
 
     // Optional detached Ed25519 signature fetch & verification before writing anything to disk.
     let mut verified_serial: Option<u64> = None;
     let sig_bytes = if let Some(ref sig_url) = feed.signature_url {
+        let redacted_sig_url = redact_url_for_log(sig_url);
         let mut sreq = agent.get(sig_url);
         if let Some(ref token) = feed.bearer_token {
             sreq = sreq.header("Authorization", &format!("Bearer {token}"));
         }
         let sresp = sreq
             .call()
-            .map_err(|e| format!("HTTPS request to signature '{sig_url}' failed: {e}"))?;
+            .map_err(|e| format!("HTTPS request to signature '{redacted_sig_url}' failed: {e}"))?;
         let sstatus = sresp.status().as_u16();
         if !(200..300).contains(&sstatus) {
             return Err(format!(
-                "HTTP {sstatus} while fetching signature '{sig_url}'"
+                "HTTP {sstatus} while fetching signature '{redacted_sig_url}'"
             ));
         }
         let sb = read_bounded(sresp.into_body().into_reader(), MAX_SIG_DOWNLOAD_BYTES)
-            .map_err(|e| format!("failed reading signature from '{sig_url}': {e}"))?;
+            .map_err(|e| format!("failed reading signature from '{redacted_sig_url}': {e}"))?;
         if !feed.policy.public_keys_hex.is_empty() {
             let sig_text = std::str::from_utf8(&sb)
                 .map_err(|_| "downloaded signature is not valid UTF-8".to_string())?;
@@ -417,8 +446,41 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
             Duration::from_secs(5),
             Some(&ca_path),
             SafeResolver::with_loopback_for_test(true),
+            3,
         )
         .unwrap()
+    }
+
+    pub(crate) fn build_loopback_no_redirect_test_agent(dir: &Path) -> Agent {
+        let ca_path = dir.path_or_self().join("test-ca.pem");
+        fs::write(&ca_path, TEST_CA_PEM).unwrap();
+        build_agent_with_resolver(
+            Duration::from_secs(5),
+            Some(&ca_path),
+            SafeResolver::with_loopback_for_test(true),
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn redact_url_for_log_strips_userinfo_path_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_log("https://ntfy.sh/my-secret-topic?auth=tok123#frag"),
+            "https://ntfy.sh"
+        );
+        assert_eq!(
+            redact_url_for_log("https://user:pass@hooks.slack.com:8443/services/T1/B2/SECRET"),
+            "https://hooks.slack.com:8443"
+        );
+        assert_eq!(
+            redact_url_for_log("https://[::1]:8443/v1/signals?k=v"),
+            "https://[::1]:8443"
+        );
+        assert_eq!(
+            redact_url_for_log("not a valid url with spaces"),
+            "<redacted-url>"
+        );
     }
 
     trait PathExt {
@@ -641,6 +703,7 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
             Duration::from_secs(5),
             Some(&ca_path),
             SafeResolver::with_loopback_for_test(true),
+            3,
         )
         .unwrap();
         let mut cache = FeedHttpCache::default();

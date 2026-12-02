@@ -30,7 +30,10 @@ use ureq::Agent;
 
 use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
 use metrics::{load_status_snapshot, render_human_status, render_prometheus, CloudTelemetry};
-use sync::{atomic_write_file_mode, build_agent, sync_feed, FeedHttpCache, SyncOutcome};
+use sync::{
+    atomic_write_file_mode, build_agent, build_no_redirect_agent, redact_url_for_log, sync_feed,
+    FeedHttpCache, SyncOutcome,
+};
 use upstream::{UpstreamEventSender, UpstreamUploaderHandle};
 use webhook::{WebhookDispatcherHandle, WebhookEventSender};
 
@@ -312,12 +315,24 @@ fn execute(cli: Cli) -> Result<(), String> {
     }
 }
 
+fn emit_config_warnings(log_format: LogFormat, warnings: &[String]) {
+    for warning in warnings {
+        emit_log(
+            log_format,
+            "warn",
+            "config_warning",
+            || format!("[spritz-cloud] warn: {warning}"),
+            || json!({ "warning": warning }),
+        );
+    }
+}
+
 fn run_test_webhook(config_path: &Path, webhook_name: &str) -> Result<(), String> {
     let ctx = CloudConfig::load_for_webhook_test(config_path, webhook_name)?;
     for warning in &ctx.warnings {
         eprintln!("warning: {warning}");
     }
-    let agent = build_agent(ctx.request_timeout, ctx.ca_cert.as_deref())?;
+    let agent = build_no_redirect_agent(ctx.request_timeout, ctx.ca_cert.as_deref())?;
     let ts_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -336,7 +351,7 @@ fn run_test_webhook(config_path: &Path, webhook_name: &str) -> Result<(), String
     println!(
         "Webhook '{}' test delivery OK -> {} (format={})",
         ctx.webhook.name,
-        ctx.webhook.url,
+        redact_url_for_log(&ctx.webhook.url),
         ctx.webhook.format.as_str()
     );
     Ok(())
@@ -511,6 +526,9 @@ fn run_status(
 
 fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), String> {
     let cfg = CloudConfig::from_file(config_path)?;
+    for warning in &cfg.warnings {
+        eprintln!("warning: {warning}");
+    }
     if cfg.feeds.is_empty() {
         return Err("no enabled feeds found in cloud config".into());
     }
@@ -727,8 +745,8 @@ impl CloudRuntime {
             return Err("no enabled feeds or signal_socket found in cloud config".into());
         }
         let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
-        let webhook_agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
-        let upstream_agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+        let webhook_agent = build_no_redirect_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+        let upstream_agent = build_no_redirect_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
         let log_format = log_format_override.unwrap_or(cfg.log_format);
         let shared_log_format = Arc::new(AtomicU8::new(log_format_to_u8(log_format)));
         let telemetry = Arc::new(CloudTelemetry::new(VERSION, &cfg));
@@ -849,7 +867,7 @@ impl CloudRuntime {
                 return;
             }
         };
-        let new_webhook_agent = match build_agent(
+        let new_webhook_agent = match build_no_redirect_agent(
             new_cfg.request_timeout,
             new_cfg.ca_cert.as_deref(),
         ) {
@@ -869,7 +887,7 @@ impl CloudRuntime {
                 return;
             }
         };
-        let new_upstream_agent = match build_agent(
+        let new_upstream_agent = match build_no_redirect_agent(
             new_cfg.request_timeout,
             new_cfg.ca_cert.as_deref(),
         ) {
@@ -960,6 +978,7 @@ impl CloudRuntime {
         self.next_due = vec![Instant::now(); count];
         self.consecutive_failures = vec![0; count];
         self.flush_telemetry(true);
+        emit_config_warnings(self.log_format, &self.cfg.warnings);
 
         emit_log(
             self.log_format,
@@ -1012,6 +1031,7 @@ impl CloudRuntime {
 fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Result<(), String> {
     let initial_cfg = CloudConfig::from_file(config_path)?;
     let mut rt = CloudRuntime::from_config(initial_cfg, log_format_override)?;
+    emit_config_warnings(rt.log_format, &rt.cfg.warnings);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let reload_requested = Arc::new(AtomicBool::new(false));
