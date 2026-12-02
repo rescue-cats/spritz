@@ -48,7 +48,7 @@ jobs:
         run: ./scripts/test-docker.sh
 
   security-gate:
-    name: Cargo Audit & Live 17-Vector Security Gate
+    name: Cargo Audit & Live 22-Vector Security Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -62,7 +62,7 @@ jobs:
       - name: Audit Cargo dependencies (RustSec)
         run: cargo audit
 
-      - name: Run live 17-vector spritz security gate
+      - name: Run live 22-vector spritz security gate
         run: ./scripts/security-check-docker.sh
 
   test-deb:
@@ -74,3 +74,13 @@ jobs:
 
       - name: Build .deb and verify signed APT install inside Debian
         run: ./scripts/test-deb-docker.sh
+
+  test-rpm:
+    name: RPM .rpm & DNF Install E2E Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build .rpm and verify dnf install inside AlmaLinux 9
+        run: ./scripts/test-rpm-docker.sh

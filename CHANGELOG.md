@@ -9,6 +9,37 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-02
+
+Feature release introducing privilege-separated threat & allowlist feeds via the zero-capability `spritz-cloud` companion (`CapEff=0`, Ed25519 verification, strict HTTPS/SSRF guardrails), local `AF_UNIX` ban-signal IPC, opt-in alert webhooks and batched HTTPS upstream reporting, zero-port `spritz-cloud` observability (`status`, JSON, Prometheus textfile), 16 curated embedded jails (`spritz init` / `spritz jail`), container `journald_matches`, RPM/DNF signed repo & multi-arch GHCR packaging, and an expanded 22-vector live security gate.
+
+### Added
+- **Batched HTTPS fleet/upstream signal uploader (`[upstream]` in `spritz-cloud` + `spritz-proto::ipc::SignalBatch`)**: Opt-in bounded background uploader that batches validated local `AF_UNIX` `signal_socket` events (`max_batch_size`, `flush_interval`, `events`/`jails`/`min_strike` filters, optional `node_id` or anonymous mode) and posts versioned `SignalBatch` JSON envelopes over strict HTTPS-only + SSRF-safe transport with exponential retry backoff, oldest-event shedding under outages, `SIGHUP` reload, and graceful shutdown flushing.
+- **Zero-port `spritz-cloud` observability (`state_path`, `metrics_path`, and `spritz-cloud status`)**: Atomic JSON status snapshot (`0640`) and Prometheus `node_exporter` textfile (`0644`) exporting feed sync health, IPC counters, webhook delivery/rate-limit counters, and upstream batch metrics, plus `spritz-cloud status [--json | --prometheus]`.
+- **GPG-signed YUM/DNF RPM repository & container deployment templates**: Added `scripts/build-rpm-repo.sh` (signed `.rpm` headers via `rpmsign`, `createrepo_c` per-arch repodata, detached `repomd.xml.asc`, `rpm/gpg.key`, and `rpm/spritz.repo`), wired automated APT + RPM repository publishing to `gh-pages` in `.github/workflows/release.yml`, expanded `scripts/test-rpm-docker.sh` to verify `dnf install`/`upgrade` from a GPG-signed repo (`gpgcheck=1`, `repo_gpgcheck=1`), and added hardened `deploy/docker-compose.yml` and `deploy/kubernetes-daemonset.yaml` sidecar templates.
+- **Expanded live security gate (19 -> 22 vectors)**: Added live verification of allowlist feed `/0` poisoning & Ed25519 tamper resistance (Vector 20), `spritz-cloud` webhook/upstream HTTPS-only + loopback/IMDS SSRF + `max_per_minute` rate-limit enforcement (Vector 21), and `AF_UNIX` IPC target spoofing & oversized datagram rejection (Vector 22).
+- **Allowlist feeds (`[feeds.<name>].mode = "allow"`)**: Dynamic CIDR allowlists (e.g., Cloudflare, Fastly, office/VPN ranges) load verified CIDRs directly into kernel `ignore_v4` / `ignore_v6` `return` sets and userspace ignore protection (blocking reactive bans, prefix coalescing, and block-feed drops while still enforcing hard `/8` v4 and `/16` v6 prefix floors, Ed25519 verification, and `max_age` staleness expiry).
+- **HTTPS/SSRF-safe alert webhooks (`[webhooks.<name>]` in `spritz-cloud`)**: Opt-in Slack, Discord, and generic JSON webhooks fed by local `AF_UNIX` `signal_socket` events with bounded async queuing, per-webhook sliding-window rate limiting (`max_per_minute`), `events` / `jails` / `min_strike` filters, optional `bearer_token`, and strict HTTPS-only + SSRF protection.
+- **Container & custom journald field selectors (`[jails.<name>].journald_matches`)**: Support validated `FIELD=VALUE` `journalctl` match filters (e.g., `CONTAINER_NAME=my-nginx`) for Docker/Podman containers logging to `systemd-journald`.
+- **RPM packaging & multi-arch GHCR container publishing**: Added `scripts/package-rpm.sh`, `scripts/test-rpm-docker.sh` (AlmaLinux 9 E2E), CI `test-rpm` job, `.rpm` release assets (`x86_64` & `aarch64`), and multi-arch `linux/amd64,linux/arm64` GHCR publishing for `spritz` and zero-capability `spritz-cloud` (`packaging/docker/Dockerfile.release` & `Dockerfile` `runtime-cloud` stage).
+- **Privilege-separated threat feeds (`[feeds.<name>]`) & zero-capability `spritz-cloud` companion**:
+  - Dedicated `feed_v4` / `feed_v6` `nftables` interval sets (`policy memory;`, evaluated after `ignore_*` allowlists) with hard prefix floors (`/8` IPv4, `/16` IPv6), special-range stripping, entry caps, `max_age` staleness fail-open, live inotify reload, and Prometheus/JSON metrics.
+  - Cryptographic Ed25519 detached `.sig` verification (`spritz-proto`) binding `feed_id`, authenticated `key_id` (zero-downtime multi-key rotation via `public_keys = [...]`), monotonic `serial` (anti-rollback), and `expires_at` inside both `spritz-cloud` and offline `spritz` core, with anti-rollback serial seeding from verified on-disk `.sig` files across restarts and one-shot syncs.
+  - Ed25519 feed publishing CLI (`spritz-cloud keygen`, `spritz-cloud sign`, `spritz-cloud verify`) that pre-validates feeds before signing and supports multi-key verification.
+  - Opt-in versioned local `AF_UNIX` `SOCK_DGRAM` IPC (`spritz-proto::ipc`, `[global].signal_socket = "/run/spritz/signals.sock"`) enabling non-blocking, fire-and-forget delivery of committed ban signals and periodic status snapshots from offline `spritz` core to zero-capability `spritz-cloud`.
+  - Strict HTTPS-only `spritz-cloud` companion (`CapEff=0`, SSRF blocking against loopback/link-local/IMDS, optional internal `ca_cert`, structured `--log-format json`, jittered exponential retry backoff, and Debian `spritz-cloud` `.deb` package with `spritz.service.d/10-spritz-cloud.conf` systemd drop-in).
+- **Curated jail catalog & CLI workflow**: 16 CI-audited drop-in jail profiles embedded in `spritz` (`spritz init`, `spritz jail list|show|enable|disable`) and installed to `/usr/share/spritz/jails/`.
+- **Expanded CrowdSec comparison & live 19-vector security gate**: Added CrowdSec Community Edition to head-to-head performance and 18-vector security comparison benchmarks, plus live feed packet-drop, Ed25519 substitution/rollback replay, and zero-cap isolation E2E gates.
+
+### Fixed
+- Fixed systemd group permission handoff between `spritz.service` (`DynamicUser=yes`) and `spritz-cloud` (`/var/lib/spritz/feeds`, `0750 spritz-cloud:spritz`) by shipping `spritz.service.d/10-spritz-cloud.conf` (`SupplementaryGroups=spritz`) in the `spritz-cloud` package.
+- Added `spritz-cloud` static musl archives, `.deb`, and `.rpm` packages to automated GitHub Releases in `.github/workflows/release.yml`.
+- Enforced bounded `O_NONBLOCK` + `S_ISREG` regular-file reads when loading `cloud.toml` and `ca_cert` in `spritz-cloud`.
+
+### Changed
+- Streamlined `.github/workflows/release.yml` to focus purely on building and publishing static binaries, `.deb`/`.rpm` packages, signed APT/RPM repositories, and multi-arch GHCR images—removing release-time benchmarks, duplicate security-gate runs (already enforced in `.github/workflows/ci.yml`), and the post-release `chore/release-sync-*` PR against `main`.
+- Consolidated shared duration parsing, RFC 3339 timestamp formatting, bounded regular-file reading, and special/SSRF IP classification into `spritz-proto::util`, removed unused internal methods, gated feed-signing helpers behind the `signing` feature, and moved feed reloading off the main log-ingestion thread onto `nft-writer`.
+
 ## [2.0.0] - 2026-12-01
 
 Major security hardening and kernel scalability release introducing 4-layer `nftables` ban-set flood protection, complete removal of per-element `nftables` counters (eliminating per-CPU slab allocation per banned IP), hardened shipped log-matching patterns, and expanded 9-workload performance and 17-vector live security suites.
@@ -156,7 +187,9 @@ First production-ready general availability release of `spritz`, establishing th
 ### Added
 - Initial release: zero-DB, zero-timer Linux `nftables` timeout-set intrusion prevention daemon with lockout-proof `raw` prerouting hook, IPv4 `/32` & IPv6 `/64` banning, file & `systemd-journald` tailing, CLI management commands, and CI/release automation.
 
-[Unreleased]: https://github.com/rescue-cats/spritz/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/rescue-cats/spritz/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/rescue-cats/spritz/compare/v2.0.0...v2.1.0
+[2.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/rescue-cats/spritz/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.3...v1.0.0
 [1.0.0-rc.3]: https://github.com/rescue-cats/spritz/compare/v1.0.0-rc.2...v1.0.0-rc.3

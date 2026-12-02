@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use spritz_proto::util::{is_special_v4_addr, is_special_v6_prefix48, is_special_v6_prefix64};
 
 /// Normalized ban target stored in nftables O(1) hash sets:
 /// - IPv4: exact `/32` host address, or coalesced `/24` network prefix
@@ -113,10 +114,10 @@ impl IpKey {
     /// - IPv6: `::/64` (and `::/48`), `fe80::/10`, `ff00::/8`
     pub fn is_unbannable_special(&self) -> bool {
         match *self {
-            IpKey::V4(v4) => is_unbannable_v4(v4),
-            IpKey::V4Prefix24(p) => is_unbannable_v4(Ipv4Addr::new(p[0], p[1], p[2], 0)),
-            IpKey::V6Prefix(prefix) => is_unbannable_v6_prefix_bytes(prefix),
-            IpKey::V6Prefix48(prefix) => is_unbannable_v6_prefix48_bytes(prefix),
+            IpKey::V4(v4) => is_special_v4_addr(v4),
+            IpKey::V4Prefix24(p) => is_special_v4_addr(Ipv4Addr::new(p[0], p[1], p[2], 0)),
+            IpKey::V6Prefix(prefix) => is_special_v6_prefix64(prefix),
+            IpKey::V6Prefix48(prefix) => is_special_v6_prefix48(prefix),
         }
     }
 
@@ -140,10 +141,6 @@ impl IpKey {
         }
     }
 
-    pub fn is_v4(&self) -> bool {
-        matches!(self, IpKey::V4(_) | IpKey::V4Prefix24(_))
-    }
-
     pub fn as_ip(&self) -> IpAddr {
         match *self {
             IpKey::V4(v4) => IpAddr::V4(v4),
@@ -162,23 +159,15 @@ impl fmt::Display for IpKey {
 
 pub fn is_unbannable_special(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => is_unbannable_v4(v4),
+        IpAddr::V4(v4) => is_special_v4_addr(v4),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                is_unbannable_v4(v4)
+                is_special_v4_addr(v4)
             } else {
-                is_unbannable_v6_prefix_bytes(v6_prefix_bytes(v6))
+                is_special_v6_prefix64(v6_prefix_bytes(v6))
             }
         }
     }
-}
-
-fn is_unbannable_v4(v4: Ipv4Addr) -> bool {
-    let first = v4.octets()[0];
-    // 0.0.0.0/8 (this network / unspecified), 127.0.0.0/8 (loopback),
-    // 169.254.0.0/16 (RFC 3927 link-local, incl. cloud IMDS 169.254.169.254 & VPC DNS),
-    // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
-    first == 0 || first == 127 || v4.is_link_local() || first >= 224
 }
 
 #[inline]
@@ -211,30 +200,6 @@ fn v6_prefix48_to_addr(prefix: [u8; 6]) -> Ipv6Addr {
         prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
     ])
-}
-
-#[inline]
-fn is_unbannable_v6_prefix_bytes(prefix: [u8; 8]) -> bool {
-    // ::/64 (unspecified, ::1 loopback, IPv4-compatible)
-    let is_zero_64 = prefix == [0u8; 8];
-    // fe80::/10 (link-local)
-    let is_link_local = prefix[0] == 0xfe && (prefix[1] & 0xc0) == 0x80;
-    // ff00::/8 (multicast)
-    let is_multicast = prefix[0] == 0xff;
-    is_zero_64 || is_link_local || is_multicast
-}
-
-#[inline]
-fn is_unbannable_v6_prefix48_bytes(prefix: [u8; 6]) -> bool {
-    let is_zero_48 = prefix == [0u8; 6];
-    let is_link_local = prefix[0] == 0xfe && (prefix[1] & 0xc0) == 0x80;
-    let is_multicast = prefix[0] == 0xff;
-    is_zero_48 || is_link_local || is_multicast
-}
-
-/// Mask an IPv6 address down to its `/64` network prefix (clearing the lower 64 bits).
-pub fn mask_v6_64(v6: Ipv6Addr) -> Ipv6Addr {
-    v6_prefix_to_addr(v6_prefix_bytes(v6))
 }
 
 /// Parse an IP or CIDR string into an `IpNet`. Single IPs become `/32` or `/128`,
@@ -345,51 +310,15 @@ pub struct IgnoreList {
     v6_prefix48_ranges: Vec<(u64, u64)>,
 }
 
-fn merge_u32_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+fn merge_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>, sat_add_one: fn(T) -> T) -> Vec<(T, T)> {
     if ranges.is_empty() {
         return ranges;
     }
     ranges.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    let mut merged: Vec<(T, T)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
         if let Some(last) = merged.last_mut() {
-            if start <= last.1.saturating_add(1) {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        merged.push((start, end));
-    }
-    merged
-}
-
-fn merge_u64_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    if ranges.is_empty() {
-        return ranges;
-    }
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1.saturating_add(1) {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        merged.push((start, end));
-    }
-    merged
-}
-
-fn merge_u128_ranges(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
-    if ranges.is_empty() {
-        return ranges;
-    }
-    ranges.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1.saturating_add(1) {
+            if start <= sat_add_one(last.1) {
                 last.1 = last.1.max(end);
                 continue;
             }
@@ -441,11 +370,6 @@ impl IgnoreList {
         Ok(list)
     }
 
-    pub fn push_ip(&mut self, ip: IpAddr) {
-        self.push_ip_raw(ip);
-        self.normalize();
-    }
-
     fn push_ip_raw(&mut self, ip: IpAddr) {
         match ip {
             IpAddr::V4(v4) => self.v4.push(Ipv4Net::new(v4, 32).expect("valid /32")),
@@ -472,13 +396,14 @@ impl IgnoreList {
         self.v6.sort();
         self.v6.dedup();
 
-        self.v4_ranges = merge_u32_ranges(
+        self.v4_ranges = merge_ranges(
             self.v4
                 .iter()
                 .map(|net| (u32::from(net.network()), u32::from(net.broadcast())))
                 .collect(),
+            |x| x.saturating_add(1),
         );
-        self.v4_prefix24_ranges = merge_u32_ranges(
+        self.v4_prefix24_ranges = merge_ranges(
             self.v4
                 .iter()
                 .map(|net| {
@@ -487,14 +412,16 @@ impl IgnoreList {
                     (start, end)
                 })
                 .collect(),
+            |x| x.saturating_add(1),
         );
-        self.v6_ranges = merge_u128_ranges(
+        self.v6_ranges = merge_ranges(
             self.v6
                 .iter()
                 .map(|net| (u128::from(net.network()), u128::from(net.broadcast())))
                 .collect(),
+            |x| x.saturating_add(1),
         );
-        self.v6_prefix64_ranges = merge_u64_ranges(
+        self.v6_prefix64_ranges = merge_ranges(
             self.v6
                 .iter()
                 .map(|net| {
@@ -503,8 +430,9 @@ impl IgnoreList {
                     (start, end)
                 })
                 .collect(),
+            |x| x.saturating_add(1),
         );
-        self.v6_prefix48_ranges = merge_u64_ranges(
+        self.v6_prefix48_ranges = merge_ranges(
             self.v6
                 .iter()
                 .map(|net| {
@@ -513,6 +441,7 @@ impl IgnoreList {
                     (start, end)
                 })
                 .collect(),
+            |x| x.saturating_add(1),
         );
     }
 
@@ -567,6 +496,19 @@ impl IgnoreList {
         self.v4.extend_from_slice(&other.v4);
         self.v6.extend_from_slice(&other.v6);
         self.normalize();
+    }
+
+    /// Return a new `IgnoreList` combining `self` with additional CIDR prefixes (e.g. from
+    /// `mode = "allow"` threat feeds) while keeping `self` immutable.
+    pub fn with_extra_cidrs(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> Self {
+        if v4.is_empty() && v6.is_empty() {
+            return self.clone();
+        }
+        let mut combined = self.clone();
+        combined.v4.extend_from_slice(v4);
+        combined.v6.extend_from_slice(v6);
+        combined.normalize();
+        combined
     }
 }
 

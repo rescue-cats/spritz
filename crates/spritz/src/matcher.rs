@@ -301,30 +301,6 @@ impl JailMatcher {
         None
     }
 
-    fn match_individual(&self, capped: &str, truncated: bool) -> Option<IpAddr> {
-        let mut checked_ignore = false;
-        for compiled in &self.fail_regexes {
-            if truncated && compiled.end_anchored {
-                continue;
-            }
-            if let Some(caps) = compiled.regex.captures(capped) {
-                if !checked_ignore {
-                    checked_ignore = true;
-                    if self.is_ignored(capped) {
-                        return None;
-                    }
-                }
-                if let Some(m) = caps.get(compiled.ip_group) {
-                    let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
-                    if let Ok(ip) = IpAddr::from_str(raw) {
-                        return Some(ip);
-                    }
-                }
-            }
-        }
-        None
-    }
-
     /// Inspect a single log line using a caller-owned `MatchScratch` buffer (zero heap
     /// allocations on both matching and non-matching lines).
     pub fn match_line_with_scratch(
@@ -429,74 +405,8 @@ impl JailMatcher {
     /// Inspect a single log line and return the extracted `IpAddr` if a fail pattern matches
     /// (and no ignore pattern matches).
     pub fn match_line(&self, line: &str) -> Option<IpAddr> {
-        let truncated = self.is_truncated(line);
-        if truncated && self.all_end_anchored {
-            return None;
-        }
-        let capped = truncate_utf8(line, self.max_line_bytes);
-
-        if let Some(ref combined) = self.combined_fail {
-            if truncated && self.any_end_anchored {
-                return self.match_individual(capped, truncated);
-            }
-            if let Some(caps) = combined.regex.captures(capped) {
-                if self.is_ignored(capped) {
-                    return None;
-                }
-                for &group in &combined.ip_groups {
-                    if let Some(m) = caps.get(group) {
-                        let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
-                        if let Ok(ip) = IpAddr::from_str(raw) {
-                            return Some(ip);
-                        }
-                    }
-                }
-                return self.match_individual(capped, truncated);
-            }
-            return None;
-        }
-
-        if let Some(ref set) = self.fail_set {
-            if !set.is_match(capped) {
-                return None;
-            }
-            if self.is_ignored(capped) {
-                return None;
-            }
-            for idx in set.matches(capped) {
-                let compiled = &self.fail_regexes[idx];
-                if truncated && compiled.end_anchored {
-                    continue;
-                }
-                if let Some(caps) = compiled.regex.captures(capped) {
-                    if let Some(m) = caps.get(compiled.ip_group) {
-                        let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
-                        if let Ok(ip) = IpAddr::from_str(raw) {
-                            return Some(ip);
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-
-        if let Some(compiled) = self.fail_regexes.first() {
-            if truncated && compiled.end_anchored {
-                return None;
-            }
-            if let Some(caps) = compiled.regex.captures(capped) {
-                if self.is_ignored(capped) {
-                    return None;
-                }
-                if let Some(m) = caps.get(compiled.ip_group) {
-                    let raw = m.as_str().trim_start_matches('[').trim_end_matches(']');
-                    if let Ok(ip) = IpAddr::from_str(raw) {
-                        return Some(ip);
-                    }
-                }
-            }
-        }
-        None
+        let mut scratch = self.new_scratch();
+        self.match_line_with_scratch(line, &mut scratch)
     }
 }
 

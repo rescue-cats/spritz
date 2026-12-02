@@ -1,0 +1,11 @@
+# Curated spritz jail: ProFTPD login failures
+
+[jails.proftpd]
+enabled = true
+log_path = "/var/log/proftpd/proftpd.log"
+max_retries = 5
+find_time = "10m"
+ban_time = "1h"
+fail_regexes = [
+    '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+ [^\s]+ proftpd\[\d+\] [^\s]+ \([^\s\[]+\[<HOST>\]\): (?:USER [^\n]*: no such user found|USER [^\n]* \(Login failed\): Incorrect password)\.?$',
+]

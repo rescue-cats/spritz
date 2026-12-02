@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as FmtWrite;
+use std::fmt::{self, Write as FmtWrite};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -16,11 +17,114 @@ use crate::logging::emit_json_log;
 
 pub const SET_IGNORE_V4: &str = "ignore_v4";
 pub const SET_IGNORE_V6: &str = "ignore_v6";
+pub const SET_FEED_V4: &str = "feed_v4";
+pub const SET_FEED_V6: &str = "feed_v6";
 pub const SET_BANNED_V4: &str = "banned_v4";
 pub const SET_BANNED_V4_24: &str = "banned_v4_24";
 pub const SET_BANNED_V6: &str = "banned_v6";
 pub const SET_BANNED_V6_48: &str = "banned_v6_48";
 pub const CHAIN_PREROUTING: &str = "prerouting";
+
+/// Structured error returned by [`NftClient`] operations so callers can distinguish
+/// missing-table recovery, upgrade migration, and systemic failures without string parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NftError {
+    /// Invalid identifier, comment, interface name, or IP key.
+    InvalidInput(String),
+    /// Failed to spawn, pipe to, or wait on the `nft` binary.
+    Io(String),
+    /// The `nftables` table or set is missing (e.g. after external `nft flush ruleset`).
+    MissingTableOrSet { status: String, stderr: String },
+    /// A table/set already exists with incompatible flags (upgrade migration trigger).
+    AlreadyExists { status: String, stderr: String },
+    /// Missing `CAP_NET_ADMIN` or kernel permission error.
+    PermissionDenied { status: String, stderr: String },
+    /// Kernel set or netlink memory capacity exhausted.
+    CapacityExhausted { status: String, stderr: String },
+    /// Any other non-zero exit from `nft` (e.g. single-entry syntax/element failure).
+    CommandFailed { status: String, stderr: String },
+    /// Failed to parse `nft -j` JSON status output.
+    Parse(String),
+}
+
+impl NftError {
+    pub fn classify_exit(status: impl fmt::Display, stderr: &str) -> Self {
+        let status = status.to_string();
+        let trimmed = stderr.trim().to_string();
+        if trimmed.contains("No such file or directory") || trimmed.contains("does not exist") {
+            Self::MissingTableOrSet {
+                status,
+                stderr: trimmed,
+            }
+        } else if trimmed.contains("File exists") {
+            Self::AlreadyExists {
+                status,
+                stderr: trimmed,
+            }
+        } else if trimmed.contains("Operation not permitted")
+            || trimmed.contains("Permission denied")
+        {
+            Self::PermissionDenied {
+                status,
+                stderr: trimmed,
+            }
+        } else if trimmed.contains("No space left on device")
+            || trimmed.contains("Cannot allocate memory")
+            || trimmed.contains("No buffer space available")
+        {
+            Self::CapacityExhausted {
+                status,
+                stderr: trimmed,
+            }
+        } else {
+            Self::CommandFailed {
+                status,
+                stderr: trimmed,
+            }
+        }
+    }
+
+    /// Returns `true` when the `nftables` table or one of its sets is missing in the kernel.
+    pub fn is_missing_table_or_set(&self) -> bool {
+        matches!(self, Self::MissingTableOrSet { .. })
+    }
+
+    /// Returns `true` when the error is systemic (missing table, missing `CAP_NET_ADMIN`,
+    /// spawn/pipe failure, or kernel set/memory exhaustion), so per-entry fallback retries
+    /// would be futile and would only stall the writer thread.
+    pub fn is_systemic(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_)
+                | Self::MissingTableOrSet { .. }
+                | Self::PermissionDenied { .. }
+                | Self::CapacityExhausted { .. }
+        )
+    }
+}
+
+impl fmt::Display for NftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) | Self::Io(msg) | Self::Parse(msg) => f.write_str(msg),
+            Self::MissingTableOrSet { status, stderr }
+            | Self::AlreadyExists { status, stderr }
+            | Self::PermissionDenied { status, stderr }
+            | Self::CapacityExhausted { status, stderr }
+            | Self::CommandFailed { status, stderr } => {
+                write!(f, "nft exited with {status}: {stderr}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NftError {}
+
+impl From<NftError> for String {
+    fn from(err: NftError) -> Self {
+        err.to_string()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NftClient {
@@ -54,6 +158,18 @@ pub struct TableStatus {
     pub total_dropped_packets_v6: u64,
     #[serde(default)]
     pub total_dropped_bytes_v6: u64,
+    #[serde(default)]
+    pub feed_v4_count: usize,
+    #[serde(default)]
+    pub feed_v6_count: usize,
+    #[serde(default)]
+    pub feed_dropped_packets_v4: u64,
+    #[serde(default)]
+    pub feed_dropped_bytes_v4: u64,
+    #[serde(default)]
+    pub feed_dropped_packets_v6: u64,
+    #[serde(default)]
+    pub feed_dropped_bytes_v6: u64,
 }
 
 impl NftClient {
@@ -61,9 +177,9 @@ impl NftClient {
         nft_bin: impl Into<PathBuf>,
         table_name: impl Into<String>,
         dry_run: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, NftError> {
         let table_name = table_name.into();
-        validate_nft_ident(&table_name, "nft_table")?;
+        validate_nft_ident(&table_name, "nft_table").map_err(NftError::InvalidInput)?;
         Ok(Self {
             nft_bin: nft_bin.into(),
             table_name,
@@ -77,36 +193,8 @@ impl NftClient {
         self
     }
 
-    pub fn set_log_format(&mut self, log_format: LogFormat) {
-        self.log_format = log_format;
-    }
-
-    pub fn is_missing_table_or_set_error(err: &str) -> bool {
-        if err.contains("failed to spawn") {
-            return false;
-        }
-        err.contains("No such file or directory") || err.contains("does not exist")
-    }
-
-    /// Returns `true` when an `nft` error is systemic (e.g. missing table, missing `CAP_NET_ADMIN`,
-    /// spawn failure, or kernel set/memory capacity exhaustion), so per-entry fallback retries
-    /// would be futile and would only stall the writer thread.
-    pub fn is_systemic_error(err: &str) -> bool {
-        Self::is_missing_table_or_set_error(err)
-            || err.contains("Operation not permitted")
-            || err.contains("Permission denied")
-            || err.contains("failed to spawn")
-            || err.contains("No space left on device")
-            || err.contains("Cannot allocate memory")
-            || err.contains("No buffer space available")
-    }
-
     pub fn table_name(&self) -> &str {
         &self.table_name
-    }
-
-    pub fn nft_bin(&self) -> &Path {
-        &self.nft_bin
     }
 
     /// Build the idempotent initialization script (without interface ignore rules).
@@ -124,6 +212,18 @@ impl NftClient {
         ignores: &IgnoreList,
         ignore_interfaces: &[String],
     ) -> Result<String, String> {
+        self.build_init_script_with_options(ignores, ignore_interfaces, false)
+    }
+
+    /// Build the idempotent initialization script with optional `iifname` ignore rules and
+    /// optional bulk `[feeds]` interval sets (`feed_v4` / `feed_v6`).
+    /// Emits ZERO feed sets/rules when `enable_feeds` is `false`.
+    pub fn build_init_script_with_options(
+        &self,
+        ignores: &IgnoreList,
+        ignore_interfaces: &[String],
+        enable_feeds: bool,
+    ) -> Result<String, String> {
         for iface in ignore_interfaces {
             validate_interface_name(iface, "ignore_interfaces")?;
         }
@@ -137,6 +237,14 @@ impl NftClient {
         s.push_str(&format!(
             "add set inet {t} {SET_IGNORE_V6} {{ type ipv6_addr; flags interval; auto-merge; }}\n"
         ));
+        if enable_feeds {
+            s.push_str(&format!(
+                "add set inet {t} {SET_FEED_V4} {{ type ipv4_addr; flags interval; auto-merge; policy memory; }}\n"
+            ));
+            s.push_str(&format!(
+                "add set inet {t} {SET_FEED_V6} {{ type ipv6_addr; flags interval; auto-merge; policy memory; }}\n"
+            ));
+        }
         s.push_str(&format!(
             "add set inet {t} {SET_BANNED_V4} {{ type ipv4_addr; flags timeout; policy memory; }}\n"
         ));
@@ -188,6 +296,14 @@ impl NftClient {
         s.push_str(&format!(
             "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_IGNORE_V6} return\n"
         ));
+        if enable_feeds {
+            s.push_str(&format!(
+                "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_FEED_V4} counter drop\n"
+            ));
+            s.push_str(&format!(
+                "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_FEED_V6} counter drop\n"
+            ));
+        }
         s.push_str(&format!(
             "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_BANNED_V4} counter drop\n"
         ));
@@ -201,6 +317,37 @@ impl NftClient {
             "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:: @{SET_BANNED_V6_48} counter drop\n"
         ));
         Ok(s)
+    }
+
+    /// Build an atomic script that flushes and repopulates `feed_v4` / `feed_v6` inside one
+    /// `nft -f -` transaction (leaving `ignore_*`, `banned_*`, and `prerouting` counters untouched).
+    pub fn build_refresh_feeds_script(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> String {
+        const CHUNK_SIZE: usize = 512;
+        let t = &self.table_name;
+        let mut s = String::with_capacity(128 + (v4.len() + v6.len()) * 20);
+        let _ = writeln!(s, "flush set inet {t} {SET_FEED_V4}");
+        let _ = writeln!(s, "flush set inet {t} {SET_FEED_V6}");
+        for chunk in v4.chunks(CHUNK_SIZE) {
+            let _ = write!(s, "add element inet {t} {SET_FEED_V4} {{ ");
+            for (idx, net) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    s.push_str(", ");
+                }
+                let _ = write!(s, "{net}");
+            }
+            s.push_str(" }\n");
+        }
+        for chunk in v6.chunks(CHUNK_SIZE) {
+            let _ = write!(s, "add element inet {t} {SET_FEED_V6} {{ ");
+            for (idx, net) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    s.push_str(", ");
+                }
+                let _ = write!(s, "{net}");
+            }
+            s.push_str(" }\n");
+        }
+        s
     }
 
     /// Build a lightweight atomic script that refreshes ONLY `ignore_v4` / `ignore_v6`,
@@ -445,22 +592,21 @@ impl NftClient {
         )
     }
 
-    pub fn init(&self, ignores: &IgnoreList) -> Result<(), String> {
-        self.init_with_interfaces(ignores, &[])
-    }
-
-    pub fn init_with_interfaces(
+    pub fn init_with_options(
         &self,
         ignores: &IgnoreList,
         ignore_interfaces: &[String],
-    ) -> Result<(), String> {
-        let script = self.build_init_script_with_interfaces(ignores, ignore_interfaces)?;
+        enable_feeds: bool,
+    ) -> Result<(), NftError> {
+        let script = self
+            .build_init_script_with_options(ignores, ignore_interfaces, enable_feeds)
+            .map_err(NftError::InvalidInput)?;
         match self.apply_script(&script) {
             Ok(()) => Ok(()),
             // Seamless upgrade path from older spritz versions whose `banned_v4`/`banned_v6`
             // sets carried different flags (e.g. `counter;`): snapshot surviving active bans and
             // atomically recreate the table with the new lean set definitions.
-            Err(e) if !self.dry_run && e.contains("File exists") => {
+            Err(NftError::AlreadyExists { .. }) if !self.dry_run => {
                 let mut surviving: Vec<(IpKey, Duration, Option<String>)> = Vec::new();
                 if let Ok(st) = self.status() {
                     for b in st.bans {
@@ -491,13 +637,20 @@ impl NftClient {
         }
     }
 
-    pub fn refresh_ignores(&self, ignores: &IgnoreList) -> Result<(), String> {
+    pub fn refresh_ignores(&self, ignores: &IgnoreList) -> Result<(), NftError> {
         let script = self.build_refresh_ignores_script(ignores);
         self.apply_script(&script)
     }
 
-    pub fn ban(&self, key: IpKey, timeout: Duration, comment: &str) -> Result<(), String> {
-        let script = self.build_ban_script(key, timeout, comment)?;
+    pub fn refresh_feeds(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> Result<(), NftError> {
+        let script = self.build_refresh_feeds_script(v4, v6);
+        self.apply_script(&script)
+    }
+
+    pub fn ban(&self, key: IpKey, timeout: Duration, comment: &str) -> Result<(), NftError> {
+        let script = self
+            .build_ban_script(key, timeout, comment)
+            .map_err(NftError::InvalidInput)?;
         self.apply_script(&script)
     }
 
@@ -506,16 +659,10 @@ impl NftClient {
         key: IpKey,
         timeout: Duration,
         comment: Option<&str>,
-    ) -> Result<(), String> {
-        let script = self.build_ban_batch_with_evictions_script(&[(key, timeout, comment)], &[])?;
-        self.apply_script(&script)
-    }
-
-    pub fn ban_batch<S: AsRef<str>>(&self, bans: &[(IpKey, Duration, S)]) -> Result<(), String> {
-        if bans.is_empty() {
-            return Ok(());
-        }
-        let script = self.build_ban_batch_script(bans)?;
+    ) -> Result<(), NftError> {
+        let script = self
+            .build_ban_batch_with_evictions_script(&[(key, timeout, comment)], &[])
+            .map_err(NftError::InvalidInput)?;
         self.apply_script(&script)
     }
 
@@ -523,30 +670,32 @@ impl NftClient {
         &self,
         bans: &[(IpKey, Duration, Option<S>)],
         evictions: &[IpKey],
-    ) -> Result<(), String> {
+    ) -> Result<(), NftError> {
         if bans.is_empty() && evictions.is_empty() {
             return Ok(());
         }
-        let script = self.build_ban_batch_with_evictions_script(bans, evictions)?;
+        let script = self
+            .build_ban_batch_with_evictions_script(bans, evictions)
+            .map_err(NftError::InvalidInput)?;
         self.apply_script(&script)
     }
 
-    pub fn unban(&self, key: IpKey) -> Result<(), String> {
+    pub fn unban(&self, key: IpKey) -> Result<(), NftError> {
         let script = self.build_unban_script(key);
         self.apply_script(&script)
     }
 
-    pub fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), NftError> {
         let script = self.build_flush_script();
         self.apply_script(&script)
     }
 
-    pub fn teardown(&self) -> Result<(), String> {
+    pub fn teardown(&self) -> Result<(), NftError> {
         let script = self.build_teardown_script();
         self.apply_script(&script)
     }
 
-    pub fn apply_script(&self, script: &str) -> Result<(), String> {
+    pub fn apply_script(&self, script: &str) -> Result<(), NftError> {
         if self.dry_run {
             match self.log_format {
                 LogFormat::Text => eprintln!("[dry-run] nft -f - <<EOF\n{script}EOF"),
@@ -565,7 +714,9 @@ impl NftClient {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("failed to spawn '{}': {e}", self.nft_bin.display()))?;
+            .map_err(|e| {
+                NftError::Io(format!("failed to spawn '{}': {e}", self.nft_bin.display()))
+            })?;
 
         let stdin = child.stdin.take();
         let mut stderr = child.stderr.take();
@@ -610,40 +761,41 @@ impl NftClient {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("failed waiting on nft: {e}"));
+                return Err(NftError::Io(format!("failed waiting on nft: {e}")));
             }
         };
 
         if let Err(e) = write_res {
             // Ignore BrokenPipe so we surface nft's real stderr error when nft exits early.
             if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(format!("failed writing nft script to stdin: {e}"));
+                return Err(NftError::Io(format!(
+                    "failed writing nft script to stdin: {e}"
+                )));
             }
         }
 
         if !status.success() {
             let stderr_text = String::from_utf8_lossy(&stderr_buf);
-            return Err(format!(
-                "nft exited with {}: {}",
-                status,
-                stderr_text.trim()
-            ));
+            return Err(NftError::classify_exit(status, &stderr_text));
         }
         Ok(())
     }
 
-    pub fn status(&self) -> Result<TableStatus, String> {
+    pub fn status(&self) -> Result<TableStatus, NftError> {
         let output = Command::new(&self.nft_bin)
             .args(["-j", "list", "table", "inet", &self.table_name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .map_err(|e| format!("failed to run '{}': {e}", self.nft_bin.display()))?;
+            .map_err(|e| {
+                NftError::Io(format!("failed to run '{}': {e}", self.nft_bin.display()))
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if Self::is_missing_table_or_set_error(&stderr) {
+            let err = NftError::classify_exit(output.status, &stderr);
+            if err.is_missing_table_or_set() {
                 return Ok(TableStatus {
                     table: self.table_name.clone(),
                     exists: false,
@@ -654,18 +806,19 @@ impl NftClient {
                     total_dropped_bytes_v4: 0,
                     total_dropped_packets_v6: 0,
                     total_dropped_bytes_v6: 0,
+                    feed_v4_count: 0,
+                    feed_v6_count: 0,
+                    feed_dropped_packets_v4: 0,
+                    feed_dropped_bytes_v4: 0,
+                    feed_dropped_packets_v6: 0,
+                    feed_dropped_bytes_v6: 0,
                 });
             }
-            return Err(format!(
-                "nft -j list table inet {} failed ({}): {}",
-                self.table_name,
-                output.status,
-                stderr.trim()
-            ));
+            return Err(err);
         }
 
         let json_str = String::from_utf8_lossy(&output.stdout);
-        parse_table_status(&self.table_name, &json_str)
+        parse_table_status(&self.table_name, &json_str).map_err(NftError::Parse)
     }
 }
 
@@ -677,138 +830,142 @@ pub fn parse_table_status(table_name: &str, json_str: &str) -> Result<TableStatu
         .and_then(|v| v.as_array())
         .ok_or_else(|| "unexpected nft JSON: missing 'nftables' array".to_string())?;
 
-    let mut ignore_v4 = Vec::new();
-    let mut ignore_v6 = Vec::new();
-    let mut bans = Vec::new();
-    let mut total_dropped_packets_v4 = 0u64;
-    let mut total_dropped_bytes_v4 = 0u64;
-    let mut total_dropped_packets_v6 = 0u64;
-    let mut total_dropped_bytes_v6 = 0u64;
+    let mut status = TableStatus {
+        table: table_name.to_string(),
+        exists: true,
+        ignore_v4: Vec::new(),
+        ignore_v6: Vec::new(),
+        bans: Vec::new(),
+        total_dropped_packets_v4: 0,
+        total_dropped_bytes_v4: 0,
+        total_dropped_packets_v6: 0,
+        total_dropped_bytes_v6: 0,
+        feed_v4_count: 0,
+        feed_v6_count: 0,
+        feed_dropped_packets_v4: 0,
+        feed_dropped_bytes_v4: 0,
+        feed_dropped_packets_v6: 0,
+        feed_dropped_bytes_v6: 0,
+    };
 
     for item in items {
         if let Some(rule_obj) = item.get("rule") {
-            if rule_obj.get("chain").and_then(|v| v.as_str()) == Some(CHAIN_PREROUTING) {
-                if let Some(exprs) = rule_obj.get("expr").and_then(|v| v.as_array()) {
-                    let mut target_set: Option<&str> = None;
-                    let mut rule_packets = 0u64;
-                    let mut rule_bytes = 0u64;
-                    for expr in exprs {
-                        if let Some(m) = expr.get("match") {
-                            if let Some(right) = m.get("right").and_then(|v| v.as_str()) {
-                                if right == format!("@{SET_BANNED_V4}")
-                                    || right == format!("@{SET_BANNED_V4_24}")
-                                {
-                                    target_set = Some(SET_BANNED_V4);
-                                } else if right == format!("@{SET_BANNED_V6}")
-                                    || right == format!("@{SET_BANNED_V6_48}")
-                                {
-                                    target_set = Some(SET_BANNED_V6);
-                                }
-                            }
-                        } else if let Some(c) = expr.get("counter") {
-                            rule_packets = json_number_as_u64(c.get("packets")).unwrap_or(0);
-                            rule_bytes = json_number_as_u64(c.get("bytes")).unwrap_or(0);
-                        }
-                    }
-                    match target_set {
-                        Some(SET_BANNED_V4) => {
-                            total_dropped_packets_v4 =
-                                total_dropped_packets_v4.saturating_add(rule_packets);
-                            total_dropped_bytes_v4 =
-                                total_dropped_bytes_v4.saturating_add(rule_bytes);
-                        }
-                        Some(SET_BANNED_V6) => {
-                            total_dropped_packets_v6 =
-                                total_dropped_packets_v6.saturating_add(rule_packets);
-                            total_dropped_bytes_v6 =
-                                total_dropped_bytes_v6.saturating_add(rule_bytes);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            continue;
-        }
-
-        let Some(set_obj) = item.get("set") else {
-            continue;
-        };
-        let Some(name) = set_obj.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(elems) = set_obj.get("elem").and_then(|v| v.as_array()) else {
-            continue;
-        };
-
-        match name {
-            SET_IGNORE_V4 => {
-                for e in elems {
-                    if let Some(s) = format_ignore_elem(e) {
-                        ignore_v4.push(s);
-                    }
-                }
-            }
-            SET_IGNORE_V6 => {
-                for e in elems {
-                    if let Some(s) = format_ignore_elem(e) {
-                        ignore_v6.push(s);
-                    }
-                }
-            }
-            SET_BANNED_V4 => {
-                for e in elems {
-                    if let Some(entry) = parse_ban_elem(e, "ipv4") {
-                        bans.push(entry);
-                    }
-                }
-            }
-            SET_BANNED_V4_24 => {
-                for e in elems {
-                    if let Some(mut entry) = parse_ban_elem(e, "ipv4") {
-                        if !entry.ip.contains('/') {
-                            entry.ip.push_str("/24");
-                        }
-                        bans.push(entry);
-                    }
-                }
-            }
-            SET_BANNED_V6 => {
-                for e in elems {
-                    if let Some(mut entry) = parse_ban_elem(e, "ipv6") {
-                        if !entry.ip.contains('/') {
-                            entry.ip.push_str("/64");
-                        }
-                        bans.push(entry);
-                    }
-                }
-            }
-            SET_BANNED_V6_48 => {
-                for e in elems {
-                    if let Some(mut entry) = parse_ban_elem(e, "ipv6") {
-                        if !entry.ip.contains('/') {
-                            entry.ip.push_str("/48");
-                        }
-                        bans.push(entry);
-                    }
-                }
-            }
-            _ => {}
+            accumulate_prerouting_rule_drops(rule_obj, &mut status);
+        } else if let Some(set_obj) = item.get("set") {
+            accumulate_set_elements(set_obj, &mut status);
         }
     }
 
-    bans.sort_by(|a, b| a.ip.cmp(&b.ip));
+    status.bans.sort_by(|a, b| a.ip.cmp(&b.ip));
+    Ok(status)
+}
 
-    Ok(TableStatus {
-        table: table_name.to_string(),
-        exists: true,
-        ignore_v4,
-        ignore_v6,
-        bans,
-        total_dropped_packets_v4,
-        total_dropped_bytes_v4,
-        total_dropped_packets_v6,
-        total_dropped_bytes_v6,
-    })
+fn match_drop_target_set(right: &str) -> Option<&'static str> {
+    let set_name = right.strip_prefix('@')?;
+    match set_name {
+        SET_BANNED_V4 | SET_BANNED_V4_24 => Some(SET_BANNED_V4),
+        SET_BANNED_V6 | SET_BANNED_V6_48 => Some(SET_BANNED_V6),
+        SET_FEED_V4 => Some(SET_FEED_V4),
+        SET_FEED_V6 => Some(SET_FEED_V6),
+        _ => None,
+    }
+}
+
+fn accumulate_prerouting_rule_drops(rule_obj: &Value, status: &mut TableStatus) {
+    if rule_obj.get("chain").and_then(Value::as_str) != Some(CHAIN_PREROUTING) {
+        return;
+    }
+    let Some(exprs) = rule_obj.get("expr").and_then(Value::as_array) else {
+        return;
+    };
+
+    let mut target_set: Option<&str> = None;
+    let mut rule_packets = 0u64;
+    let mut rule_bytes = 0u64;
+
+    for expr in exprs {
+        if let Some(right) = expr
+            .get("match")
+            .and_then(|m| m.get("right"))
+            .and_then(Value::as_str)
+        {
+            if let Some(target) = match_drop_target_set(right) {
+                target_set = Some(target);
+            }
+        } else if let Some(c) = expr.get("counter") {
+            rule_packets = json_number_as_u64(c.get("packets")).unwrap_or(0);
+            rule_bytes = json_number_as_u64(c.get("bytes")).unwrap_or(0);
+        }
+    }
+
+    match target_set {
+        Some(SET_BANNED_V4) => {
+            status.total_dropped_packets_v4 =
+                status.total_dropped_packets_v4.saturating_add(rule_packets);
+            status.total_dropped_bytes_v4 =
+                status.total_dropped_bytes_v4.saturating_add(rule_bytes);
+        }
+        Some(SET_BANNED_V6) => {
+            status.total_dropped_packets_v6 =
+                status.total_dropped_packets_v6.saturating_add(rule_packets);
+            status.total_dropped_bytes_v6 =
+                status.total_dropped_bytes_v6.saturating_add(rule_bytes);
+        }
+        Some(SET_FEED_V4) => {
+            status.feed_dropped_packets_v4 =
+                status.feed_dropped_packets_v4.saturating_add(rule_packets);
+            status.feed_dropped_bytes_v4 = status.feed_dropped_bytes_v4.saturating_add(rule_bytes);
+        }
+        Some(SET_FEED_V6) => {
+            status.feed_dropped_packets_v6 =
+                status.feed_dropped_packets_v6.saturating_add(rule_packets);
+            status.feed_dropped_bytes_v6 = status.feed_dropped_bytes_v6.saturating_add(rule_bytes);
+        }
+        _ => {}
+    }
+}
+
+fn push_ban_elems(
+    elems: &[Value],
+    family: &str,
+    cidr_suffix: Option<&str>,
+    out: &mut Vec<BanEntry>,
+) {
+    for e in elems {
+        if let Some(mut entry) = parse_ban_elem(e, family) {
+            if let Some(suffix) = cidr_suffix {
+                if !entry.ip.contains('/') {
+                    entry.ip.push_str(suffix);
+                }
+            }
+            out.push(entry);
+        }
+    }
+}
+
+fn accumulate_set_elements(set_obj: &Value, status: &mut TableStatus) {
+    let Some(name) = set_obj.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(elems) = set_obj.get("elem").and_then(Value::as_array) else {
+        return;
+    };
+
+    match name {
+        SET_IGNORE_V4 => status
+            .ignore_v4
+            .extend(elems.iter().filter_map(format_ignore_elem)),
+        SET_IGNORE_V6 => status
+            .ignore_v6
+            .extend(elems.iter().filter_map(format_ignore_elem)),
+        SET_FEED_V4 => status.feed_v4_count = elems.len(),
+        SET_FEED_V6 => status.feed_v6_count = elems.len(),
+        SET_BANNED_V4 => push_ban_elems(elems, "ipv4", None, &mut status.bans),
+        SET_BANNED_V4_24 => push_ban_elems(elems, "ipv4", Some("/24"), &mut status.bans),
+        SET_BANNED_V6 => push_ban_elems(elems, "ipv6", Some("/64"), &mut status.bans),
+        SET_BANNED_V6_48 => push_ban_elems(elems, "ipv6", Some("/48"), &mut status.bans),
+        _ => {}
+    }
 }
 
 /// Format a `TableStatus` snapshot in Prometheus text exposition format (version 0.0.4).
@@ -875,6 +1032,45 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
     out.push_str(&format!(
         "spritz_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
         status.total_dropped_bytes_v6
+    ));
+
+    out.push_str(
+        "# HELP spritz_feed_entries Number of CIDR entries loaded in nftables feed sets.\n",
+    );
+    out.push_str("# TYPE spritz_feed_entries gauge\n");
+    out.push_str(&format!(
+        "spritz_feed_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+        status.feed_v4_count
+    ));
+    out.push_str(&format!(
+        "spritz_feed_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+        status.feed_v6_count
+    ));
+
+    out.push_str(
+        "# HELP spritz_feed_dropped_packets_total Monotonic total packets dropped by nftables feed rules.\n",
+    );
+    out.push_str("# TYPE spritz_feed_dropped_packets_total counter\n");
+    out.push_str(&format!(
+        "spritz_feed_dropped_packets_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+        status.feed_dropped_packets_v4
+    ));
+    out.push_str(&format!(
+        "spritz_feed_dropped_packets_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+        status.feed_dropped_packets_v6
+    ));
+
+    out.push_str(
+        "# HELP spritz_feed_dropped_bytes_total Monotonic total bytes dropped by nftables feed rules.\n",
+    );
+    out.push_str("# TYPE spritz_feed_dropped_bytes_total counter\n");
+    out.push_str(&format!(
+        "spritz_feed_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+        status.feed_dropped_bytes_v4
+    ));
+    out.push_str(&format!(
+        "spritz_feed_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+        status.feed_dropped_bytes_v6
     ));
 
     // Per-jail breakdown over currently active ban elements (gauges, since entries expire).
@@ -1228,6 +1424,12 @@ mod tests {
             total_dropped_bytes_v4: 6000,
             total_dropped_packets_v6: 5,
             total_dropped_bytes_v6: 400,
+            feed_v4_count: 12,
+            feed_v6_count: 3,
+            feed_dropped_packets_v4: 44,
+            feed_dropped_bytes_v4: 2640,
+            feed_dropped_packets_v6: 2,
+            feed_dropped_bytes_v6: 160,
             bans: vec![
                 BanEntry {
                     ip: "203.0.113.1".into(),
@@ -1271,6 +1473,12 @@ mod tests {
         assert!(prom.contains(
             "spritz_active_bans_by_jail{table=\"spritz\",jail=\"quote\\\"slash\\\\jail\"} 1\n"
         ));
+        assert!(prom.contains("spritz_feed_entries{table=\"spritz\",family=\"ipv4\"} 12\n"));
+        assert!(prom.contains("spritz_feed_entries{table=\"spritz\",family=\"ipv6\"} 3\n"));
+        assert!(prom
+            .contains("spritz_feed_dropped_packets_total{table=\"spritz\",family=\"ipv4\"} 44\n"));
+        assert!(prom
+            .contains("spritz_feed_dropped_bytes_total{table=\"spritz\",family=\"ipv4\"} 2640\n"));
         assert!(!prom.contains("spritz_active_ban_dropped_packets"));
         assert!(!prom.contains("spritz_active_ban_dropped_bytes"));
 
@@ -1284,9 +1492,46 @@ mod tests {
             total_dropped_bytes_v4: 0,
             total_dropped_packets_v6: 0,
             total_dropped_bytes_v6: 0,
+            feed_v4_count: 0,
+            feed_v6_count: 0,
+            feed_dropped_packets_v4: 0,
+            feed_dropped_bytes_v4: 0,
+            feed_dropped_packets_v6: 0,
+            feed_dropped_bytes_v6: 0,
         };
         assert!(format_prometheus_metrics(&missing)
             .contains("spritz_table_exists{table=\"spritz\"} 0\n"));
+    }
+
+    #[test]
+    fn emits_feed_sets_and_rules_only_when_enabled_and_builds_refresh_script() {
+        let client = NftClient::new("/usr/sbin/nft", "spritz", true).unwrap();
+        let ignores = IgnoreList::from_strings(&[], true).unwrap();
+
+        let without = client
+            .build_init_script_with_options(&ignores, &[], false)
+            .unwrap();
+        assert!(!without.contains("feed_v4"));
+        assert!(!without.contains("feed_v6"));
+
+        let with = client
+            .build_init_script_with_options(&ignores, &[], true)
+            .unwrap();
+        let ign_pos = with.find("ip saddr @ignore_v4 return").unwrap();
+        let feed_pos = with.find("ip saddr @feed_v4 counter drop").unwrap();
+        let ban_pos = with.find("ip saddr @banned_v4 counter drop").unwrap();
+        assert!(ign_pos < feed_pos && feed_pos < ban_pos);
+        assert!(with.contains("add set inet spritz feed_v4 { type ipv4_addr; flags interval; auto-merge; policy memory; }"));
+        assert!(with.contains("add set inet spritz feed_v6 { type ipv6_addr; flags interval; auto-merge; policy memory; }"));
+
+        let refresh = client.build_refresh_feeds_script(
+            &["198.51.100.0/24".parse().unwrap()],
+            &["2001:db8:bad::/48".parse().unwrap()],
+        );
+        assert!(refresh.contains("flush set inet spritz feed_v4\n"));
+        assert!(refresh.contains("flush set inet spritz feed_v6\n"));
+        assert!(refresh.contains("add element inet spritz feed_v4 { 198.51.100.0/24 }\n"));
+        assert!(refresh.contains("add element inet spritz feed_v6 { 2001:db8:bad::/48 }\n"));
     }
 
     #[test]
@@ -1315,21 +1560,32 @@ mod tests {
         assert!(big_script.len() > 100_000);
 
         let err = client.apply_script(&big_script).unwrap_err();
-        assert!(err.contains("Operation not permitted"));
-        assert!(NftClient::is_systemic_error(&err));
-        assert!(NftClient::is_systemic_error("Permission denied"));
-        assert!(NftClient::is_systemic_error("No space left on device"));
-        assert!(NftClient::is_systemic_error("Cannot allocate memory"));
-        assert!(NftClient::is_systemic_error("No buffer space available"));
-        assert!(NftClient::is_systemic_error("failed to spawn '/nope'"));
-        assert!(!NftClient::is_missing_table_or_set_error(
-            "failed to spawn '/usr/sbin/nft': No such file or directory (os error 2)"
+        assert!(matches!(err, NftError::PermissionDenied { .. }));
+        assert!(err.to_string().contains("Operation not permitted"));
+        assert!(err.is_systemic());
+
+        assert!(NftError::classify_exit("exit status: 1", "Permission denied").is_systemic());
+        assert!(NftError::classify_exit("exit status: 1", "No space left on device").is_systemic());
+        assert!(NftError::classify_exit("exit status: 1", "Cannot allocate memory").is_systemic());
+        assert!(
+            NftError::classify_exit("exit status: 1", "No buffer space available").is_systemic()
+        );
+        assert!(matches!(
+            NftError::classify_exit("exit status: 1", "Error: File exists"),
+            NftError::AlreadyExists { .. }
         ));
-        assert!(NftClient::is_missing_table_or_set_error(
-            "nft exited with exit status: 1: Error: No such file or directory"
-        ));
-        assert!(!NftClient::is_systemic_error(
-            "syntax error, unexpected junk"
-        ));
+        let spawn_err =
+            NftError::Io("failed to spawn '/usr/sbin/nft': No such file or directory".into());
+        assert!(spawn_err.is_systemic());
+        assert!(!spawn_err.is_missing_table_or_set());
+
+        let missing_err =
+            NftError::classify_exit("exit status: 1", "Error: No such file or directory");
+        assert!(missing_err.is_missing_table_or_set());
+        assert!(missing_err.is_systemic());
+
+        let syntax_err = NftError::classify_exit("exit status: 1", "syntax error, unexpected junk");
+        assert!(!syntax_err.is_systemic());
+        assert!(!syntax_err.is_missing_table_or_set());
     }
 }

@@ -1,0 +1,12 @@
+# Curated spritz jail: Authelia unsuccessful 1FA/2FA authentication attempts
+
+[jails.authelia]
+enabled = true
+systemd_units = ["authelia.service"]
+max_retries = 5
+find_time = "10m"
+ban_time = "1h"
+fail_regexes = [
+    '^time="[^"]+" level=error msg="Unsuccessful (?:1FA|TOTP|WebAuthn|Duo) authentication attempt by user .*" method=POST path=/api/firstfactor remote_ip=<HOST>$',
+    '^\{[^{}]*"level":"error",[^{}]*"msg":"Unsuccessful (?:1FA|TOTP|WebAuthn|Duo) authentication attempt[^"]*"[^{}]*"remote_ip":"<HOST>"[^{}]*\}$',
+]

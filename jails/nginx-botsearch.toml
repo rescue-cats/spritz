@@ -1,0 +1,11 @@
+# Curated spritz jail: Nginx vulnerability & CMS scanner probes
+
+[jails.nginx-botsearch]
+enabled = true
+log_path = "/var/log/nginx/access.log"
+max_retries = 3
+find_time = "5m"
+ban_time = "2h"
+fail_regexes = [
+    '^<HOST> \S+ \S+ \[[^\]]+\] "(?:GET|POST|HEAD) /(?:wp-login\.php|xmlrpc\.php|\.env|\.git/|phpmyadmin|admin\.php)[^"]*" (?:400|403|404) ',
+]

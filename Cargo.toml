@@ -1,35 +1,18 @@
-[package]
-name = "spritz"
-version = "2.0.0"
+[workspace]
+resolver = "2"
+members = [
+    "crates/spritz-proto",
+    "crates/spritz",
+    "crates/spritz-cloud",
+]
+
+[workspace.package]
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-description = "Lightweight Fail2Ban replacement in Rust that offloads ban expiration to Linux nftables timeout sets — zero database, zero timers, lockout-proof."
 license = "MIT"
-readme = "README.md"
-documentation = "https://github.com/rescue-cats/spritz/blob/main/docs/CONFIGURATION.md"
 repository = "https://github.com/rescue-cats/spritz"
-keywords = ["fail2ban", "nftables", "firewall", "security", "intrusion-prevention"]
-categories = ["command-line-utilities", "network-programming"]
-
-[[bin]]
-name = "spritz"
-path = "src/main.rs"
-
-[dependencies]
-clap = { version = "4.5", features = ["derive"] }
-ipnet = "2.10"
-notify = { version = "9.0", default-features = false, features = ["macos_kqueue"] }
-regex = "1.11"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-signal-hook = "0.4"
-toml = "1.2"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3.14"
+documentation = "https://github.com/rescue-cats/spritz/blob/main/docs/CONFIGURATION.md"
 
 [profile.release]
 opt-level = 3

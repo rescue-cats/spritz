@@ -3,12 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTAINER_NAME="spritz-e2e-$$"
+FEED_CONTAINER="spritz-feed-e2e-$$"
 E2E_IMAGE="spritz-e2e:test"
 TESTER_IMAGE="spritz-tester:test"
 RUNTIME_IMAGE="${SPRITZ_IMAGE:-spritz:latest}"
 
 cleanup() {
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  docker rm -f "${CONTAINER_NAME}" "${FEED_CONTAINER}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -968,6 +969,532 @@ PY
 
 echo "    Verified full config-option E2E matrix (custom nft_table/nft_bin, jails_dir drop-ins + SIGHUP, journald selectors, ignore_regexes, ignore_defaults/self=false, live ignore_interfaces, per-jail overrides, ban_time_decay, SIGHUP nft_table guard, ignore_self_refresh, TOML log_format=json)"
 ' || fail "Full config-option E2E matrix failed"
+
+echo "==> [10/10] Verifying live [feeds] packet drops, zero-cap spritz-cloud run, Ed25519 + /0 guardrails, nft flush self-healing, max_age expiry, and spritz init/jail CLI..."
+docker run -d --name "${FEED_CONTAINER}" --cap-add=NET_ADMIN --entrypoint /bin/bash "${E2E_IMAGE}" -euo pipefail -c '
+  mkdir -p /tmp/feed-e2e/jails.d /tmp/feed-e2e/srv /var/lib/spritz/feeds /etc/spritz
+
+  # 1. Verify `spritz init` and `spritz jail` CLI inside container
+  spritz init -c /tmp/feed-e2e/init.toml --jails-dir /tmp/feed-e2e/jails.d >/dev/null
+  spritz jail enable nginx-botsearch -c /tmp/feed-e2e/init.toml --force >/dev/null
+  test -f /tmp/feed-e2e/jails.d/nginx-botsearch.toml
+  spritz jail disable nginx-botsearch -c /tmp/feed-e2e/init.toml >/dev/null
+  test ! -f /tmp/feed-e2e/jails.d/nginx-botsearch.toml
+
+  # 2. Provision dedicated unprivileged `spritz-cloud` user & group `spritz`
+  groupadd --system spritz
+  useradd --system --gid spritz --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin spritz-cloud
+  chown spritz-cloud:spritz /var/lib/spritz/feeds
+  chmod 0750 /var/lib/spritz/feeds
+
+  # 3. Install pure-Python RFC 8032 Ed25519 signer helper so E2E tests real dynamic signatures
+  cat > /tmp/feed-e2e/sign_feed.py << "PY"
+import hashlib, sys, time
+q = 2**255 - 19
+l = 2**252 + 27742317777372353535851937790883648493
+d = -121665 * pow(121666, q - 2, q) % q
+I = pow(2, (q - 1) // 4, q)
+def xrecover(y):
+    xx = (y * y - 1) * pow(d * y * y + 1, q - 2, q) % q
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0: x = (x * I) % q
+    return q - x if x % 2 != 0 else x
+By = 4 * pow(5, q - 2, q) % q
+B = (xrecover(By) % q, By % q, 1, (xrecover(By) * By) % q)
+def add(P, Q):
+    x1, y1, z1, t1 = P; x2, y2, z2, t2 = Q
+    A, B_, C, D = (y1-x1)*(y2-x2)%q, (y1+x1)*(y2+x2)%q, 2*t1*t2*d%q, 2*z1*z2%q
+    E, F, G, H = (B_-A)%q, (D-C)%q, (D+C)%q, (B_+A)%q
+    return (E*F%q, G*H%q, F*G%q, E*H%q)
+def mul(P, e):
+    Q = (0, 1, 1, 0)
+    while e > 0:
+        if e & 1: Q = add(Q, P)
+        P = add(P, P); e >>= 1
+    return Q
+def enc(P):
+    x, y, z, _ = P; zi = pow(z, q - 2, q)
+    return ((y*zi%q) | (((x*zi%q) & 1) << 255)).to_bytes(32, "little")
+SEED = bytes.fromhex("11" * 32)
+def sign_bytes(data: bytes, feed_id: str, serial: int, expires_at: int):
+    h = hashlib.sha512(SEED).digest()
+    a = (int.from_bytes(h[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
+    pk = enc(mul(B, a))
+    msg = f"spritz-feed-v1\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n".encode() + data
+    r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), "little") % l
+    R = enc(mul(B, r))
+    k = int.from_bytes(hashlib.sha512(R + pk + msg).digest(), "little") % l
+    sig = R + ((r + k * a) % l).to_bytes(32, "little")
+    return pk.hex(), f"# spritz-feed-sig v1\nfeed: {feed_id}\nserial: {serial}\nexpires_at: {expires_at}\nsig: {sig.hex()}\n"
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    if mode == "pubkey":
+        pk, _ = sign_bytes(b"", "init", 0, 0)
+        print(pk)
+    elif mode == "write":
+        path, feed_id, serial, expires_offset = sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+        body = sys.stdin.buffer.read()
+        exp = int(time.time()) + expires_offset
+        _, sig_text = sign_bytes(body, feed_id, serial, exp)
+        with open(path + ".sig", "w") as f: f.write(sig_text)
+        with open(path, "wb") as f: f.write(body)
+PY
+
+  PUBKEY="$(python3 /tmp/feed-e2e/sign_feed.py pubkey)"
+  SELF_IP="$(ip -4 -o addr show eth0 | awk "{print \$4}" | cut -d/ -f1 | head -n1)"
+  GW_IP="$(ip route show default | awk "{print \$3; exit}")"
+
+  # Generate ephemeral CA + TLS server certificate for HTTPS feed mirror on SELF_IP:18443
+  # (Using non-loopback SELF_IP exercises production SafeResolver with zero loopback bypass!)
+  mkdir -p /tmp/feed-e2e/tls
+  cat > /tmp/feed-e2e/tls/ca.cnf << "EOF"
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+EOF
+  cat > /tmp/feed-e2e/tls/srv.cnf << EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:${SELF_IP}
+EOF
+  openssl ecparam -name prime256v1 -genkey -noout -out /tmp/feed-e2e/tls/ca.key 2>/dev/null
+  openssl req -new -key /tmp/feed-e2e/tls/ca.key -subj "/CN=spritz-e2e-ca" -out /tmp/feed-e2e/tls/ca.csr 2>/dev/null
+  openssl x509 -req -in /tmp/feed-e2e/tls/ca.csr -signkey /tmp/feed-e2e/tls/ca.key -days 2 \
+    -extfile /tmp/feed-e2e/tls/ca.cnf -out /tmp/feed-e2e/tls/ca.pem 2>/dev/null
+  openssl ecparam -name prime256v1 -genkey -noout -out /tmp/feed-e2e/tls/srv.key 2>/dev/null
+  openssl req -new -key /tmp/feed-e2e/tls/srv.key -subj "/CN=${SELF_IP}" -out /tmp/feed-e2e/tls/srv.csr 2>/dev/null
+  openssl x509 -req -in /tmp/feed-e2e/tls/srv.csr -CA /tmp/feed-e2e/tls/ca.pem -CAkey /tmp/feed-e2e/tls/ca.key \
+    -CAcreateserial -days 2 -extfile /tmp/feed-e2e/tls/srv.cnf -out /tmp/feed-e2e/tls/srv.pem 2>/dev/null
+  chmod 0644 /tmp/feed-e2e/tls/ca.pem
+
+  # Initial signed feed (serial=10) blocks host gateway GW_IP, lists SELF_IP (must be overridden by @ignore_v4!),
+  # adds IPv6 CIDR, and includes loopback 127.0.0.1 (must be stripped).
+  printf "; Signed live test feed\n%s/32 ; host gateway\n%s/32 ; self IP must survive\n2001:db8:feed::/48\n127.0.0.1 ; stripped\n" \
+    "${GW_IP}" "${SELF_IP}" \
+    | python3 /tmp/feed-e2e/sign_feed.py write /tmp/feed-e2e/srv/signed-drop.list signed-drop 10 3600
+
+  # Initial allowlist feed protecting 198.51.100.55/32
+  printf "# Trusted edge allowlist\n198.51.100.55/32\n" > /var/lib/spritz/feeds/trusted-edge.list
+  chown spritz-cloud:spritz /var/lib/spritz/feeds/trusted-edge.list
+  chmod 0640 /var/lib/spritz/feeds/trusted-edge.list
+
+  # Start real HTTPS feed + webhook receiver server on SELF_IP:18443 + TCP 8088 / UDP 5354 responders
+  python3 -u -c "
+import functools, http.server, json, ssl
+class FeedAndWebhookHandler(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get(\"Content-Length\", \"0\"))
+        raw = self.rfile.read(length).decode(\"utf-8\", errors=\"replace\")
+        rec = {
+            \"path\": self.path,
+            \"auth\": self.headers.get(\"Authorization\", \"\"),
+            \"body\": json.loads(raw) if raw else {},
+        }
+        with open(\"/tmp/feed-e2e/webhooks.jsonl\", \"a\") as f:
+            f.write(json.dumps(rec) + \"\\n\")
+        self.send_response(200)
+        self.send_header(\"Content-Type\", \"application/json\")
+        self.end_headers()
+        self.wfile.write(b\"{\\\"ok\\\":true}\")
+handler = functools.partial(FeedAndWebhookHandler, directory=\"/tmp/feed-e2e/srv\")
+httpd = http.server.ThreadingHTTPServer((\"${SELF_IP}\", 18443), handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(\"/tmp/feed-e2e/tls/srv.pem\", \"/tmp/feed-e2e/tls/srv.key\")
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd.serve_forever()
+" >/tmp/feed-e2e/https.log 2>&1 &
+  python3 -u -c "
+import socket, threading
+def serve_tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((\"0.0.0.0\", 8088)); s.listen(32)
+    while True:
+        c, _ = s.accept()
+        try:
+            if c.recv(64): c.sendall(b\"HTTP_FEED_OK\\n\")
+        except OSError: pass
+        finally: c.close()
+def serve_udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", 5354))
+    while True:
+        _, a = s.recvfrom(64); s.sendto(b\"UDP_FEED_OK\\n\", a)
+threading.Thread(target=serve_tcp, daemon=True).start()
+threading.Thread(target=serve_udp, daemon=True).start()
+threading.Event().wait()
+" >/tmp/feed-e2e/responders.log 2>&1 &
+
+  mkdir -p /run/spritz
+  chown spritz-cloud:spritz /run/spritz
+  chmod 0750 /run/spritz
+
+  cat > /etc/spritz/cloud.toml << EOF
+[global]
+output_dir = "/var/lib/spritz/feeds"
+request_timeout = "5s"
+ca_cert = "/tmp/feed-e2e/tls/ca.pem"
+signal_socket = "/run/spritz/signals.sock"
+state_path = "/run/spritz/cloud-status.json"
+metrics_path = "/run/spritz/spritz-cloud.prom"
+
+[feeds.signed-drop]
+url = "https://${SELF_IP}:18443/signed-drop.list"
+signature_url = "https://${SELF_IP}:18443/signed-drop.list.sig"
+public_key = "${PUBKEY}"
+interval = "10m"
+
+[webhooks.ops-slack]
+url = "https://${SELF_IP}:18443/webhook"
+format = "slack"
+events = ["ban"]
+jails = ["dummy"]
+min_strike = 1
+max_per_minute = 30
+bearer_token = "e2e-webhook-token"
+
+[upstream]
+enabled = true
+url = "https://${SELF_IP}:18443/upstream"
+node_id = "e2e-edge-01"
+bearer_token = "e2e-upstream-token"
+events = ["ban", "status"]
+flush_interval = "1s"
+max_batch_size = 10
+EOF
+  chown spritz-cloud:root /etc/spritz/cloud.toml
+  chmod 0600 /etc/spritz/cloud.toml
+
+  touch /tmp/feed-e2e/auth.log
+  cat > /tmp/feed-e2e/spritz.toml << EOF
+[global]
+nft_table = "spritz_feeds"
+find_time = "60s"
+ban_time = "30s"
+max_retries = 1
+ignore_defaults = true
+ignore_self = true
+signal_socket = "/run/spritz/signals.sock"
+
+[jails.dummy]
+log_path = "/tmp/feed-e2e/auth.log"
+fail_regexes = ["^FAIL <HOST>$"]
+
+[feeds.signed-drop]
+path = "/var/lib/spritz/feeds/signed-drop.list"
+public_key = "${PUBKEY}"
+max_age = "1h"
+
+[feeds.trusted-edge]
+mode = "allow"
+path = "/var/lib/spritz/feeds/trusted-edge.list"
+max_age = "1h"
+EOF
+
+  sleep 0.3
+  # Start `spritz-cloud run` with ZERO capabilities as unprivileged `spritz-cloud`!
+  setpriv --reuid=spritz-cloud --regid=spritz --init-groups --inh-caps=-all --bounding-set=-all \
+    /usr/local/bin/spritz-cloud run -c /etc/spritz/cloud.toml >/tmp/feed-e2e/cloud.log 2>&1 &
+  echo $! > /tmp/feed-e2e/cloud.pid
+  sleep 0.3
+
+  # Start `spritz run`
+  /usr/local/bin/spritz run -c /tmp/feed-e2e/spritz.toml >/tmp/feed-e2e/spritz.log 2>&1 &
+  echo $! > /tmp/feed-e2e/spritz.pid
+
+  wait
+' >/dev/null || fail "Failed to start live feed E2E container"
+
+FEED_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${FEED_CONTAINER}")"
+
+python3 - "${FEED_CONTAINER}" "${FEED_IP}" << 'PY'
+import json, socket, subprocess, sys, time
+
+cname, cip = sys.argv[1:3]
+
+def dexec(*cmd, input_data=None):
+    return subprocess.run(
+        ["docker", "exec", "-i", cname, *cmd],
+        input=input_data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+def get_status():
+    r = dexec("spritz", "status", "--table", "spritz_feeds", "--json")
+    assert r.returncode == 0, f"spritz status failed: {r.stderr}"
+    return json.loads(r.stdout)
+
+# 1. Verify `spritz-cloud run` has ZERO effective capabilities and synced initial signed feed
+deadline = time.monotonic() + 10.0
+st = None
+while time.monotonic() < deadline:
+    st = get_status()
+    if st.get("exists") and st.get("feed_v4_count", 0) >= 2 and st.get("feed_v6_count") == 1:
+        break
+    time.sleep(0.15)
+else:
+    cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
+    spritz_log = dexec("cat", "/tmp/feed-e2e/spritz.log").stdout
+    raise AssertionError(f"signed feed did not load via zero-cap spritz-cloud run: {st}\ncloud={cloud_log}\nspritz={spritz_log}")
+
+cap_check = dexec("bash", "-c", 'grep -E "^CapEff:" /proc/$(cat /tmp/feed-e2e/cloud.pid)/status')
+assert "0000000000000000" in cap_check.stdout, f"spritz-cloud must have zero capabilities, got: {cap_check.stdout}"
+
+# 2. Prove REAL host-to-container TCP 8088 & UDP 5354 packets are dropped by @feed_v4
+def probe_tcp():
+    try:
+        s = socket.create_connection((cip, 8088), timeout=0.8)
+        s.sendall(b"HI\n")
+        resp = s.recv(64)
+        s.close()
+        return resp.strip() == b"HTTP_FEED_OK"
+    except OSError:
+        return False
+
+def probe_udp():
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(0.8)
+    try:
+        u.sendto(b"HI", (cip, 5354))
+        resp, _ = u.recvfrom(64)
+        return resp.strip() == b"UDP_FEED_OK"
+    except OSError:
+        return False
+    finally:
+        u.close()
+
+assert not probe_tcp(), "host TCP 8088 MUST be dropped by @feed_v4"
+assert not probe_udp(), "host UDP 5354 MUST be dropped by @feed_v4"
+
+st = get_status()
+assert st["feed_dropped_packets_v4"] > 0 and st["feed_dropped_bytes_v4"] > 0, f"expected feed drop counters > 0: {st}"
+assert st["total_dropped_packets_v4"] == 0, f"expected reactive ban counter == 0 (drop came from feed_v4): {st}"
+prom = dexec("spritz", "status", "--table", "spritz_feeds", "--prometheus").stdout
+assert 'spritz_feed_entries{table="spritz_feeds",family="ipv4"}' in prom
+assert 'spritz_feed_dropped_packets_total{table="spritz_feeds",family="ipv4"}' in prom
+
+# 3. Prove self-IP traffic SURVIVES even though cip was explicitly in the signed feed (@ignore_v4 return wins)
+self_ok = dexec("python3", "-c", f"""
+import socket
+s = socket.create_connection(("{cip}", 8088), timeout=1.5)
+s.sendall(b"SELF\\n")
+assert s.recv(64).strip() == b"HTTP_FEED_OK"
+s.close()
+""")
+assert self_ok.returncode == 0, f"self-IP traffic was blocked by feed despite @ignore_v4: {self_ok.stderr}"
+
+# 4. Serve a validly-signed poisoned `0.0.0.0/0` feed (serial=11) and send SIGHUP to `spritz-cloud run`
+#    -> spritz-cloud MUST reject it and preserve the healthy on-disk feed (and serial watermark 10)
+r = dexec("python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "signed-drop", "11", "3600", input_data="0.0.0.0/0\n")
+assert r.returncode == 0, r.stderr
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
+time.sleep(0.8)
+assert not probe_tcp(), "poisoned /0 update must NOT wipe previously active healthy feed"
+nft_feed = dexec("nft", "list", "set", "inet", "spritz_feeds", "feed_v4").stdout
+assert "0.0.0.0/0" not in nft_feed
+
+# 4b. Cross-feed substitution (valid signature for feed='other-feed', serial=12) MUST be rejected
+r = dexec("python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "other-feed", "12", "3600", input_data="198.51.100.0/24\n")
+assert r.returncode == 0, r.stderr
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
+time.sleep(0.8)
+cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
+assert "feed_id mismatch" in cloud_log, f"expected cross-feed rejection in cloud.log: {cloud_log}"
+assert not probe_tcp(), "cross-feed substitution must NOT replace active feed"
+
+# 4c. Rollback replay (valid unexpired signature with serial=9 < 10) MUST be rejected across SIGHUP
+r = dexec("python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "signed-drop", "9", "3600", input_data="198.51.100.0/24\n")
+assert r.returncode == 0, r.stderr
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
+time.sleep(0.8)
+cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
+assert "rollback detected" in cloud_log, f"expected rollback rejection in cloud.log: {cloud_log}"
+assert not probe_tcp(), "rollback replay must NOT replace active feed"
+
+# 5. Simulate compromised spritz-cloud tampering /var/lib/spritz/feeds/signed-drop.list directly
+#    -> spritz core Ed25519 verifier MUST reject the forged CIDR (198.18.99.99)
+dexec("bash", "-c", 'echo "198.18.99.99/32" >> /var/lib/spritz/feeds/signed-drop.list')
+time.sleep(0.6)
+nft_feed = dexec("nft", "list", "set", "inet", "spritz_feeds", "feed_v4").stdout
+assert "198.18.99.99" not in nft_feed, f"spritz loaded unsigned tampered feed entry: {nft_feed}"
+spritz_log = dexec("cat", "/tmp/feed-e2e/spritz.log").stdout
+assert "feed signature verification failed" in spritz_log, f"expected signature rejection log: {spritz_log}"
+
+# 6. External `nft flush ruleset` self-healing MUST restore BOTH table AND feed_v4/feed_v6
+assert dexec("nft", "flush", "ruleset").returncode == 0
+dexec("bash", "-c", 'echo "FAIL 198.51.100.77" >> /tmp/feed-e2e/auth.log')
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    st = get_status()
+    if st.get("exists") and st.get("feed_v4_count", 0) >= 2 and st.get("feed_v6_count") == 1:
+        break
+    time.sleep(0.15)
+else:
+    raise AssertionError(f"nft flush ruleset did not restore feed_v4/feed_v6: {st}")
+
+# 6b. Verify live `mode = "allow"` feed:
+#     (a) protects 198.51.100.55 in ignore_v4 AND prevents reactive jail bans even with max_retries=1
+#     (b) dynamically adding GW_IP to trusted-edge.list immediately overrides @feed_v4 drop (TCP recovers),
+#         and reverting trusted-edge.list re-blocks GW_IP!
+st = get_status()
+assert any(x in ("198.51.100.55", "198.51.100.55/32") for x in st.get("ignore_v4", [])), f"allowlist feed missing from ignore_v4: {st}"
+dexec("bash", "-c", 'echo "FAIL 198.51.100.55" >> /tmp/feed-e2e/auth.log')
+time.sleep(0.4)
+st = get_status()
+assert "198.51.100.55" not in [b["ip"] for b in st.get("bans", [])], f"allowlist feed IP was reactively banned: {st}"
+
+gw_ip = dexec("sh", "-c", "ip route show default | awk '{print $3; exit}'").stdout.strip()
+dexec("bash", "-c", f'printf "198.51.100.55/32\\n{gw_ip}/32\\n" > /var/lib/spritz/feeds/trusted-edge.list.tmp && mv /var/lib/spritz/feeds/trusted-edge.list.tmp /var/lib/spritz/feeds/trusted-edge.list')
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if probe_tcp():
+        break
+    time.sleep(0.15)
+else:
+    raise AssertionError("allowlist feed adding GW_IP did not override @feed_v4 drop in time")
+
+dexec("bash", "-c", 'printf "198.51.100.55/32\\n" > /var/lib/spritz/feeds/trusted-edge.list.tmp && mv /var/lib/spritz/feeds/trusted-edge.list.tmp /var/lib/spritz/feeds/trusted-edge.list')
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if not probe_tcp():
+        break
+    time.sleep(0.15)
+else:
+    raise AssertionError("removing GW_IP from allowlist feed did not restore @feed_v4 drop in time")
+
+# 7. Publish a new valid signed feed (serial=20) removing host gateway IP and send SIGHUP to `spritz-cloud run`
+#    -> host TCP 8088 & UDP 5354 connectivity MUST recover automatically!
+r = dexec(
+    "python3", "/tmp/feed-e2e/sign_feed.py", "write", "/tmp/feed-e2e/srv/signed-drop.list", "signed-drop", "20", "3600",
+    input_data="198.51.100.0/24\n203.0.113.0/24\n2001:db8:feed::/48\n"
+)
+assert r.returncode == 0, r.stderr
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/cloud.pid)')
+deadline = time.monotonic() + 6.0
+while time.monotonic() < deadline:
+    if probe_tcp() and probe_udp():
+        break
+    time.sleep(0.15)
+else:
+    raise AssertionError("host connectivity did not recover after SIGHUP feed update removing host IP")
+
+st = get_status()
+assert st["feed_v4_count"] == 2 and st["feed_v6_count"] == 1, f"expected updated feed counts (2, 1): {st}"
+
+# 7b. Simulate compromised spritz-cloud replaying an older valid serial (serial=15 < 20) directly to disk
+#     -> spritz core MUST reject the rollback and keep host connectivity open!
+gw_ip = dexec("sh", "-c", "ip route show default | awk '{print $3; exit}'").stdout.strip()
+r = dexec(
+    "python3", "/tmp/feed-e2e/sign_feed.py", "write", "/var/lib/spritz/feeds/signed-drop.list", "signed-drop", "15", "3600",
+    input_data=f"{gw_ip}/32\n"
+)
+assert r.returncode == 0, r.stderr
+time.sleep(0.6)
+assert probe_tcp(), "spritz core accepted rollback serial=15 < 20!"
+spritz_log = dexec("cat", "/tmp/feed-e2e/spritz.log").stdout
+assert "rollback detected" in spritz_log, f"expected core rollback rejection log: {spritz_log}"
+
+# 8. Backdate feed file mtime past max_age (1h) and SIGHUP spritz -> MUST fail open (0 feed entries)
+assert dexec("touch", "-d", "2 hours ago", "/var/lib/spritz/feeds/signed-drop.list").returncode == 0
+dexec("bash", "-c", 'kill -HUP $(cat /tmp/feed-e2e/spritz.pid)')
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    st = get_status()
+    if st["feed_v4_count"] == 0 and st["feed_v6_count"] == 0:
+        break
+    time.sleep(0.15)
+else:
+    raise AssertionError(f"stale feed past max_age did not fail open: {st}")
+
+# 9. Verify live AF_UNIX SOCK_DGRAM IPC ban & status snapshot delivery AND live HTTPS webhook POST
+sock_mode = dexec("stat", "-c", "%a", "/run/spritz/signals.sock").stdout.strip()
+assert sock_mode == "620", f"expected signal_socket mode 620, got {sock_mode}"
+cloud_log = dexec("cat", "/tmp/feed-e2e/cloud.log").stdout
+assert "IPC BAN jail=dummy target=198.51.100.77" in cloud_log, f"missing IPC BAN in cloud.log: {cloud_log}"
+assert "IPC STATUS table=spritz_feeds" in cloud_log, f"missing IPC STATUS in cloud.log: {cloud_log}"
+
+deadline = time.monotonic() + 5.0
+webhook_records = []
+while time.monotonic() < deadline:
+    r = dexec("cat", "/tmp/feed-e2e/webhooks.jsonl")
+    if r.returncode == 0 and r.stdout.strip():
+        webhook_records = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        if any("198.51.100.77" in rec.get("body", {}).get("text", "") for rec in webhook_records):
+            break
+    time.sleep(0.15)
+else:
+    raise AssertionError(f"expected live HTTPS Slack webhook for 198.51.100.77, got records={webhook_records} cloud_log={cloud_log}")
+matched_wh = [rec for rec in webhook_records if "198.51.100.77" in rec.get("body", {}).get("text", "")][0]
+assert matched_wh["path"] == "/webhook", f"unexpected webhook path: {matched_wh}"
+assert matched_wh["auth"] == "Bearer e2e-webhook-token", f"missing bearer auth on webhook: {matched_wh}"
+assert "dummy" in matched_wh["body"]["text"], f"missing jail name in Slack webhook text: {matched_wh}"
+
+# 9b. Verify batched HTTPS [upstream] signal upload AND spritz-cloud observability (status + Prometheus textfile)
+deadline = time.monotonic() + 6.0
+upstream_records = []
+while time.monotonic() < deadline:
+    r = dexec("cat", "/tmp/feed-e2e/webhooks.jsonl")
+    if r.returncode == 0 and r.stdout.strip():
+        all_recs = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        upstream_records = [rec for rec in all_recs if rec.get("path") == "/upstream"]
+        if any(
+            any(ev.get("type") == "ban" and ev.get("target") == "198.51.100.77" for ev in rec.get("body", {}).get("events", []))
+            for rec in upstream_records
+        ):
+            break
+    time.sleep(0.15)
+else:
+    raise AssertionError(f"expected live HTTPS upstream batch with 198.51.100.77, got upstream={upstream_records} cloud_log={cloud_log}")
+matched_up = [
+    rec for rec in upstream_records
+    if any(ev.get("type") == "ban" and ev.get("target") == "198.51.100.77" for ev in rec.get("body", {}).get("events", []))
+][0]
+assert matched_up["auth"] == "Bearer e2e-upstream-token", f"missing bearer auth on upstream: {matched_up}"
+assert matched_up["body"].get("v") == 1, f"unexpected upstream batch version: {matched_up}"
+assert matched_up["body"].get("node_id") == "e2e-edge-01", f"unexpected upstream node_id: {matched_up}"
+
+# Wait for periodic telemetry flush (every 2s) and verify `spritz-cloud status` + Prometheus textfile
+deadline = time.monotonic() + 5.0
+cloud_st = None
+while time.monotonic() < deadline:
+    r = dexec("/usr/local/bin/spritz-cloud", "status", "-c", "/etc/spritz/cloud.toml", "--json")
+    if r.returncode == 0 and r.stdout.strip():
+        cloud_st = json.loads(r.stdout)
+        if (
+            cloud_st.get("ipc", {}).get("ban_events_total", 0) >= 1
+            and cloud_st.get("webhooks", {}).get("ops-slack", {}).get("delivered_total", 0) >= 1
+            and (cloud_st.get("upstream") or {}).get("events_sent_total", 0) >= 1
+        ):
+            break
+    time.sleep(0.25)
+else:
+    raise AssertionError(f"spritz-cloud status did not observe IPC/webhook/upstream counters: {cloud_st}")
+
+assert cloud_st["feeds"]["signed-drop"]["sync_updated_total"] >= 1, f"missing feed sync metric: {cloud_st}"
+r_txt = dexec("/usr/local/bin/spritz-cloud", "status", "-c", "/etc/spritz/cloud.toml")
+assert r_txt.returncode == 0 and "signed-drop" in r_txt.stdout and "e2e-edge-01" in r_txt.stdout, r_txt.stdout
+r_prom = dexec("/usr/local/bin/spritz-cloud", "status", "-c", "/etc/spritz/cloud.toml", "--prometheus")
+assert r_prom.returncode == 0 and "spritz_cloud_upstream_events_sent_total" in r_prom.stdout, r_prom.stdout
+prom_file = dexec("cat", "/run/spritz/spritz-cloud.prom").stdout
+assert 'spritz_cloud_feed_sync_total{feed="signed-drop",outcome="updated"}' in prom_file, prom_file
+assert 'spritz_cloud_webhook_deliveries_total{webhook="ops-slack",outcome="ok"}' in prom_file, prom_file
+
+# 10. Verify `spritz-cloud keygen`, `sign`, and multi-key `verify` CLI workflow end-to-end
+r1 = dexec("/usr/local/bin/spritz-cloud", "keygen", "--out", "/tmp/feed-e2e/rot1.seed")
+assert r1.returncode == 0, r1.stderr
+pk1 = [l.split()[-1] for l in r1.stdout.splitlines() if l.startswith("public_key:")][0]
+r2 = dexec("/usr/local/bin/spritz-cloud", "keygen", "--out", "/tmp/feed-e2e/rot2.seed")
+assert r2.returncode == 0, r2.stderr
+pk2 = [l.split()[-1] for l in r2.stdout.splitlines() if l.startswith("public_key:")][0]
+assert dexec("bash", "-c", 'printf "198.51.100.0/24\n2001:db8:cafe::/48\n" > /tmp/feed-e2e/cli.list').returncode == 0
+rs = dexec("/usr/local/bin/spritz-cloud", "sign", "--key", "/tmp/feed-e2e/rot2.seed", "--feed-id", "cli-test", "--serial", "7", "--expires-in", "24h", "/tmp/feed-e2e/cli.list")
+assert rs.returncode == 0, rs.stderr
+rv = dexec("/usr/local/bin/spritz-cloud", "verify", "--public-key", pk1, "--public-key", pk2, "--feed-id", "cli-test", "--min-serial", "7", "/tmp/feed-e2e/cli.list")
+assert rv.returncode == 0 and "Feed signature OK" in rv.stdout, f"verify failed: {rv.stdout} {rv.stderr}"
+PY
+
+docker rm -f "${FEED_CONTAINER}" >/dev/null 2>&1 || true
+echo "    Verified live [feeds] TCP/UDP packet drops & counters, self-IP @ignore_v4 override, zero-cap spritz-cloud run + SIGHUP, Ed25519 tamper & /0 rejection, nft flush feed self-healing, max_age fail-open, and spritz init/jail CLI!"
 
 echo ""
 echo "ALL TESTS & EXPLOIT CHECKS PASSED! spritz built in Docker (--release), passed all Cargo + exploit tests, and resisted all live container exploit attempts."

@@ -1,0 +1,13 @@
+# Curated spritz jail: Nginx HTTP Basic Auth failures (anti-Referer & username spoof safe)
+
+[jails.nginx-auth]
+enabled = true
+log_path = "/var/log/nginx/error.log"
+max_retries = 5
+find_time = "10m"
+ban_time = "1h"
+fail_regexes = [
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ no user/password was provided for basic authentication, client: <HOST>, server: [^,]+, request: "[^"]*"(?:, (?:upstream|host|referrer): "|$)',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user "[^:]*": password mismatch, client: <HOST>, server: [^,]+, request: "[^"]*"(?:, (?:upstream|host|referrer): "|$)',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user "[^:]*" was not found in "[^"]*", client: <HOST>, server: [^,]+, request: "[^"]*"(?:, (?:upstream|host|referrer): "|$)',
+]

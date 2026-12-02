@@ -1,0 +1,11 @@
+# Curated spritz jail: Nginx limit_req abuse (requires `limit_req_zone` in nginx.conf)
+
+[jails.nginx-limit-req]
+enabled = true
+log_path = "/var/log/nginx/error.log"
+max_retries = 10
+find_time = "2m"
+ban_time = "1h"
+fail_regexes = [
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[(?:error|warn)\] \d+#\d+: \*\d+ limiting requests, excess: [0-9.]+ by zone "[^"]+", client: <HOST>, server: [^,]+, request: "[^"]*"(?:, (?:upstream|host|referrer): "|$)',
+]

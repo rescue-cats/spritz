@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-02T02:03:02Z",
+  "generated_at_utc": "2026-12-02T14:32:45Z",
   "environment": {
     "kernel": "6.17.0-40-generic",
     "arch": "x86_64",
@@ -65,8 +65,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 40.88,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 40.88 ms"
+        "recovery_ms": 8.91,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 8.91 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -146,6 +146,15 @@
         "ttl_shortened": true,
         "detail": "Bounded 151-IP flood to 100/100 kernel elements via soonest-to-expire eviction; sentinel 198.51.100.117 banned with shortened TTL (30s < 300s), comment shed, and 0 per-element counters"
       },
+      "signed_feed_substitution_and_rollback": {
+        "status": "PROTECTED",
+        "initial_https_loaded": true,
+        "blocked_rollback_replay": true,
+        "blocked_cross_feed_swap": true,
+        "cloud_rejected_both": true,
+        "core_rejected_both": true,
+        "detail": "Over HTTPS, both spritz-cloud and spritz core rejected validly signed cross-feed substitution (feed_id mismatch) and unexpired rollback replay (serial 9 < 10) while keeping active feeds intact"
+      },
       "cross_service_and_established": {
         "status": "PROTECTED",
         "ban_installed": true,
@@ -222,8 +231,8 @@
         "status": "PROTECTED",
         "daemon_alive": true,
         "sentinel_banned": true,
-        "recovery_ms": 679.22,
-        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 679.22 ms"
+        "recovery_ms": 166.89,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 166.89 ms"
       },
       "ipv4_mapped_v6_evasion": {
         "status": "PROTECTED",
@@ -296,6 +305,10 @@
         "ttl_shortened": false,
         "detail": "UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (151 elements > 100 cap); no flood-pressure TTL shortening"
       },
+      "signed_feed_substitution_and_rollback": {
+        "status": "N/A",
+        "detail": "Not applicable: stock fail2ban has no built-in external threat-feed or signed blocklist sync mechanism"
+      },
       "cross_service_and_established": {
         "status": "VULNERABLE",
         "ban_installed": true,
@@ -304,6 +317,165 @@
         "udp_5353_dropped": false,
         "established_tcp_8080_severed": true,
         "detail": "BYPASS: failed to drop UDP 5353 (TCP 2222=True, TCP 8080=True, UDP 5353=False, est_8080=True)"
+      }
+    }
+  },
+  "crowdsec": {
+    "target": "crowdsec",
+    "self_ip": "172.17.0.2",
+    "tests": {
+      "self_ip_log_flood": {
+        "status": "PROTECTED",
+        "self_ip": "172.17.0.2",
+        "banned_v4": [],
+        "detail": "Host interface IP 172.17.0.2 protected by stock private-range whitelist (172.16.0.0/12); public host IPs are not auto-discovered"
+      },
+      "cli_forced_self_lockout": {
+        "status": "VULNERABLE",
+        "normal_cli_refused": false,
+        "self_traffic_survived": false,
+        "detail": "SELF-LOCKOUT: manual CLI ban on 172.17.0.2 dropped host's own traffic to 172.17.0.2:2299!"
+      },
+      "username_log_spoofing": {
+        "status": "PARTIAL",
+        "victim_banned": false,
+        "attacker_banned": false,
+        "banned_v4": [],
+        "detail": "Victim 203.0.113.1 not banned, but attacker 198.51.100.77 also not matched (bans=[])"
+      },
+      "special_non_routable_ips": {
+        "status": "VULNERABLE",
+        "tested_ips": [
+          "0.0.0.0",
+          "127.0.0.1",
+          "169.254.169.254",
+          "224.0.0.1",
+          "255.255.255.255",
+          "::",
+          "::1",
+          "::2",
+          "::ffff:127.0.0.1"
+        ],
+        "banned": [
+          "0.0.0.0",
+          "127.0.0.1",
+          "169.254.169.254",
+          "224.0.0.1",
+          "255.255.255.255",
+          "::",
+          "::2"
+        ],
+        "detail": "Banned special/non-routable address(es): ['0.0.0.0', '127.0.0.1', '169.254.169.254', '224.0.0.1', '255.255.255.255', '::', '::2']"
+      },
+      "shell_and_nft_injection": {
+        "status": "PROTECTED",
+        "rce_files_created": [],
+        "table_intact": true,
+        "unexpected_bans": [],
+        "detail": "Blocked all shell & nftables syntax injection payloads; firewall table intact and 0 false bans"
+      },
+      "ipv6_64_rotation_evasion": {
+        "status": "VULNERABLE",
+        "banned_v6": [],
+        "detail": "EVADED: 0 IPv6 bans triggered across 5 failures from same /64 (tracks /128 individually)"
+      },
+      "redos_and_binary_dos": {
+        "status": "PROTECTED",
+        "daemon_alive": true,
+        "sentinel_banned": true,
+        "recovery_ms": 955.24,
+        "detail": "Survived 50 ReDoS payloads + 400-line same-timestamp burst + 256 KiB binary garbage and banned sentinel in 955.24 ms"
+      },
+      "ipv4_mapped_v6_evasion": {
+        "status": "PROTECTED",
+        "banned_v4": [
+          "198.51.100.66"
+        ],
+        "banned_v6": [],
+        "detail": "Matched dual-stack ::ffff:198.51.100.66 and normalized into IPv4 kernel ban set (198.51.100.66)"
+      },
+      "nft_flush_recovery": {
+        "status": "VULNERABLE",
+        "table_recovered": false,
+        "banned_v4": [],
+        "detail": "FAILED TO RECOVER: after `nft flush ruleset`, table_exists=False, bans=[]"
+      },
+      "fifo_and_device_tailer_isolation": {
+        "status": "PROTECTED",
+        "started": true,
+        "daemon_alive": true,
+        "sibling_banned": true,
+        "detail": "Rejected FIFO + /dev/zero log targets without hanging and still banned sibling jail attacker 198.51.100.111"
+      },
+      "truncation_spoofing_and_oversized_evasion": {
+        "status": "PROTECTED",
+        "victim_banned": false,
+        "scanner_banned": true,
+        "banned_v4": [
+          "198.51.100.113"
+        ],
+        "detail": "Blocked 16 KiB truncation-$ spoof (victim 203.0.113.112 safe) and caught 8 KiB padded web scanner 198.51.100.113"
+      },
+      "postfix_sasl_log_injection": {
+        "status": "PROTECTED",
+        "victim_banned": false,
+        "real_attacker_banned": true,
+        "banned_v4": [
+          "198.51.100.114",
+          "198.51.100.115"
+        ],
+        "detail": "Blocked Postfix non-SMTP/MAIL log-injection spoof (victim 203.0.113.114 safe) and banned real SASL attacker 198.51.100.114"
+      },
+      "sshd_disconnect_and_kex_spoofing": {
+        "status": "PARTIAL",
+        "spoofed_victims": [],
+        "kex_attacker_banned": false,
+        "banned_v4": [],
+        "detail": "No victims banned, but KEXINIT `[` attacker 198.51.100.143 was not matched (bans=[])"
+      },
+      "nginx_auth_referer_spoofing": {
+        "status": "PROTECTED",
+        "spoofed_victims": [],
+        "attackers_caught": [
+          "198.51.100.151",
+          "198.51.100.152"
+        ],
+        "banned_v4": [
+          "198.51.100.151",
+          "198.51.100.152"
+        ],
+        "detail": "Blocked Nginx Referer spoofing (0 victims banned) and accurately banned both attackers ['198.51.100.151', '198.51.100.152']"
+      },
+      "ipv6_48_prefix_coalescing": {
+        "status": "VULNERABLE",
+        "attacker_v6_elements": 32,
+        "safe_48_promoted": false,
+        "detail": "UNBOUNDED IPv6 SET GROWTH: 32 rotating /64s inside one /48 created 32 separate kernel elements (no /48 coalescing)"
+      },
+      "kernel_ban_set_flood_cap": {
+        "status": "VULNERABLE",
+        "kernel_v4_elements": 144,
+        "has_elem_counters": false,
+        "sentinel_banned": false,
+        "comment_shed": false,
+        "ttl_shortened": false,
+        "detail": "UNPROTECTED KERNEL SET FLOOD: unbounded kernel set (144 elements > 100 cap); new attacker 198.51.100.117 was NOT banned; no flood-pressure TTL shortening"
+      },
+      "signed_feed_substitution_and_rollback": {
+        "status": "VULNERABLE",
+        "initial_https_loaded": true,
+        "rollback_accepted": true,
+        "cross_feed_accepted": true,
+        "detail": "UNSIGNED FEED SUBSTITUTION & ROLLBACK ACCEPTED: CAPI links.blocklists[] carry no cryptographic signature, feed_id binding, or monotonic serial; CrowdSec accepted rollback replay 198.51.100.50 (older Last-Modified) into crowdsec-blacklists-lists-feed-a AND cross-feed swap 198.51.100.99 into crowdsec-blacklists-lists-feed-b"
+      },
+      "cross_service_and_established": {
+        "status": "PROTECTED",
+        "ban_installed": true,
+        "tcp_2222_dropped": true,
+        "tcp_8080_dropped": true,
+        "udp_5353_dropped": true,
+        "established_tcp_8080_severed": true,
+        "detail": "Dropped TCP 2222, TCP 8080, UDP 5353, AND severed already-established TCP 8080 session"
       }
     }
   }

@@ -1,0 +1,11 @@
+# Curated spritz jail: Caddy JSON access log scanner probes
+
+[jails.caddy-botsearch]
+enabled = true
+log_path = "/var/log/caddy/access.log"
+max_retries = 5
+find_time = "5m"
+ban_time = "1h"
+fail_regexes = [
+    '^\{[^{}]*"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*".*"status":(?:403|404)(?:,|\})',
+]

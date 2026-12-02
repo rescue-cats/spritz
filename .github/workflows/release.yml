@@ -1,4 +1,4 @@
-name: Release Benchmarks, Security & Binaries
+name: Release Binaries, Packages & Containers
 
 on:
   release:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing release tag to attach assets and update notes for"
+        description: "Optional existing release tag to attach assets and publish packages/containers for"
         required: false
         type: string
 
@@ -21,35 +21,6 @@ env:
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
 
 jobs:
-  security-check:
-    name: Security Checks (spritz-only + cargo-audit)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ env.RELEASE_TAG || github.ref }}
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
-        with:
-          tool: cargo-audit
-
-      - name: Audit Cargo dependencies (RustSec)
-        run: cargo audit
-
-      - name: Run live 17-vector spritz security gate
-        run: |
-          SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/security-check-docker.sh --out-dir dist/security
-
-      - name: Upload security report artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: security-report
-          path: |
-            dist/security/security-report.json
-            dist/security/security-report.md
-
   build-binary:
     name: Build Static Linux Release Binaries (x86_64 & aarch64 musl)
     runs-on: ubuntu-latest
@@ -63,38 +34,51 @@ jobs:
         run: |
           SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/build-docker.sh --all-targets
 
-          BIN="dist/x86_64-unknown-linux-musl/spritz"
-          BIN_VER="$("${BIN}" --version)"
-          echo "x86_64-unknown-linux-musl version: ${BIN_VER}"
-          if [[ -n "${RELEASE_TAG}" ]]; then
-            EXPECTED="spritz ${RELEASE_TAG#v}"
-            if [[ "${BIN_VER}" != "${EXPECTED}" ]]; then
-              echo "ERROR: Expected '${EXPECTED}' for x86_64-unknown-linux-musl, got '${BIN_VER}'" >&2
-              exit 1
+          for bin_name in spritz spritz-cloud; do
+            BIN="dist/x86_64-unknown-linux-musl/${bin_name}"
+            BIN_VER="$("${BIN}" --version)"
+            echo "x86_64-unknown-linux-musl ${bin_name} version: ${BIN_VER}"
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              EXPECTED="${bin_name} ${RELEASE_TAG#v}"
+              if [[ "${BIN_VER}" != "${EXPECTED}" ]]; then
+                echo "ERROR: Expected '${EXPECTED}' for x86_64-unknown-linux-musl, got '${BIN_VER}'" >&2
+                exit 1
+              fi
             fi
-          fi
+          done
 
           # Verify ELF architecture and full static linkage for both musl binaries
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            INFO="$(file "dist/${target}/spritz")"
-            echo "${INFO}"
-            case "${target}" in
-              x86_64-*-musl)
-                echo "${INFO}" | grep -qE "x86-64.*(statically linked|static-pie linked)"
-                ;;
-              aarch64-*-musl)
-                echo "${INFO}" | grep -qE "ARM aarch64.*(statically linked|static-pie linked)"
-                ;;
-            esac
+            for bin_name in spritz spritz-cloud; do
+              INFO="$(file "dist/${target}/${bin_name}")"
+              echo "${INFO}"
+              case "${target}" in
+                x86_64-*-musl)
+                  echo "${INFO}" | grep -qE "x86-64.*(statically linked|static-pie linked)"
+                  ;;
+                aarch64-*-musl)
+                  echo "${INFO}" | grep -qE "ARM aarch64.*(statically linked|static-pie linked)"
+                  ;;
+              esac
+            done
           done
 
-          # Smoke-test static musl binary inside Alpine (zero glibc)
-          docker run --rm -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz:/usr/local/bin/spritz:ro" \
+          # Smoke-test static musl binaries inside Alpine (zero glibc)
+          docker run --rm \
+            -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz:/usr/local/bin/spritz:ro" \
+            -v "${PWD}/dist/x86_64-unknown-linux-musl/spritz-cloud:/usr/local/bin/spritz-cloud:ro" \
             -v "${PWD}/spritz.toml.example:/etc/spritz/spritz.toml:ro" \
-            alpine:3.24 /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
+            -v "${PWD}/cloud.toml.example:/etc/spritz/cloud.toml:ro" \
+            alpine:3.24 /bin/sh -euo pipefail -c '
+              /usr/local/bin/spritz check -c /etc/spritz/spritz.toml
+              /usr/local/bin/spritz-cloud check -c /etc/spritz/cloud.toml
+            '
 
-      - name: Package release archives, .deb packages & checksums
+      - name: Package release archives, .deb/.rpm packages & checksums
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends rpm
+
           TAG="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
           PKG_VER="${RELEASE_TAG#v}"
           if [[ -z "${PKG_VER}" ]]; then
@@ -108,25 +92,41 @@ jobs:
             mkdir -p "${PKG_DIR}"
             cp "dist/${target}/spritz" "${PKG_DIR}/spritz"
             cp spritz.toml.example contrib/spritz.service LICENSE README.md CHANGELOG.md "${PKG_DIR}/"
-            mkdir -p "${PKG_DIR}/docs"
+            mkdir -p "${PKG_DIR}/docs" "${PKG_DIR}/jails"
             cp docs/CONFIGURATION.md "${PKG_DIR}/docs/"
+            cp jails/*.toml "${PKG_DIR}/jails/"
             chmod 0755 "${PKG_DIR}/spritz"
 
             tar -C dist -czf "${STAGE}/spritz-${TAG}-${target}.tar.gz" "spritz-${TAG}-${target}"
             cp "dist/${target}/spritz" "${STAGE}/spritz-${TAG}-${target}"
+
+            CLOUD_PKG_DIR="dist/spritz-cloud-${TAG}-${target}"
+            mkdir -p "${CLOUD_PKG_DIR}"
+            cp "dist/${target}/spritz-cloud" "${CLOUD_PKG_DIR}/spritz-cloud"
+            cp cloud.toml.example contrib/spritz-cloud.service contrib/spritz-cloud-dropin.conf LICENSE "${CLOUD_PKG_DIR}/"
+            chmod 0755 "${CLOUD_PKG_DIR}/spritz-cloud"
+
+            tar -C dist -czf "${STAGE}/spritz-cloud-${TAG}-${target}.tar.gz" "spritz-cloud-${TAG}-${target}"
+            cp "dist/${target}/spritz-cloud" "${STAGE}/spritz-cloud-${TAG}-${target}"
           done
 
-          # Build Debian/Ubuntu .deb packages for amd64 and arm64 using dpkg-deb
-          ./scripts/package-deb.sh \
-            --version "${PKG_VER}" \
-            --arch amd64 \
-            --binary dist/x86_64-unknown-linux-musl/spritz \
-            --out-dir "${STAGE}"
-          ./scripts/package-deb.sh \
-            --version "${PKG_VER}" \
-            --arch arm64 \
-            --binary dist/aarch64-unknown-linux-musl/spritz \
-            --out-dir "${STAGE}"
+          # Build Debian/Ubuntu .deb packages (spritz + spritz-cloud) for amd64 and arm64 using dpkg-deb
+          for arch_pair in "amd64:x86_64-unknown-linux-musl" "arm64:aarch64-unknown-linux-musl"; do
+            DEB_ARCH="${arch_pair%%:*}"
+            MUSL_TARGET="${arch_pair##*:}"
+            ./scripts/package-deb.sh \
+              --package spritz \
+              --version "${PKG_VER}" \
+              --arch "${DEB_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz" \
+              --out-dir "${STAGE}"
+            ./scripts/package-deb.sh \
+              --package spritz-cloud \
+              --version "${PKG_VER}" \
+              --arch "${DEB_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz-cloud" \
+              --out-dir "${STAGE}"
+          done
 
           for deb in "${STAGE}"/*.deb; do
             echo "==> Inspecting ${deb}"
@@ -134,9 +134,33 @@ jobs:
             dpkg-deb -c "${deb}"
           done
 
+          # Build RHEL/Fedora/AlmaLinux/Rocky .rpm packages (spritz + spritz-cloud) for x86_64 and aarch64
+          for arch_pair in "x86_64:x86_64-unknown-linux-musl" "aarch64:aarch64-unknown-linux-musl"; do
+            RPM_ARCH="${arch_pair%%:*}"
+            MUSL_TARGET="${arch_pair##*:}"
+            ./scripts/package-rpm.sh \
+              --package spritz \
+              --version "${PKG_VER}" \
+              --arch "${RPM_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz" \
+              --out-dir "${STAGE}"
+            ./scripts/package-rpm.sh \
+              --package spritz-cloud \
+              --version "${PKG_VER}" \
+              --arch "${RPM_ARCH}" \
+              --binary "dist/${MUSL_TARGET}/spritz-cloud" \
+              --out-dir "${STAGE}"
+          done
+
+          for rpm_file in "${STAGE}"/*.rpm; do
+            echo "==> Inspecting ${rpm_file}"
+            rpm -qpi "${rpm_file}"
+            rpm -qpl "${rpm_file}"
+          done
+
           (
             cd "${STAGE}"
-            sha256sum spritz-"${TAG}"-* spritz_*.deb > SHA256SUMS.txt
+            sha256sum spritz-"${TAG}"-* spritz-cloud-"${TAG}"-* spritz_*.deb spritz-cloud_*.deb spritz-*.rpm spritz-cloud-*.rpm > SHA256SUMS.txt
           )
           ls -la "${STAGE}"
 
@@ -146,194 +170,32 @@ jobs:
           name: release-binary
           path: dist/release-assets/
 
-  benchmarks:
-    name: Performance Benchmarks (spritz vs fail2ban)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ env.RELEASE_TAG || github.ref }}
-
-      - name: Run Docker benchmark suite
-        run: |
-          SPRITZ_VERSION="${RELEASE_TAG#v}" ./scripts/bench-docker.sh
-
-      - name: Upload benchmark results artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: benchmark-results
-          path: |
-            benchmarks/results.json
-            benchmarks/RESULTS.md
-
   publish:
-    name: Publish Release Assets, Notes & Benchmarks PR
+    name: Publish Release Assets
     runs-on: ubuntu-latest
-    needs: [security-check, build-binary, benchmarks]
+    needs: [build-binary]
     permissions:
       contents: write
-      pull-requests: write
+    if: github.event.release.tag_name != '' || inputs.release_tag != ''
     steps:
-      - name: Checkout main branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: main
-
-      - name: Download security report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: security-report
-          path: _artifacts/security
-
       - name: Download release binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-binary
           path: _artifacts/binary
 
-      - name: Download benchmark results
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: benchmark-results
-          path: _artifacts/benchmarks
-
-      - name: Copy updated benchmark results & sync Cargo version
-        run: |
-          cp _artifacts/benchmarks/results.json benchmarks/results.json
-          cp _artifacts/benchmarks/RESULTS.md benchmarks/RESULTS.md
-          if [[ -n "${RELEASE_TAG}" ]]; then
-            python3 - "${RELEASE_TAG#v}" << 'PY'
-          import re, sys
-
-          ver = sys.argv[1]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", ver):
-              print(f"Skipping Cargo.toml sync: '{ver}' is not a valid SemVer string")
-              sys.exit(0)
-
-          with open("Cargo.toml") as f:
-              toml_src = f.read()
-          new_toml, n_toml = re.subn(
-              r'(?ms)(\[package\].*?^version\s*=\s*")[^"]+(")',
-              rf"\g<1>{ver}\g<2>",
-              toml_src,
-              count=1,
-          )
-          assert n_toml == 1, "Could not locate [package] version in Cargo.toml"
-          with open("Cargo.toml", "w") as f:
-              f.write(new_toml)
-
-          with open("Cargo.lock") as f:
-              lock_src = f.read()
-          new_lock, n_lock = re.subn(
-              r'(?m)(^name = "spritz"\nversion = ")[^"]+(")',
-              rf"\g<1>{ver}\g<2>",
-              lock_src,
-              count=1,
-          )
-          assert n_lock == 1, "Could not locate spritz package version in Cargo.lock"
-          with open("Cargo.lock", "w") as f:
-              f.write(new_lock)
-
-          print(f"Synced Cargo.toml and Cargo.lock to version {ver}")
-          PY
-          fi
-
-      - name: Upload release assets & append summary to Release notes
-        if: env.RELEASE_TAG != ''
+      - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${RELEASE_TAG}"
-          ASSETS_DIR="_artifacts/upload"
-          mkdir -p "${ASSETS_DIR}"
-
-          cp _artifacts/binary/* "${ASSETS_DIR}/"
-          cp _artifacts/benchmarks/results.json "${ASSETS_DIR}/benchmark-results-${TAG}.json"
-          cp _artifacts/benchmarks/RESULTS.md "${ASSETS_DIR}/BENCHMARK_RESULTS-${TAG}.md"
-          cp _artifacts/security/security-report.json "${ASSETS_DIR}/security-report-${TAG}.json"
-          cp _artifacts/security/security-report.md "${ASSETS_DIR}/SECURITY_REPORT-${TAG}.md"
-
-          gh release upload "${TAG}" "${ASSETS_DIR}"/* --clobber
-
-          python3 - "${TAG}" _artifacts/benchmarks/RESULTS.md _artifacts/security/security-report.json << 'PY'
-          import json, re, subprocess, sys
-
-          tag, bench_md_path, sec_json_path = sys.argv[1:4]
-
-          with open(bench_md_path) as f:
-              bench_md = f.read()
-          with open(sec_json_path) as f:
-              sec = json.load(f)
-
-          # Extract the Summary Comparison table from RESULTS.md
-          m = re.search(r"(## Summary Comparison\n.*?)(\n---|\Z)", bench_md, re.S)
-          summary_section = m.group(1).strip() if m else bench_md.strip()
-
-          start_marker = "<!-- spritz-release-reports:start -->"
-          end_marker = "<!-- spritz-release-reports:end -->"
-
-          block = (
-              f"{start_marker}\n"
-              f"---\n\n"
-              f"## Automated Release Verification ({tag})\n\n"
-              f"- **Live Security Gate (`spritz`)**: **{sec['passed']}/{sec['total']} vectors PROTECTED** + `cargo audit` passed\n"
-              f"- **Full Reports Attached**: `BENCHMARK_RESULTS-{tag}.md`, `benchmark-results-{tag}.json`, `SECURITY_REPORT-{tag}.md`, `security-report-{tag}.json`, `SHA256SUMS.txt`\n\n"
-              f"{summary_section}\n"
-              f"{end_marker}"
-          )
-
-          existing = subprocess.check_output(
-              ["gh", "release", "view", tag, "--json", "body", "--jq", ".body"],
-              text=True,
-          ).rstrip()
-
-          if start_marker in existing and end_marker in existing:
-              updated = re.sub(
-                  re.escape(start_marker) + r".*?" + re.escape(end_marker),
-                  block,
-                  existing,
-                  flags=re.S,
-              )
-          else:
-              updated = (existing + "\n\n" + block) if existing else block
-
-          subprocess.run(
-              ["gh", "release", "edit", tag, "--notes-file", "-"],
-              input=updated,
-              text=True,
-              check=True,
-          )
-          PY
-
-      - name: Clean temporary artifact staging directory
-        run: rm -rf _artifacts
-
-      - name: Open PR to update benchmarks & version on main
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          branch: chore/release-sync-${{ env.RELEASE_TAG || github.run_id }}
-          delete-branch: true
-          commit-message: "chore(release): sync version and benchmarks for ${{ env.RELEASE_TAG || github.ref_name }}"
-          title: "chore(release): sync version and benchmarks for ${{ env.RELEASE_TAG || github.ref_name }}"
-          body: |
-            Automated post-release sync generated for `${{ env.RELEASE_TAG || github.ref_name }}`.
-
-            - Synced `Cargo.toml` and `Cargo.lock` to the released SemVer version (if applicable)
-            - Updated `benchmarks/results.json`
-            - Updated `benchmarks/RESULTS.md`
-            - Verified 17/17 `spritz` live security checks and `cargo audit` passed.
-          add-paths: |
-            Cargo.toml
-            Cargo.lock
-            benchmarks/results.json
-            benchmarks/RESULTS.md
+          gh release upload "${RELEASE_TAG}" _artifacts/binary/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
 
   publish-apt:
-    name: Publish Signed APT Repository (GitHub Pages)
+    name: Publish Signed APT & RPM Repositories (GitHub Pages)
     runs-on: ubuntu-latest
-    needs: [security-check, build-binary, publish]
+    needs: [build-binary, publish]
     permissions:
       contents: write
     if: github.event.release.tag_name != '' || inputs.release_tag != ''
@@ -344,25 +206,25 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
 
-      - name: Download release binaries and .deb packages
+      - name: Download release binaries and .deb/.rpm packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-binary
           path: _artifacts/binary
 
-      - name: Update & push GPG-signed APT repository on gh-pages
+      - name: Update & push GPG-signed APT and RPM repositories on gh-pages
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ -z "${APT_GPG_PRIVATE_KEY}" ]]; then
-            echo "::notice::Skipping GitHub Pages APT repo publish: secret APT_GPG_PRIVATE_KEY is not configured. Configure APT_GPG_PRIVATE_KEY (and optional APT_GPG_PASSPHRASE) and enable GitHub Pages on the gh-pages branch to publish signed APT packages."
+            echo "::notice::Skipping GitHub Pages APT/RPM repo publish: secret APT_GPG_PRIVATE_KEY is not configured. Configure APT_GPG_PRIVATE_KEY (and optional APT_GPG_PASSPHRASE) and enable GitHub Pages on the gh-pages branch to publish signed APT & RPM packages."
             exit 0
           fi
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends apt-utils gnupg
+          sudo apt-get install -y -qq --no-install-recommends apt-utils gnupg rpm createrepo-c
 
           export GNUPGHOME="$(mktemp -d)"
           chmod 700 "${GNUPGHOME}"
@@ -398,12 +260,105 @@ jobs:
             --gpg-key-id "${KEY_FPR}" \
             --repo-url "${PAGES_URL}"
 
+          ./scripts/build-rpm-repo.sh \
+            --repo-dir _gh_pages \
+            --rpms-dir _artifacts/binary \
+            --gpg-key-id "${KEY_FPR}" \
+            --repo-url "${PAGES_URL}"
+
           git -C _gh_pages config user.name "github-actions[bot]"
           git -C _gh_pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C _gh_pages add -A
           if git -C _gh_pages diff --cached --quiet; then
-            echo "No APT repository changes to publish."
+            echo "No APT/RPM repository changes to publish."
           else
-            git -C _gh_pages commit -m "chore(apt): publish spritz ${RELEASE_TAG}"
+            git -C _gh_pages commit -m "chore(repos): publish spritz ${RELEASE_TAG} APT & RPM repos"
             git -C _gh_pages push origin gh-pages
           fi
+
+  publish-docker:
+    name: Publish Multi-Arch Container Images (GHCR)
+    runs-on: ubuntu-latest
+    needs: [build-binary, publish]
+    permissions:
+      contents: read
+      packages: write
+    if: github.event.release.tag_name != '' || inputs.release_tag != ''
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Download release binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-binary
+          path: _artifacts/binary
+
+      - name: Prepare multi-arch Docker context and tags
+        id: docker_meta
+        run: |
+          mkdir -p _docker_ctx/binaries/amd64 _docker_ctx/binaries/arm64 _docker_ctx/jails
+          cp "_artifacts/binary/spritz-${RELEASE_TAG}-x86_64-unknown-linux-musl" _docker_ctx/binaries/amd64/spritz
+          cp "_artifacts/binary/spritz-cloud-${RELEASE_TAG}-x86_64-unknown-linux-musl" _docker_ctx/binaries/amd64/spritz-cloud
+          cp "_artifacts/binary/spritz-${RELEASE_TAG}-aarch64-unknown-linux-musl" _docker_ctx/binaries/arm64/spritz
+          cp "_artifacts/binary/spritz-cloud-${RELEASE_TAG}-aarch64-unknown-linux-musl" _docker_ctx/binaries/arm64/spritz-cloud
+          chmod 0755 _docker_ctx/binaries/amd64/* _docker_ctx/binaries/arm64/*
+          cp spritz.toml.example cloud.toml.example _docker_ctx/
+          cp jails/*.toml _docker_ctx/jails/
+
+          IMAGE_BASE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          CLEAN_VER="${RELEASE_TAG#v}"
+          SPRITZ_TAGS="${IMAGE_BASE}:${RELEASE_TAG},${IMAGE_BASE}:${CLEAN_VER}"
+          CLOUD_TAGS="${IMAGE_BASE}-cloud:${RELEASE_TAG},${IMAGE_BASE}-cloud:${CLEAN_VER}"
+
+          # Tag major.minor, major, and latest only for stable SemVer releases (no pre-release '-')
+          if [[ "${CLEAN_VER}" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            SPRITZ_TAGS="${SPRITZ_TAGS},${IMAGE_BASE}:v${MAJOR}.${MINOR},${IMAGE_BASE}:v${MAJOR},${IMAGE_BASE}:latest"
+            CLOUD_TAGS="${CLOUD_TAGS},${IMAGE_BASE}-cloud:v${MAJOR}.${MINOR},${IMAGE_BASE}-cloud:v${MAJOR},${IMAGE_BASE}-cloud:latest"
+          fi
+
+          echo "clean_ver=${CLEAN_VER}" >> "${GITHUB_OUTPUT}"
+          echo "spritz_tags=${SPRITZ_TAGS}" >> "${GITHUB_OUTPUT}"
+          echo "cloud_tags=${CLOUD_TAGS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch spritz image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: _docker_ctx
+          file: packaging/docker/Dockerfile.release
+          target: spritz
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.spritz_tags }}
+          build-args: |
+            SPRITZ_VERSION=${{ steps.docker_meta.outputs.clean_ver }}
+
+      - name: Build and push multi-arch spritz-cloud image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: _docker_ctx
+          file: packaging/docker/Dockerfile.release
+          target: spritz-cloud
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.cloud_tags }}
+          build-args: |
+            SPRITZ_VERSION=${{ steps.docker_meta.outputs.clean_ver }}

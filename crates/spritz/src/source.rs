@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -476,23 +476,6 @@ pub fn spawn_multiplexed_file_tailer(
         .expect("failed to spawn multiplexed file tailer thread");
 
     MultiplexedFileTailer { handle, wake }
-}
-
-/// Spawn a single-file tailer thread supporting both inode rotation (`logrotate create`)
-/// and in-place truncation (`logrotate copytruncate`).
-pub fn spawn_file_tailer(
-    source_id: usize,
-    path: PathBuf,
-    start_at_end: bool,
-    tx: SyncSender<LogEvent>,
-    shutdown: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    let spec = FileSourceSpec {
-        source_id,
-        path,
-        start_at_end,
-    };
-    spawn_multiplexed_file_tailer(vec![spec], tx, shutdown, LogFormat::Text, None).handle
 }
 
 struct OpenFile {
@@ -1029,61 +1012,38 @@ fn run_multiplexed_file_tailer(
     }
 }
 
-/// Spawn a supervised `journalctl --follow` reader thread with automatic restart backoff.
-pub fn spawn_journald_tailer(
-    source_id: usize,
-    journalctl_bin: PathBuf,
-    units: Vec<String>,
-    syslog_identifier: Option<String>,
-    tx: SyncSender<LogEvent>,
-    shutdown: Arc<AtomicBool>,
-    children: Arc<ChildRegistry>,
-) -> JoinHandle<()> {
-    spawn_journald_tailer_with_format(
-        source_id,
-        journalctl_bin,
-        units,
-        syslog_identifier,
-        tx,
-        shutdown,
-        children,
-        LogFormat::Text,
-        None,
-    )
+/// Configuration for a supervised `journalctl --follow` log tailer thread.
+#[derive(Debug, Clone)]
+pub struct JournaldSourceSpec {
+    pub source_id: usize,
+    pub journalctl_bin: PathBuf,
+    pub units: Vec<String>,
+    pub syslog_identifier: Option<String>,
+    pub matches: Vec<String>,
+    pub log_format: LogFormat,
 }
 
-/// Spawn a supervised `journalctl --follow` reader thread with configured `LogFormat` and buffer pool.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_journald_tailer_with_format(
-    source_id: usize,
-    journalctl_bin: PathBuf,
-    units: Vec<String>,
-    syslog_identifier: Option<String>,
+/// Spawn a supervised `journalctl --follow` reader thread with automatic restart backoff.
+pub fn spawn_journald_tailer(
+    spec: JournaldSourceSpec,
     tx: SyncSender<LogEvent>,
     shutdown: Arc<AtomicBool>,
     children: Arc<ChildRegistry>,
-    log_format: LogFormat,
     pool: Option<BufferPool>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
-        .name(format!("tail-journal-{source_id}"))
+        .name(format!("tail-journal-{}", spec.source_id))
         .spawn(move || {
-            run_journald_tailer(
-                source_id,
-                &journalctl_bin,
-                &units,
-                syslog_identifier.as_deref(),
-                &tx,
-                &shutdown,
-                &children,
-                log_format,
-                pool.as_ref(),
-            );
+            run_journald_tailer(&spec, &tx, &shutdown, &children, pool.as_ref());
         })
         .expect("failed to spawn journald tailer thread")
 }
 
-pub fn build_journalctl_args(units: &[String], syslog_identifier: Option<&str>) -> Vec<String> {
+pub fn build_journalctl_args(
+    units: &[String],
+    syslog_identifier: Option<&str>,
+    matches: &[String],
+) -> Vec<String> {
     let mut args = vec![
         "--follow".to_string(),
         "--lines=0".to_string(),
@@ -1095,33 +1055,51 @@ pub fn build_journalctl_args(units: &[String], syslog_identifier: Option<&str>) 
     if let Some(ident) = syslog_identifier {
         args.push(format!("--identifier={ident}"));
     }
+    for m in matches {
+        args.push(m.clone());
+    }
     args
 }
 
-fn format_journal_desc(units: &[String], syslog_identifier: Option<&str>) -> String {
-    match (units.is_empty(), syslog_identifier) {
-        (false, Some(ident)) => format!("units=[{}] identifier={ident}", units.join(",")),
-        (false, None) => format!("units=[{}]", units.join(",")),
-        (true, Some(ident)) => format!("identifier={ident}"),
-        (true, None) => "journald".to_string(),
+fn format_journal_desc(
+    units: &[String],
+    syslog_identifier: Option<&str>,
+    matches: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    if !units.is_empty() {
+        parts.push(format!("units=[{}]", units.join(",")));
+    }
+    if let Some(ident) = syslog_identifier {
+        parts.push(format!("identifier={ident}"));
+    }
+    if !matches.is_empty() {
+        parts.push(format!("matches=[{}]", matches.join(",")));
+    }
+    if parts.is_empty() {
+        "journald".to_string()
+    } else {
+        parts.join(" ")
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_journald_tailer(
-    source_id: usize,
-    journalctl_bin: &Path,
-    units: &[String],
-    syslog_identifier: Option<&str>,
+    spec: &JournaldSourceSpec,
     tx: &SyncSender<LogEvent>,
     shutdown: &Arc<AtomicBool>,
     children: &Arc<ChildRegistry>,
-    log_format: LogFormat,
     pool: Option<&BufferPool>,
 ) {
+    let source_id = spec.source_id;
+    let journalctl_bin = spec.journalctl_bin.as_path();
+    let units = spec.units.as_slice();
+    let syslog_identifier = spec.syslog_identifier.as_deref();
+    let matches = spec.matches.as_slice();
+    let log_format = spec.log_format;
+
     let mut backoff = Duration::from_secs(1);
-    let args = build_journalctl_args(units, syslog_identifier);
-    let desc = format_journal_desc(units, syslog_identifier);
+    let args = build_journalctl_args(units, syslog_identifier, matches);
+    let desc = format_journal_desc(units, syslog_identifier, matches);
 
     while !shutdown.load(Ordering::Relaxed) {
         emit_log(
@@ -1138,6 +1116,7 @@ fn run_journald_tailer(
                 json!({
                     "units": units,
                     "syslog_identifier": syslog_identifier,
+                    "matches": matches,
                     "journalctl_bin": journalctl_bin.display().to_string(),
                 })
             },
@@ -1193,6 +1172,7 @@ fn run_journald_tailer(
                         json!({
                             "units": units,
                             "syslog_identifier": syslog_identifier,
+                            "matches": matches,
                             "status": format!("{status:?}"),
                             "retry_secs": backoff.as_secs(),
                         })
@@ -1215,6 +1195,7 @@ fn run_journald_tailer(
                         json!({
                             "units": units,
                             "syslog_identifier": syslog_identifier,
+                            "matches": matches,
                             "journalctl_bin": journalctl_bin.display().to_string(),
                             "error": e.to_string(),
                             "retry_secs": backoff.as_secs(),
@@ -1302,9 +1283,6 @@ fn stream_reader_bounded<R: Read>(
     }
 }
 
-#[allow(dead_code)]
-fn _assert_child_stdout_is_read(_: &ChildStdout) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1319,7 +1297,17 @@ mod tests {
 
         let (tx, rx) = mpsc::sync_channel(64);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let handle = spawn_file_tailer(0, log_path.clone(), true, tx, Arc::clone(&shutdown));
+        let tailer = spawn_multiplexed_file_tailer(
+            vec![FileSourceSpec {
+                source_id: 0,
+                path: log_path.clone(),
+                start_at_end: true,
+            }],
+            tx,
+            Arc::clone(&shutdown),
+            LogFormat::Text,
+            None,
+        );
 
         thread::sleep(Duration::from_millis(150));
 
@@ -1344,7 +1332,8 @@ mod tests {
         assert_eq!(ev3.lines().collect::<Vec<_>>(), vec!["short"]);
 
         shutdown.store(true, Ordering::Relaxed);
-        handle.join().unwrap();
+        tailer.wake_for_shutdown();
+        tailer.join();
     }
 
     #[test]
@@ -1460,8 +1449,11 @@ mod tests {
 
     #[test]
     fn journalctl_args_and_bounded_stream_cap_giant_lines() {
-        let args =
-            build_journalctl_args(&["ssh.service".into(), "sshd.service".into()], Some("sshd"));
+        let args = build_journalctl_args(
+            &["ssh.service".into(), "sshd.service".into()],
+            Some("sshd"),
+            &["CONTAINER_NAME=web".into()],
+        );
         assert_eq!(
             args,
             vec![
@@ -1471,6 +1463,7 @@ mod tests {
                 "--unit=ssh.service",
                 "--unit=sshd.service",
                 "--identifier=sshd",
+                "CONTAINER_NAME=web",
             ]
         );
 
