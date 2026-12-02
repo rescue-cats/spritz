@@ -139,9 +139,12 @@ impl LineChunker {
         let mut slice = bytes;
         while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
             if self.partial.is_empty() && !self.dropping_overflow {
+                let truncated = pos > MAX_LINE_BUF_BYTES;
                 let capped_len = pos.min(MAX_LINE_BUF_BYTES);
                 let mut line_bytes = &slice[..capped_len];
-                if line_bytes.ends_with(b"\r") {
+                // Preserve exact MAX_LINE_BUF_BYTES length on truncated lines so a trailing `\r`
+                // at byte 65536 cannot shrink the line below `is_truncated()` detection.
+                if !truncated && line_bytes.ends_with(b"\r") {
                     line_bytes = &line_bytes[..line_bytes.len() - 1];
                 }
                 if !line_bytes.is_empty() {
@@ -153,11 +156,13 @@ impl LineChunker {
                     push_utf8_lossy(out, line_bytes);
                 }
             } else {
+                let truncated = self.dropping_overflow
+                    || self.partial.len().saturating_add(pos) > MAX_LINE_BUF_BYTES;
                 if !self.dropping_overflow && self.partial.len() < MAX_LINE_BUF_BYTES {
                     let take = (MAX_LINE_BUF_BYTES - self.partial.len()).min(pos);
                     self.partial.extend_from_slice(&slice[..take]);
                 }
-                if self.partial.ends_with(b"\r") {
+                if !truncated && self.partial.ends_with(b"\r") {
                     self.partial.pop();
                 }
                 if !self.partial.is_empty() {
@@ -206,7 +211,7 @@ impl LineChunker {
             self.dropping_overflow = false;
             return false;
         }
-        if self.partial.ends_with(b"\r") {
+        if !self.dropping_overflow && self.partial.ends_with(b"\r") {
             self.partial.pop();
         }
         if !self.partial.is_empty() {
@@ -1530,6 +1535,24 @@ mod tests {
         assert_eq!(lines[0].len(), MAX_LINE_BUF_BYTES);
         assert!(lines[0].bytes().all(|b| b == b'X'));
         assert_eq!(lines[1], "next-valid-line");
+
+        // Overflow with `\r` at exact byte MAX_LINE_BUF_BYTES must preserve full length so
+        // `JailMatcher::is_truncated` cannot be bypassed by trailing CR stripping.
+        let mut cr_boundary = vec![b'Y'; MAX_LINE_BUF_BYTES - 1];
+        cr_boundary.push(b'\r');
+        cr_boundary.extend_from_slice(b"EXTRA\n");
+        let single_out = chunker
+            .push_bytes(&cr_boundary)
+            .expect("expected single-chunk cr overflow");
+        assert_eq!(single_out.len(), MAX_LINE_BUF_BYTES);
+
+        let mut cr_part1 = vec![b'Z'; MAX_LINE_BUF_BYTES - 1];
+        cr_part1.push(b'\r');
+        assert!(chunker.push_bytes(&cr_part1).is_none());
+        let multi_out = chunker
+            .push_bytes(b"TAIL\n")
+            .expect("expected multi-chunk cr overflow");
+        assert_eq!(multi_out.len(), MAX_LINE_BUF_BYTES);
     }
 
     #[test]

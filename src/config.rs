@@ -11,9 +11,13 @@ use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::ip::IgnoreList;
+use crate::source::MAX_LINE_BUF_BYTES;
 
 /// Safety cap for individual TOML configuration and `jails_dir` drop-in files (4 MiB).
 const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound for configured durations (~136 years, matching `u32::MAX` seconds) so values
+/// accepted by `spritz check` never overflow `nftables` millisecond timeout parsing.
+pub const MAX_DURATION_SECS: u64 = u32::MAX as u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -264,8 +268,11 @@ impl Config {
             .global
             .max_line_bytes
             .unwrap_or(DEFAULT_MAX_LINE_BYTES);
-        if max_line_bytes < 64 {
-            return Err("global.max_line_bytes must be >= 64".into());
+        if !(64..MAX_LINE_BUF_BYTES).contains(&max_line_bytes) {
+            return Err(format!(
+                "global.max_line_bytes must be between 64 and {} (got {max_line_bytes})",
+                MAX_LINE_BUF_BYTES - 1
+            ));
         }
 
         let ignore_defaults = parsed.global.ignore_defaults.unwrap_or(true);
@@ -535,6 +542,11 @@ pub fn parse_duration_nonzero(s: &str, field: &str) -> Result<Duration, String> 
         .map_err(|e| format!("invalid duration for {field} ('{s}'): {e}"))?;
     if d.as_secs() == 0 {
         return Err(format!("{field} must be at least 1s (got '{s}')"));
+    }
+    if d.as_secs() > MAX_DURATION_SECS {
+        return Err(format!(
+            "{field} exceeds maximum supported duration of {MAX_DURATION_SECS}s (got '{s}')"
+        ));
     }
     Ok(d)
 }
@@ -1102,6 +1114,14 @@ fail_regexes = ['^<HOST> err$']
             (
                 "max_line_bytes < 64",
                 format!("[global]\nmax_line_bytes = 63\n{base_jail}"),
+            ),
+            (
+                "max_line_bytes >= MAX_LINE_BUF_BYTES",
+                format!("[global]\nmax_line_bytes = 65536\n{base_jail}"),
+            ),
+            (
+                "ban_time > MAX_DURATION_SECS",
+                format!("[global]\nban_time = \"5000000000s\"\n{base_jail}"),
             ),
             (
                 "zero find_time",
