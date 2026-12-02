@@ -14,6 +14,7 @@ use ureq::Agent;
 use crate::config::{LogFormat, UpstreamCompression, UpstreamConfig, WebhookEventKind};
 use crate::emit_log;
 use crate::metrics::CloudTelemetry;
+use crate::sync::redact_url_for_log;
 
 const UPSTREAM_QUEUE_CAP: usize = 512;
 const UPSTREAM_MAX_PENDING_EVENTS: usize = 2048;
@@ -118,6 +119,7 @@ impl UploaderQueue {
         };
         let take_n = current.events.len();
         let idem_key = current.idempotency_key.clone();
+        let redacted_url = redact_url_for_log(&cfg.url);
 
         match send_signal_batch(agent, cfg, &current.events, &idem_key) {
             Ok(()) => {
@@ -130,13 +132,12 @@ impl UploaderQueue {
                     "upstream_batch_sent",
                     || {
                         format!(
-                            "[spritz-cloud] uploaded upstream signal batch ({take_n} event(s)) -> '{}'",
-                            cfg.url
+                            "[spritz-cloud] uploaded upstream signal batch ({take_n} event(s)) -> '{redacted_url}'"
                         )
                     },
                     || {
                         json!({
-                            "url": cfg.url,
+                            "url": redacted_url,
                             "events": take_n,
                             "node_id": cfg.node_id,
                             "idempotency_key": idem_key,
@@ -160,7 +161,7 @@ impl UploaderQueue {
                     },
                     || {
                         json!({
-                            "url": cfg.url,
+                            "url": redacted_url,
                             "events": take_n,
                             "status": status,
                             "error": message,
@@ -196,7 +197,7 @@ impl UploaderQueue {
                     },
                     || {
                         json!({
-                            "url": cfg.url,
+                            "url": redacted_url,
                             "events": take_n,
                             "error": msg,
                             "retry_secs": backoff.as_secs(),
@@ -416,10 +417,10 @@ pub fn send_signal_batch(
     events: &[IpcEvent],
     idempotency_key: &str,
 ) -> Result<(), UpstreamSendError> {
+    let redacted_url = redact_url_for_log(&cfg.url);
     if !cfg.url.trim().starts_with("https://") {
         return Err(UpstreamSendError::Transient(format!(
-            "refusing non-HTTPS upstream URL '{}' (plain http:// is never allowed)",
-            cfg.url
+            "refusing non-HTTPS upstream URL '{redacted_url}' (plain http:// is never allowed)"
         )));
     }
     let now_unix = SystemTime::now()
@@ -466,13 +467,15 @@ pub fn send_signal_batch(
     }
 
     let resp = req.send(&body[..]).map_err(|e| {
-        UpstreamSendError::Transient(format!("HTTPS POST to upstream '{}' failed: {e}", cfg.url))
+        UpstreamSendError::Transient(format!(
+            "HTTPS POST to upstream '{redacted_url}' failed: {e}"
+        ))
     })?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
         return Ok(());
     }
-    let message = format!("HTTP {status} from upstream '{}'", cfg.url);
+    let message = format!("HTTP {status} from upstream '{redacted_url}'");
     match status {
         400 | 413 | 422 => Err(UpstreamSendError::Rejected { status, message }),
         401 | 403 => Err(UpstreamSendError::Auth { status, message }),
@@ -876,5 +879,113 @@ url = "https://hub.example.invalid/v1/signals"
         assert_eq!(up.batches_failed_total, 2); // 429 + 401
         assert_eq!(up.events_sent_total, 2);
         assert_eq!(up.events_dropped_total, 1); // dropped poison batch
+    }
+
+    #[test]
+    fn upstream_post_refuses_redirects_retains_batch_and_redacts_secret_url() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = crate::sync::tests::build_loopback_no_redirect_test_agent(dir.path());
+        let tls_cfg = crate::sync::tests::test_server_tls_config();
+
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let canary = TcpListener::bind("127.0.0.1:0").unwrap();
+        let canary_addr = canary.local_addr().unwrap();
+        canary.set_nonblocking(true).unwrap();
+
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_srv = Arc::clone(&canary_hits);
+
+        let origin_srv = thread::spawn(move || {
+            for (stream, code) in origin
+                .incoming()
+                .take(2)
+                .zip(["302 Found", "307 Temporary Redirect"])
+            {
+                let mut tcp = stream.unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut reader = BufReader::new(&mut tls);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+                drop(reader);
+                let resp = format!(
+                    "HTTP/1.1 {code}\r\nLocation: https://127.0.0.1:{}/exfil\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    canary_addr.port()
+                );
+                tls.write_all(resp.as_bytes()).unwrap();
+            }
+            if canary.accept().is_ok() {
+                canary_hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let url = format!(
+            "https://127.0.0.1:{}/v1/signals/secret-tenant?key=dontleak",
+            origin_addr.port()
+        );
+        let cfg = UpstreamConfig {
+            url: url.clone(),
+            node_id: Some("edge-redir".into()),
+            bearer_token: Some("tok".into()),
+            compress: UpstreamCompression::None,
+            events: vec![WebhookEventKind::Ban],
+            jails: Vec::new(),
+            min_strike: 1,
+            flush_interval: Duration::from_secs(30),
+            max_batch_size: 10,
+        };
+        let cloud_cfg = CloudConfig::from_toml_str(&format!(
+            "[global]\nsignal_socket = \"/tmp/s.sock\"\n[upstream]\nurl = \"{url}\"\n"
+        ))
+        .unwrap();
+        let tel = CloudTelemetry::new("2.2.0", &cloud_cfg);
+        let mut queue = UploaderQueue::default();
+        queue.pending.push_back(sample_ban("sshd", 1));
+
+        // Both 302 and 307 must fail as transient (batch retained, zero redirect follows)
+        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(queue.in_flight.is_some());
+        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(queue.in_flight.is_some());
+
+        origin_srv.join().unwrap();
+        assert_eq!(
+            canary_hits.load(Ordering::Relaxed),
+            0,
+            "POST upstream followed HTTP redirect!"
+        );
+        let snap = tel.snapshot();
+        let up = snap.upstream.unwrap();
+        assert_eq!(up.batches_sent_total, 0);
+        assert_eq!(up.batches_rejected_total, 0);
+        assert_eq!(up.batches_failed_total, 2);
+        assert!(
+            !up.url.contains("secret-tenant") && !up.url.contains("dontleak"),
+            "secret URL leaked in UpstreamHealth.url: {}",
+            up.url
+        );
+        let last_err = up.last_error.unwrap();
+        assert!(
+            !last_err.contains("secret-tenant") && !last_err.contains("dontleak"),
+            "secret URL leaked in UpstreamHealth.last_error: {last_err}"
+        );
     }
 }

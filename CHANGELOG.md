@@ -15,6 +15,9 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 - **`ntfy` webhook formatter & `spritz-cloud test-webhook <name>`**: Added `format = "ntfy"` (plain-text body with `Title`, `Priority`, and `Tags` headers) and a one-shot `spritz-cloud test-webhook <name>` CLI subcommand for verifying webhook URLs, TLS, and auth before enabling.
 - **Formal wire-protocol spec & 24-vector live security gate**: Added `docs/PROTOCOL.md` specifying `AF_UNIX` IPC v1, `SignalBatch` v1, HTTP retry/idempotency semantics, and Ed25519 `.sig` v1 feeds, and expanded `scripts/security-check-docker.sh` from 22 to **24 vectors** (adding Vector 23 for `bearer_token_file` FIFO/CRLF & cross-origin redirect auth stripping, and Vector 24 for `[upstream]` `Retry-After` capping, `Idempotency-Key` preservation, `400` poison-batch drop, and gzip delivery).
 
+### Security
+- **URL secret redaction & `POST` redirect hardening in `spritz-cloud`**: Redacted URL userinfo, paths, queries, and fragments to `scheme://host[:port]` across logs, error messages, `test-webhook` stdout, `Debug` output, and the `0640` `state_path` status snapshot (preventing secret-bearing webhook/topic URLs from crossing the `0600` -> `0640` boundary); disabled HTTP redirects (`max_redirects = 0`) on `[webhooks.*]` and `[upstream]` `POST` clients so `3xx` responses cannot silently drop or re-POST payloads; tightened `bearer_token` validation to printable ASCII (`0x21..=0x7E`), eliminated path-reopen TOCTOU on `bearer_token_file` permission checks via single-`fd` `fstat`, logged world-readable secret warnings during daemon startup and `SIGHUP` reloads, and enforced printable-ASCII sanitization on `ntfy` headers.
+
 ### Fixed
 - Suppressed redundant child `/64` and `/32` kernel ban insertions while an enclosing `/48` or `/24` prefix ban is already active, preventing ongoing IPv6/IPv4 rotation floods from re-populating child sets after promotion.
 

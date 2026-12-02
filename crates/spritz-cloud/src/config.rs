@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,7 +11,10 @@ use spritz_proto::feed::{
     HARD_MIN_V6_PREFIX,
 };
 use spritz_proto::ipc::{validate_node_id, MAX_SIGNAL_BATCH_EVENTS};
-use spritz_proto::util::{parse_duration_nonzero, read_regular_utf8_file_bounded};
+use spritz_proto::util::{
+    parse_duration_nonzero, read_regular_utf8_file_bounded,
+    read_regular_utf8_file_bounded_with_mode,
+};
 
 pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
 pub const DEFAULT_FEEDS_DIR: &str = "/var/lib/spritz/feeds";
@@ -155,7 +159,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FeedSourceConfig {
     pub name: String,
     pub url: String,
@@ -166,7 +170,30 @@ pub struct FeedSourceConfig {
     pub bearer_token: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for FeedSourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FeedSourceConfig")
+            .field("name", &self.name)
+            .field("url", &crate::sync::redact_url_for_log(&self.url))
+            .field(
+                "signature_url",
+                &self
+                    .signature_url
+                    .as_deref()
+                    .map(crate::sync::redact_url_for_log),
+            )
+            .field("interval", &self.interval)
+            .field("output_path", &self.output_path)
+            .field("policy", &self.policy)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct WebhookConfig {
     pub name: String,
     pub url: String,
@@ -178,7 +205,25 @@ pub struct WebhookConfig {
     pub bearer_token: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookConfig")
+            .field("name", &self.name)
+            .field("url", &crate::sync::redact_url_for_log(&self.url))
+            .field("format", &self.format)
+            .field("events", &self.events)
+            .field("jails", &self.jails)
+            .field("min_strike", &self.min_strike)
+            .field("max_per_minute", &self.max_per_minute)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct UpstreamConfig {
     pub url: String,
     pub node_id: Option<String>,
@@ -189,6 +234,25 @@ pub struct UpstreamConfig {
     pub min_strike: u32,
     pub flush_interval: Duration,
     pub max_batch_size: usize,
+}
+
+impl fmt::Debug for UpstreamConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamConfig")
+            .field("url", &crate::sync::redact_url_for_log(&self.url))
+            .field("node_id", &self.node_id)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("compress", &self.compress)
+            .field("events", &self.events)
+            .field("jails", &self.jails)
+            .field("min_strike", &self.min_strike)
+            .field("flush_interval", &self.flush_interval)
+            .field("max_batch_size", &self.max_batch_size)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -531,9 +595,9 @@ fn resolve_optional_path(
 }
 
 fn validate_bearer_token_value(token: &str, field: &str) -> Result<(), String> {
-    if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(format!(
-            "{field} must be non-empty without control characters"
+            "{field} must be non-empty printable ASCII without whitespace or control characters"
         ));
     }
     Ok(())
@@ -559,21 +623,17 @@ fn resolve_bearer_token(
         resolve_optional_path(file, base_dir, &format!("{section}.bearer_token_file"))?
     {
         let label = format!("{section}.bearer_token_file");
-        let raw = read_regular_utf8_file_bounded(&resolved, MAX_TOKEN_FILE_BYTES, &label)?;
+        let (raw, mode) =
+            read_regular_utf8_file_bounded_with_mode(&resolved, MAX_TOKEN_FILE_BYTES, &label)?;
         let token = raw.trim_end_matches(['\r', '\n']);
         validate_bearer_token_value(token, &label)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&resolved) {
-                let mode = meta.permissions().mode() & 0o7777;
-                if mode & 0o004 != 0 {
-                    warnings.push(format!(
-                        "{label} '{}' is world-readable (mode {:04o}); restrict permissions with chmod 0600 or 0640",
-                        resolved.display(),
-                        mode
-                    ));
-                }
+        if let Some(mode) = mode {
+            if mode & 0o004 != 0 {
+                warnings.push(format!(
+                    "{label} '{}' is world-readable (mode {:04o}); restrict permissions with chmod 0600 or 0640",
+                    resolved.display(),
+                    mode
+                ));
             }
         }
         return Ok(Some(token.to_string()));
@@ -853,13 +913,24 @@ bearer_token_file = "up.tok"
         let up = cfg.upstream.as_ref().unwrap();
         assert_eq!(up.bearer_token.as_deref(), Some("up-secret-789"));
         assert_eq!(up.compress, UpstreamCompression::Gzip);
-        assert_eq!(
-            cfg.warnings.len(),
-            1,
-            "expected world-readable warning for 0644 wh.tok only: {:?}",
-            cfg.warnings
-        );
+        assert_eq!(cfg.warnings.len(), 1);
         assert!(cfg.warnings[0].contains("world-readable"));
+
+        // Debug output MUST redact bearer tokens and URL paths/queries
+        let dbg_out = format!("{cfg:?}");
+        assert!(dbg_out.contains("<redacted>"), "{dbg_out}");
+        for secret in [
+            "feed-secret-123",
+            "wh-secret-456",
+            "up-secret-789",
+            "spritz-alerts",
+            "/v1/signals",
+        ] {
+            assert!(
+                !dbg_out.contains(secret),
+                "Debug leaked '{secret}': {dbg_out}"
+            );
+        }
 
         // load_for_webhook_test loads even disabled webhooks without requiring signal_socket
         let test_ctx = CloudConfig::load_for_webhook_test(&cfg_path, "disabled-test").unwrap();
@@ -914,5 +985,13 @@ bearer_token_file = "empty.tok"
         )
         .unwrap();
         assert!(CloudConfig::from_file(&empty_cfg).is_err());
+
+        // Reject whitespace and non-ASCII (e.g. UTF-8 BOM) in bearer tokens
+        for bad_val in ["tok with space", "\u{feff}tok-bom", "tok\u{00e9}"] {
+            assert!(
+                validate_bearer_token_value(bad_val, "test.bearer_token").is_err(),
+                "expected rejection for token {bad_val:?}"
+            );
+        }
     }
 }

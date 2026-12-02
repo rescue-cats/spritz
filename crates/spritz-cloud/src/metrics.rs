@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use spritz_proto::util::read_regular_utf8_file_bounded;
 
 use crate::config::CloudConfig;
-use crate::sync::atomic_write_file_mode;
+use crate::sync::{atomic_write_file_mode, redact_url_for_log};
 
 pub const CLOUD_STATUS_SCHEMA_VERSION: u8 = 1;
 const MAX_STATE_FILE_BYTES: usize = 1024 * 1024;
@@ -127,7 +127,7 @@ impl CloudTelemetry {
             webhooks.insert(w.name.clone(), WebhookHealth::default());
         }
         let upstream = cfg.upstream.as_ref().map(|u| UpstreamHealth {
-            url: u.url.clone(),
+            url: redact_url_for_log(&u.url),
             node_id: u.node_id.clone(),
             batches_sent_total: 0,
             batches_failed_total: 0,
@@ -174,23 +174,26 @@ impl CloudTelemetry {
         }
         guard.webhooks = new_webhooks;
 
-        guard.upstream = cfg.upstream.as_ref().map(|u| match guard.upstream.take() {
-            Some(mut prev) if prev.url == u.url => {
-                prev.node_id = u.node_id.clone();
-                prev
+        guard.upstream = cfg.upstream.as_ref().map(|u| {
+            let redacted = redact_url_for_log(&u.url);
+            match guard.upstream.take() {
+                Some(mut prev) if prev.url == redacted => {
+                    prev.node_id = u.node_id.clone();
+                    prev
+                }
+                _ => UpstreamHealth {
+                    url: redacted,
+                    node_id: u.node_id.clone(),
+                    batches_sent_total: 0,
+                    batches_failed_total: 0,
+                    batches_rejected_total: 0,
+                    events_sent_total: 0,
+                    events_dropped_total: 0,
+                    consecutive_failures: 0,
+                    last_success_unix: None,
+                    last_error: None,
+                },
             }
-            _ => UpstreamHealth {
-                url: u.url.clone(),
-                node_id: u.node_id.clone(),
-                batches_sent_total: 0,
-                batches_failed_total: 0,
-                batches_rejected_total: 0,
-                events_sent_total: 0,
-                events_dropped_total: 0,
-                consecutive_failures: 0,
-                last_success_unix: None,
-                last_error: None,
-            },
         });
         guard.updated_at_unix = now_unix();
         self.dirty.store(true, Ordering::Release);
@@ -774,6 +777,10 @@ node_id = "edge-01"
         assert_eq!(loaded.webhooks["ops"].delivered_total, 1);
         assert_eq!(loaded.webhooks["ops"].rate_limited_total, 1);
         assert_eq!(loaded.upstream.as_ref().unwrap().events_sent_total, 5);
+        assert_eq!(
+            loaded.upstream.as_ref().unwrap().url,
+            "https://hub.example.invalid"
+        );
 
         let prom = fs::read_to_string(&prom_path).unwrap();
         assert!(prom.contains("spritz_cloud_up 1"));
