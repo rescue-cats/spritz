@@ -29,10 +29,11 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ### Fixed
 - Fixed systemd group permission handoff between `spritz.service` (`DynamicUser=yes`) and `spritz-cloud` (`/var/lib/spritz/feeds`, `0750 spritz-cloud:spritz`) by shipping `spritz.service.d/10-spritz-cloud.conf` (`SupplementaryGroups=spritz`) in the `spritz-cloud` package.
-- Fixed `.github/workflows/release.yml` workspace version synchronization (`[workspace.package]` + all workspace crates in `Cargo.lock`) and added `spritz-cloud` static musl archives and `.deb` packages to automated releases.
+- Added `spritz-cloud` static musl archives, `.deb`, and `.rpm` packages to automated GitHub Releases in `.github/workflows/release.yml`.
 - Enforced bounded `O_NONBLOCK` + `S_ISREG` regular-file reads when loading `cloud.toml` and `ca_cert` in `spritz-cloud`.
 
 ### Changed
+- Streamlined `.github/workflows/release.yml` to focus purely on building and publishing static binaries, `.deb`/`.rpm` packages, signed APT/RPM repositories, and multi-arch GHCR images—removing release-time benchmarks, duplicate security-gate runs (already enforced in `.github/workflows/ci.yml`), and the post-release `chore/release-sync-*` PR against `main`.
 - Consolidated shared duration parsing, RFC 3339 timestamp formatting, bounded regular-file reading, and special/SSRF IP classification into `spritz-proto::util`, removed unused internal methods, gated feed-signing helpers behind the `signing` feature, and moved feed reloading off the main log-ingestion thread onto `nft-writer`.
 
 ## [2.0.0] - 2026-12-01
