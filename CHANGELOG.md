@@ -9,6 +9,9 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+### Fixed
+- Suppressed redundant child `/64` and `/32` kernel ban insertions while an enclosing `/48` or `/24` prefix ban is already active, preventing ongoing IPv6/IPv4 rotation floods from re-populating child sets after promotion.
+
 ## [2.1.1] - 2026-12-02
 
 Patch release fixing `aarch64-unknown-linux-musl` cross-compilation of `spritz-cloud` in `Dockerfile`.

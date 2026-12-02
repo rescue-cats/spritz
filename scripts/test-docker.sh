@@ -550,12 +550,14 @@ echo "    Verified 4 memory-optimized ban sets (banned_v4, banned_v4_24, banned_
 
 # Verify live IPv6 /48 coalescing (16 distinct /64s in 2001:db8:feed::/48 -> 1 /48 element)
 docker exec "${CONTAINER_NAME}" /bin/sh -c '
-  for sub in $(seq 1 18); do
-    hex=$(printf "%x" "$sub")
-    for p in 51001 51002 51003; do
-      echo "Failed password for invalid user root from 2001:db8:feed:${hex}::1 port ${p} ssh2" >> /tmp/test-auth.log
+  {
+    for sub in $(seq 1 18); do
+      hex=$(printf "%x" "$sub")
+      for p in 51001 51002 51003; do
+        echo "Failed password for invalid user root from 2001:db8:feed:${hex}::1 port ${p} ssh2"
+      done
     done
-  done
+  } >> /tmp/test-auth.log
 '
 python3 -c "
 import json, subprocess, time
