@@ -45,8 +45,22 @@ impl IpKey {
         if let Ok(net) = IpNet::from_str(trimmed) {
             return match net {
                 IpNet::V4(v4) if v4.prefix_len() == 32 => Ok(IpKey::V4(v4.addr())),
-                IpNet::V6(v6) if v6.prefix_len() >= 64 => {
-                    Ok(Self::from_ip(IpAddr::V6(v6.addr())))
+                IpNet::V6(v6) => {
+                    if v6.addr().to_ipv4_mapped().is_some() {
+                        if v6.prefix_len() == 128 {
+                            Ok(Self::from_ip(IpAddr::V6(v6.addr())))
+                        } else {
+                            Err(format!(
+                                "unsupported IPv4-mapped CIDR '{s}': only exact /128 host addresses are supported"
+                            ))
+                        }
+                    } else if v6.prefix_len() >= 64 {
+                        Ok(Self::from_ip(IpAddr::V6(v6.addr())))
+                    } else {
+                        Err(format!(
+                            "unsupported CIDR '{s}': spritz uses O(1) host/64 sets (IPv4 /32 or IPv6 /64..=/128)"
+                        ))
+                    }
                 }
                 _ => Err(format!(
                     "unsupported CIDR '{s}': spritz uses O(1) host/64 sets (IPv4 /32 or IPv6 /64..=/128)"
@@ -57,7 +71,8 @@ impl IpKey {
     }
 
     /// Returns `true` for non-routable / special-use targets that must NEVER be banned:
-    /// - IPv4: `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`)
+    /// - IPv4: `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` (link-local / cloud IMDS),
+    ///   `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`)
     /// - IPv6: `::/64` (unspecified, loopback `::1`, IPv4-compatible), `fe80::/10`, `ff00::/8`
     pub fn is_unbannable_special(&self) -> bool {
         match *self {
@@ -116,8 +131,9 @@ pub fn is_unbannable_special(ip: IpAddr) -> bool {
 fn is_unbannable_v4(v4: Ipv4Addr) -> bool {
     let first = v4.octets()[0];
     // 0.0.0.0/8 (this network / unspecified), 127.0.0.0/8 (loopback),
+    // 169.254.0.0/16 (RFC 3927 link-local, incl. cloud IMDS 169.254.169.254 & VPC DNS),
     // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
-    first == 0 || first == 127 || first >= 224
+    first == 0 || first == 127 || v4.is_link_local() || first >= 224
 }
 
 #[inline]
@@ -332,6 +348,9 @@ impl IgnoreList {
         if include_defaults {
             list.push_net(IpNet::V4(
                 Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap(),
+            ));
+            list.push_net(IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
             ));
             list.push_net(IpNet::V6(Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).unwrap()));
             list.push_net(IpNet::V6(
@@ -550,6 +569,8 @@ Local:
             "0.0.0.0",
             "0.1.2.3",
             "127.0.0.1",
+            "169.254.0.1",
+            "169.254.169.254",
             "224.0.0.1",
             "255.255.255.255",
             "::",
@@ -570,5 +591,17 @@ Local:
         }
         assert!(!is_unbannable_special("203.0.113.42".parse().unwrap()));
         assert!(!is_unbannable_special("2001:db8:1::1".parse().unwrap()));
+
+        // Default ignore list must include IPv4 link-local (169.254.0.0/16)
+        let defaults = IgnoreList::from_strings(&[], true).unwrap();
+        assert!(defaults.contains_key(IpKey::from_ip("169.254.169.254".parse().unwrap())));
+
+        // CLI parse_user_input must reject non-/128 IPv4-mapped IPv6 CIDRs
+        assert!(IpKey::parse_user_input("::ffff:203.0.113.0/120").is_err());
+        assert!(IpKey::parse_user_input("::ffff:0:0/96").is_err());
+        assert_eq!(
+            IpKey::parse_user_input("::ffff:203.0.113.42/128").unwrap(),
+            IpKey::V4("203.0.113.42".parse().unwrap())
+        );
     }
 }

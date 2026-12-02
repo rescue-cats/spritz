@@ -53,7 +53,7 @@ ignore_ips = []
 enabled = true
 log_path = "/tmp/test-auth.log"
 fail_regexes = [
-  "Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"
+  "^Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"
 ]
 TOML
 
@@ -415,7 +415,7 @@ ignore_interfaces = ["lo"]
 enabled = true
 log_path = "/tmp/test-auth.log"
 fail_regexes = [
-  "Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"
+  "^Failed password for (?:invalid user )?.+ from <HOST> port \\d+ ssh2$"
 ]
 TOML'
 docker exec "${CONTAINER_NAME}" /bin/sh -c 'kill -HUP 1'

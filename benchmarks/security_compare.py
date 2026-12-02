@@ -125,14 +125,14 @@ ignore_ips = []
 enabled = true
 log_path = "{LOG_PATH}"
 fail_regexes = [
-    'Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \\d+ ssh2$',
-    'Invalid user .* from <HOST> port \\d+$',
-    'Connection closed by (?:authenticating|invalid) user .* <HOST> port \\d+(?: \\[preauth\\])?$',
-    'Disconnected from (?:authenticating|invalid) user .* <HOST> port \\d+(?: \\[preauth\\])?$',
-    'maximum authentication attempts exceeded for (?:invalid user )?.* from <HOST> port \\d+ ssh2 \\[preauth\\]$',
-    'Unable to negotiate with <HOST> port \\d+: [^\\[\\]]+ \\[preauth\\]$',
-    'Timeout before authentication for connection from <HOST> to [^\\s,]+, pid = \\d+$',
-    'banner exchange: Connection from <HOST> port \\d+: invalid format$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \\d+ ssh2$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?Invalid user .* from <HOST> port \\d+$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?Connection closed by (?:authenticating|invalid) user .* <HOST> port \\d+(?: \\[preauth\\])?$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?Disconnected from (?:authenticating|invalid) user .* <HOST> port \\d+(?: \\[preauth\\])?$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?maximum authentication attempts exceeded for (?:invalid user )?.* from <HOST> port \\d+ ssh2 \\[preauth\\]$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?Unable to negotiate with <HOST> port \\d+: .+ \\[preauth\\]$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?Timeout before authentication for connection from <HOST> to [^\\s,]+, pid = \\d+$',
+    '^(?:(?:[A-Z][a-z]{{2}} +[0-9]{{1,2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\\[[0-9]+\\]: +)?banner exchange: Connection from <HOST> port \\d+: invalid format$',
 ]
 {extra_jails}
 """
@@ -450,6 +450,7 @@ def test_4_special_non_routable_ips(target: str) -> dict:
         specials = [
             "0.0.0.0",
             "127.0.0.1",
+            "169.254.169.254",
             "224.0.0.1",
             "255.255.255.255",
             "::",

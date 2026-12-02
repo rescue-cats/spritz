@@ -99,8 +99,8 @@ systemd_units = ["ssh.service", "sshd.service"]
 max_retries = 5
 find_time = "10m"
 fail_regexes = [
-    'Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
-    'Invalid user .* from <HOST> port \d+$',
+    '^Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
+    '^Invalid user .* from <HOST> port \d+$',
 ]
 ```
 

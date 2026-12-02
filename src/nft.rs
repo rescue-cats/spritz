@@ -82,18 +82,23 @@ impl NftClient {
     }
 
     pub fn is_missing_table_or_set_error(err: &str) -> bool {
+        if err.contains("failed to spawn") {
+            return false;
+        }
         err.contains("No such file or directory") || err.contains("does not exist")
     }
 
     /// Returns `true` when an `nft` error is systemic (e.g. missing table, missing `CAP_NET_ADMIN`,
-    /// spawn failure, or kernel set capacity exhaustion), so per-entry fallback retries would be
-    /// futile and would only stall the writer thread.
+    /// spawn failure, or kernel set/memory capacity exhaustion), so per-entry fallback retries
+    /// would be futile and would only stall the writer thread.
     pub fn is_systemic_error(err: &str) -> bool {
         Self::is_missing_table_or_set_error(err)
             || err.contains("Operation not permitted")
             || err.contains("Permission denied")
             || err.contains("failed to spawn")
             || err.contains("No space left on device")
+            || err.contains("Cannot allocate memory")
+            || err.contains("No buffer space available")
     }
 
     pub fn table_name(&self) -> &str {
@@ -1123,7 +1128,15 @@ mod tests {
         assert!(NftClient::is_systemic_error(&err));
         assert!(NftClient::is_systemic_error("Permission denied"));
         assert!(NftClient::is_systemic_error("No space left on device"));
+        assert!(NftClient::is_systemic_error("Cannot allocate memory"));
+        assert!(NftClient::is_systemic_error("No buffer space available"));
         assert!(NftClient::is_systemic_error("failed to spawn '/nope'"));
+        assert!(!NftClient::is_missing_table_or_set_error(
+            "failed to spawn '/usr/sbin/nft': No such file or directory (os error 2)"
+        ));
+        assert!(NftClient::is_missing_table_or_set_error(
+            "nft exited with exit status: 1: Error: No such file or directory"
+        ));
         assert!(!NftClient::is_systemic_error(
             "syntax error, unexpected junk"
         ));

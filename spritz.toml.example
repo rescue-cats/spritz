@@ -55,7 +55,7 @@ max_retries = 5
 # Default per-jail memory cap on tracked offending IPs (default: 65536, min: 1).
 max_tracked_ips = 65536
 
-# Maximum log line length matched in full (default: 16384 bytes, min: 64).
+# Maximum log line length matched in full (default: 16384 bytes, range: 64..=65535).
 # Longer lines are safely truncated and skip `$`-anchored patterns to block spoofing.
 max_line_bytes = 16384
 
@@ -63,8 +63,8 @@ max_line_bytes = 16384
 # Can be overridden on the CLI via `spritz run --log-format json`.
 # log_format = "text"
 
-# Automatically protect loopback and link-local ranges (127.0.0.0/8, ::1/128, fe80::/10)
-# in both userspace and kernel `return` rules before drop rules (default: true).
+# Automatically protect loopback and link-local ranges (127.0.0.0/8, 169.254.0.0/16,
+# ::1/128, fe80::/10) in both userspace and kernel `return` rules before drop rules (default: true).
 ignore_defaults = true
 
 # Auto-discover and protect all of this host's own local interface IPs (/proc/net/*)
@@ -124,15 +124,18 @@ ban_time = "1h"
 # ban_time_decay = "24h"
 
 # Required: one or more linear-time regexes extracting `<HOST>` or `(?P<ip>...)`.
+# All patterns are anchored at start-of-line (`^` + optional syslog/sshd prefix) so
+# attacker-controlled text in other sshd messages (e.g. `Received disconnect` or
+# `Unable to negotiate ... Their offer:`) can never spoof `<HOST>`.
 fail_regexes = [
-    'Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
-    'Invalid user .* from <HOST> port \d+$',
-    'Connection closed by (?:authenticating|invalid) user .* <HOST> port \d+(?: \[preauth\])?$',
-    'Disconnected from (?:authenticating|invalid) user .* <HOST> port \d+(?: \[preauth\])?$',
-    'maximum authentication attempts exceeded for (?:invalid user )?.* from <HOST> port \d+ ssh2 \[preauth\]$',
-    'Unable to negotiate with <HOST> port \d+: [^\[\]]+ \[preauth\]$',
-    'Timeout before authentication for connection from <HOST> to [^\s,]+, pid = \d+$',
-    'banner exchange: Connection from <HOST> port \d+: invalid format$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Invalid user .* from <HOST> port \d+$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Connection closed by (?:authenticating|invalid) user .* <HOST> port \d+(?: \[preauth\])?$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Disconnected from (?:authenticating|invalid) user .* <HOST> port \d+(?: \[preauth\])?$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?maximum authentication attempts exceeded for (?:invalid user )?.* from <HOST> port \d+ ssh2 \[preauth\]$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Unable to negotiate with <HOST> port \d+: .+ \[preauth\]$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?Timeout before authentication for connection from <HOST> to [^\s,]+, pid = \d+$',
+    '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-(?:session|auth))?\[[0-9]+\]: +)?banner exchange: Connection from <HOST> port \d+: invalid format$',
 ]
 
 # Optional: lines matching any `ignore_regexes` pattern are skipped by this jail.
@@ -150,10 +153,13 @@ log_path = "/var/log/nginx/error.log"
 max_retries = 5
 find_time = "10m"
 ban_time = "1h"
+# Note: RFC 7617 Basic Auth splits `username:password` on the first `:`, so `user "..."`
+# cannot contain `:`. Using `[^:]*` blocks both username injection and trailing `referrer:`
+# header spoofing, and omitting trailing `.*$` prevents oversized-line evasion.
 fail_regexes = [
-    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ no user/password was provided for basic authentication, client: <HOST>, server: [^,]+, request: .*$',
-    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user ".*": password mismatch, client: <HOST>, server: [^,]+, request: .*$',
-    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user ".*" was not found in "[^"]*", client: <HOST>, server: [^,]+, request: .*$',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ no user/password was provided for basic authentication, client: <HOST>, server: [^,]+, request: "[^"]*"(?:, (?:upstream|host|referrer): "|$)',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user "[^:]*": password mismatch, client: <HOST>, server: [^,]+, request: "[^"]*"(?:, (?:upstream|host|referrer): "|$)',
+    '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[error\] \d+#\d+: \*\d+ user "[^:]*" was not found in "[^"]*", client: <HOST>, server: [^,]+, request: "[^"]*"(?:, (?:upstream|host|referrer): "|$)',
 ]
 
 # --- Nginx Bot / Scanner 404 probes ---
@@ -174,8 +180,11 @@ log_path = "/var/log/caddy/access.log"
 max_retries = 5
 find_time = "5m"
 ban_time = "1h"
+# Note: Omitting trailing `.*$` avoids truncation-skip evasion when extra trailing JSON fields
+# exceed `max_line_bytes`. For full protection against large HTTP headers (which Caddy logs
+# before `"status"`), configure Caddy `format filter { fields { request>headers delete } }`.
 fail_regexes = [
-    '^\{[^{}]*"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*".*"status":(?:403|404)(?:,|\}).*$',
+    '^\{[^{}]*"request":\{"remote_ip":"<HOST>",[^{}]*"uri":"/(?:wp-login\.php|xmlrpc\.php|\.env|\.git/)[^"]*".*"status":(?:403|404)(?:,|\})',
 ]
 
 # --- Postfix SASL auth failures ---
