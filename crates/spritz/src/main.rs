@@ -705,6 +705,33 @@ fn run_jail_action(action: JailAction) -> Result<(), String> {
     }
 }
 
+fn collect_jail_warnings(jail: &spritz::config::JailConfig, warnings: &mut Vec<String>) -> bool {
+    let mut uses_journald = false;
+    if let LogSourceKind::Journald {
+        units,
+        syslog_identifier,
+        matches,
+    } = &jail.source
+    {
+        uses_journald = true;
+        if units.is_empty() && matches.is_empty() {
+            if let Some(ident) = syslog_identifier {
+                warnings.push(format!(
+                    "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
+                    jail.name, ident
+                ));
+            }
+        }
+    }
+    for w in lint_fail_regexes(&jail.fail_regexes) {
+        warnings.push(format!(
+            "jail '{}' pattern '{}': {}",
+            jail.name, w.pattern, w.message
+        ));
+    }
+    uses_journald
+}
+
 fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result<(), String> {
     let cfg = Config::from_file_with_options(config_path, include_disabled)?;
     if cfg.jails.is_empty() && cfg.feeds.is_empty() {
@@ -716,28 +743,7 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
 
     for jail in &cfg.jails {
         JailMatcher::compile(&jail.fail_regexes, &jail.ignore_regexes, cfg.max_line_bytes)?;
-        if let LogSourceKind::Journald {
-            units,
-            syslog_identifier,
-            matches,
-        } = &jail.source
-        {
-            uses_journald = true;
-            if units.is_empty() && matches.is_empty() {
-                if let Some(ident) = syslog_identifier {
-                    warnings.push(format!(
-                        "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
-                        jail.name, ident
-                    ));
-                }
-            }
-        }
-        for w in lint_fail_regexes(&jail.fail_regexes) {
-            warnings.push(format!(
-                "jail '{}' pattern '{}': {}",
-                jail.name, w.pattern, w.message
-            ));
-        }
+        uses_journald |= collect_jail_warnings(jail, &mut warnings);
     }
 
     let now = std::time::SystemTime::now();
@@ -817,25 +823,7 @@ fn run_test(
         let matcher = JailMatcher::compile(&j.fail_regexes, &j.ignore_regexes, cfg.max_line_bytes)?;
         let scratch = matcher.new_scratch();
         matchers.push((matcher, scratch));
-        if let LogSourceKind::Journald {
-            units,
-            syslog_identifier: Some(ident),
-            matches,
-        } = &j.source
-        {
-            if units.is_empty() && matches.is_empty() {
-                warnings.push(format!(
-                    "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
-                    j.name, ident
-                ));
-            }
-        }
-        for w in lint_fail_regexes(&j.fail_regexes) {
-            warnings.push(format!(
-                "jail '{}' pattern '{}': {}",
-                j.name, w.pattern, w.message
-            ));
-        }
+        collect_jail_warnings(j, &mut warnings);
     }
 
     for w in &warnings {

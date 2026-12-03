@@ -123,7 +123,7 @@ pub fn read_regular_utf8_file_bounded_with_mode(
     kind: &str,
 ) -> Result<(String, Option<u32>), String> {
     let read = read_regular_file_bounded_inner(path, max_bytes).map_err(|e| match e {
-        RegularFileError::Io(msg) => format!("failed to read {kind} '{}': {msg}", path.display()),
+        RegularFileError::Io(msg) => format!("failed to read {kind}: {msg}"),
         RegularFileError::NonRegularFile(_) => {
             format!("refusing to read non-regular {kind} '{}'", path.display())
         }
@@ -294,13 +294,8 @@ pub fn is_special_v6_net(net: Ipv6Net) -> bool {
     let start = u128::from(net.network());
     let end = u128::from(net.broadcast());
     const SPECIAL_V6: &[(u128, u128)] = &[
-        // ::/64 (unspecified ::, loopback ::1, IPv4-compatible space)
+        // ::/64 (unspecified ::, loopback ::1, IPv4-compatible, and ::ffff:0:0/96 IPv4-mapped space)
         (0, 0x0000_0000_0000_0000_ffff_ffff_ffff_ffff),
-        // ::ffff:0:0/96 (IPv4-mapped IPv6)
-        (
-            0x0000_0000_0000_0000_0000_ffff_0000_0000,
-            0x0000_0000_0000_0000_0000_ffff_ffff_ffff,
-        ),
         // fe80::/10 (link-local)
         (
             0xfe80_0000_0000_0000_0000_0000_0000_0000,

@@ -573,18 +573,16 @@ pub fn read_verified_serial(path: &Path, policy: &FeedPolicy) -> Option<u64> {
     let sig_text = std::str::from_utf8(&sig_bytes).ok()?;
     // Passing `now_unix = 0` checks Ed25519 authenticity and `feed_id` binding without failing
     // on an expired timestamp, so an expired high-serial file still blocks rollback to an older one.
-    match verify_feed_signature_any(
+    verify_feed_signature_any(
         &bytes,
         sig_text,
         &policy.public_keys_hex,
         expected_feed_id,
         None,
         0,
-    ) {
-        Ok(verified) => Some(verified.serial),
-        Err(FeedError::SignatureExpired { .. }) => None,
-        Err(_) => None,
-    }
+    )
+    .ok()
+    .map(|verified| verified.serial)
 }
 
 /// Safely read a regular feed file from disk (O_NONBLOCK + fstat regular-file check + size cap),

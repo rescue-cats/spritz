@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Instant;
 
@@ -72,11 +73,12 @@ pub(super) fn refresh_self_ignores(
     active_cfg: &mut Config,
     compiled_jails: &mut [CompiledJail],
     nft_writer: &NftWriterHandle,
+    local_ips: &[IpAddr],
 ) -> Result<(), String> {
-    let new_global = IgnoreList::from_options(
+    let new_global = IgnoreList::from_options_with_local_ips(
         &active_cfg.raw_global_ignore_ips,
         active_cfg.ignore_defaults,
-        true,
+        local_ips,
     )?;
     nft_writer.refresh_ignores(new_global.clone())?;
     for jail in compiled_jails.iter_mut() {
