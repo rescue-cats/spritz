@@ -4,10 +4,11 @@ use std::str::FromStr;
 use std::{
     fs, io,
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixDatagram,
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -258,14 +259,22 @@ impl SignalEmitter {
 pub struct SignalListener {
     socket: UnixDatagram,
     path: PathBuf,
+    bound_id: Option<(u64, u64)>,
 }
+
+#[cfg(unix)]
+static BIND_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 impl SignalListener {
     /// Bind an `AF_UNIX` datagram socket at `path` with POSIX `mode` (e.g. `0o620` or `0o660`).
     /// Safely removes a stale socket inode if one exists, while refusing to overwrite non-sockets.
     pub fn bind(path: PathBuf, mode: u32) -> Result<Self, String> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if path.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
                 format!(
                     "failed to create parent directory '{}': {e}",
@@ -294,21 +303,70 @@ impl SignalListener {
             }
         }
 
-        let socket = UnixDatagram::bind(&path)
-            .map_err(|e| format!("failed to bind signal_socket '{}': {e}", path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|e| {
-            let _ = fs::remove_file(&path);
-            format!(
-                "failed to chmod {:04o} on signal_socket '{}': {e}",
-                mode,
-                path.display()
-            )
-        })?;
+        // Bind inside a private 0700 staging directory, apply `mode` before publishing, and
+        // publish atomically via `hard_link` (which fails with EEXIST if a non-socket races in).
+        // Fall back to direct bind only when the staging path would exceed `sun_path` (107 bytes).
+        let seq = BIND_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = parent.join(format!(".s{}-{seq}", std::process::id()));
+        let stage_sock = stage_dir.join("s");
+
+        let socket = if stage_sock.as_os_str().len() < 107 {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&stage_dir)
+                .map_err(|e| {
+                    format!(
+                        "failed to create staging dir '{}' for signal_socket: {e}",
+                        stage_dir.display()
+                    )
+                })?;
+            let bind_res = (|| -> Result<UnixDatagram, String> {
+                let sock = UnixDatagram::bind(&stage_sock).map_err(|e| {
+                    format!("failed to bind signal_socket '{}': {e}", path.display())
+                })?;
+                fs::set_permissions(&stage_sock, fs::Permissions::from_mode(mode)).map_err(
+                    |e| {
+                        format!(
+                            "failed to chmod {:04o} on signal_socket '{}': {e}",
+                            mode,
+                            path.display()
+                        )
+                    },
+                )?;
+                fs::hard_link(&stage_sock, &path).map_err(|e| {
+                    format!("failed to publish signal_socket '{}': {e}", path.display())
+                })?;
+                Ok(sock)
+            })();
+            let _ = fs::remove_file(&stage_sock);
+            let _ = fs::remove_dir(&stage_dir);
+            bind_res?
+        } else {
+            let sock = UnixDatagram::bind(&path)
+                .map_err(|e| format!("failed to bind signal_socket '{}': {e}", path.display()))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|e| {
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+                    let _ = fs::remove_file(&path);
+                }
+                format!(
+                    "failed to chmod {:04o} on signal_socket '{}': {e}",
+                    mode,
+                    path.display()
+                )
+            })?;
+            sock
+        };
+
+        let bound_id = fs::symlink_metadata(&path).ok().map(|m| (m.dev(), m.ino()));
         socket
             .set_read_timeout(Some(Duration::from_millis(250)))
             .map_err(|e| format!("failed to configure signal_socket read timeout: {e}"))?;
 
-        Ok(Self { socket, path })
+        Ok(Self {
+            socket,
+            path,
+            bound_id,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -346,7 +404,10 @@ impl SignalListener {
 impl Drop for SignalListener {
     fn drop(&mut self) {
         if let Ok(meta) = fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_socket() {
+            let same_inode = self
+                .bound_id
+                .is_none_or(|id| (meta.dev(), meta.ino()) == id);
+            if meta.file_type().is_socket() && same_inode {
                 let _ = fs::remove_file(&self.path);
             }
         }

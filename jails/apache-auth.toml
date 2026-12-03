@@ -7,6 +7,6 @@ max_retries = 5
 find_time = "10m"
 ban_time = "1h"
 fail_regexes = [
-    '^\[[^\]]+\] \[auth_basic:error\] \[pid \d+(?::tid \d+)?\] \[client <HOST>(?::\d+)?\] AH0161[78]: user [^:]*: (?:authentication failure|password mismatch)',
-    '^\[[^\]]+\] \[auth_digest:error\] \[pid \d+(?::tid \d+)?\] \[client <HOST>(?::\d+)?\] AH0179[23]: user [^:]*: (?:password mismatch|not found)',
+    '^\[[^\]]+\] \[auth_basic:error\] \[pid \d+(?::tid \d+)?\] \[client <HOST>:\d+\] (?:AH01617: user [^:]*: authentication failure|AH01618: user .+ not found:)',
+    '''^\[[^\]]+\] \[auth_digest:error\] \[pid \d+(?::tid \d+)?\] \[client <HOST>:\d+\] (?:AH01792: user [^:]*: password mismatch:|AH01790: user '[^']*' in realm '[^']*' not found:)''',
 ]
