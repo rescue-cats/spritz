@@ -171,7 +171,7 @@ Version: ${DEB_VER}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
-Depends: spritz (>= ${DEB_VER}), ca-certificates
+Depends: spritz (>= ${DEB_VER})
 Recommends: systemd
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: rescue-cats <https://github.com/rescue-cats/spritz>
