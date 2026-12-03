@@ -10,7 +10,7 @@ use spritz_proto::feed::{
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
-use spritz_proto::ipc::{validate_node_id, MAX_SIGNAL_BATCH_EVENTS};
+use spritz_proto::ipc::{validate_node_id, IpcEvent, MAX_SIGNAL_BATCH_EVENTS};
 use spritz_proto::util::{parse_duration_nonzero, read_regular_utf8_file_bounded_with_mode};
 
 pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
@@ -307,24 +307,14 @@ impl CloudConfig {
         webhook_name: &str,
         file_meta: Option<(&Path, Option<u32>)>,
     ) -> Result<WebhookTestContext, String> {
-        let parsed: RawCloudConfig =
+        let mut parsed: RawCloudConfig =
             toml::from_str(input).map_err(|e| format!("failed to parse cloud TOML config: {e}"))?;
         let ca_cert = resolve_optional_path(parsed.global.ca_cert, base_dir, "global.ca_cert")?;
         let request_timeout = match parsed.global.request_timeout.as_deref() {
             Some(s) => parse_duration_nonzero(s, "global.request_timeout")?,
             None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
         };
-        let Some(raw) =
-            parsed.webhooks.into_iter().find_map(
-                |(k, v)| {
-                    if k == webhook_name {
-                        Some(v)
-                    } else {
-                        None
-                    }
-                },
-            )
-        else {
+        let Some(raw) = parsed.webhooks.remove(webhook_name) else {
             return Err(format!(
                 "webhook '{webhook_name}' not found in [webhooks.*]"
             ));
@@ -370,33 +360,12 @@ impl CloudConfig {
             None => Duration::from_secs(DEFAULT_SYNC_INTERVAL_SECS),
         };
         let log_format = parsed.global.log_format.unwrap_or_default();
-        let signal_socket = match parsed.global.signal_socket {
-            Some(p) => {
-                if p.as_os_str().is_empty() {
-                    return Err("global.signal_socket cannot be empty".into());
-                }
-                Some(p)
-            }
-            None => None,
-        };
-        let state_path = match parsed.global.state_path {
-            Some(p) => {
-                if p.as_os_str().is_empty() {
-                    return Err("global.state_path cannot be empty".into());
-                }
-                Some(p)
-            }
-            None => None,
-        };
-        let metrics_path = match parsed.global.metrics_path {
-            Some(p) => {
-                if p.as_os_str().is_empty() {
-                    return Err("global.metrics_path cannot be empty".into());
-                }
-                Some(p)
-            }
-            None => None,
-        };
+        let signal_socket =
+            validate_optional_nonempty_path(parsed.global.signal_socket, "global.signal_socket")?;
+        let state_path =
+            validate_optional_nonempty_path(parsed.global.state_path, "global.state_path")?;
+        let metrics_path =
+            validate_optional_nonempty_path(parsed.global.metrics_path, "global.metrics_path")?;
 
         let mut warnings = Vec::new();
         let mut has_inline_token = false;
@@ -642,6 +611,39 @@ fn resolve_optional_path(
             Ok(Some(resolved))
         }
         None => Ok(None),
+    }
+}
+
+pub fn matches_event_filter(
+    event: &IpcEvent,
+    events: &[WebhookEventKind],
+    jails: &[String],
+    min_strike: u32,
+) -> bool {
+    match event {
+        IpcEvent::Ban { jail, strike, .. } => {
+            if !events.contains(&WebhookEventKind::Ban) {
+                return false;
+            }
+            if *strike < min_strike {
+                return false;
+            }
+            if !jails.is_empty() && !jails.iter().any(|j| j == jail) {
+                return false;
+            }
+            true
+        }
+        IpcEvent::StatusSnapshot { .. } => events.contains(&WebhookEventKind::Status),
+    }
+}
+
+fn validate_optional_nonempty_path(
+    path: Option<PathBuf>,
+    field: &str,
+) -> Result<Option<PathBuf>, String> {
+    match path {
+        Some(p) if p.as_os_str().is_empty() => Err(format!("{field} cannot be empty")),
+        other => Ok(other),
     }
 }
 

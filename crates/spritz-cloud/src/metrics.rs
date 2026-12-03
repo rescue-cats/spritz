@@ -402,25 +402,45 @@ impl CloudTelemetry {
             self.dirty.store(false, Ordering::Release);
         }
         let snap = self.snapshot();
+        let mut errors: Vec<String> = Vec::new();
         if let Some(path) = state_path {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+            if let Err(e) = write_state_file(path, &snap) {
+                errors.push(e);
             }
-            let body = serde_json::to_vec_pretty(&snap)
-                .map_err(|e| format!("failed to serialize cloud status JSON: {e}"))?;
-            atomic_write_file_mode(path, &body, 0o640)?;
         }
         if let Some(path) = metrics_path {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+            if let Err(e) = write_metrics_file(path, &snap) {
+                errors.push(e);
             }
-            let body = render_prometheus(&snap);
-            atomic_write_file_mode(path, body.as_bytes(), 0o644)?;
+        }
+        if !errors.is_empty() {
+            // Re-arm dirty so transient I/O errors are retried on the next flush interval.
+            self.dirty.store(true, Ordering::Release);
+            return Err(errors.join("; "));
         }
         Ok(())
     }
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn write_state_file(path: &Path, snap: &CloudStatusSnapshot) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let body = serde_json::to_vec_pretty(snap)
+        .map_err(|e| format!("failed to serialize cloud status JSON: {e}"))?;
+    atomic_write_file_mode(path, &body, 0o640)
+}
+
+fn write_metrics_file(path: &Path, snap: &CloudStatusSnapshot) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let body = render_prometheus(snap);
+    atomic_write_file_mode(path, body.as_bytes(), 0o644)
 }
 
 pub fn load_status_snapshot(path: &Path) -> Result<CloudStatusSnapshot, String> {
