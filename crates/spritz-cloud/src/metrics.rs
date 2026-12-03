@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -110,9 +110,23 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
+fn get_or_insert_str<'a, V: Default>(map: &'a mut BTreeMap<String, V>, key: &str) -> &'a mut V {
+    if !map.contains_key(key) {
+        map.insert(key.to_owned(), V::default());
+    }
+    map.get_mut(key).expect("key was just inserted")
+}
+
 pub struct CloudTelemetry {
     inner: Mutex<CloudStatusSnapshot>,
     dirty: AtomicBool,
+    // Lock-free IPC hot-path counters merged into `snapshot()`.
+    ipc_ban_events: AtomicU64,
+    ipc_status_events: AtomicU64,
+    ipc_invalid_datagrams: AtomicU64,
+    ipc_last_event_unix: AtomicU64,
+    ipc_has_core_active_bans: AtomicBool,
+    ipc_last_core_active_bans: AtomicUsize,
 }
 
 impl CloudTelemetry {
@@ -152,6 +166,12 @@ impl CloudTelemetry {
                 upstream,
             }),
             dirty: AtomicBool::new(true),
+            ipc_ban_events: AtomicU64::new(0),
+            ipc_status_events: AtomicU64::new(0),
+            ipc_invalid_datagrams: AtomicU64::new(0),
+            ipc_last_event_unix: AtomicU64::new(0),
+            ipc_has_core_active_bans: AtomicBool::new(false),
+            ipc_last_core_active_bans: AtomicUsize::new(0),
         }
     }
 
@@ -208,7 +228,7 @@ impl CloudTelemetry {
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ts = now_unix();
-        let entry = guard.feeds.entry(feed.to_string()).or_default();
+        let entry = get_or_insert_str(&mut guard.feeds, feed);
         entry.last_sync_unix = Some(ts);
         entry.last_outcome = "updated".into();
         entry.last_error = None;
@@ -224,7 +244,7 @@ impl CloudTelemetry {
     pub fn record_feed_not_modified(&self, feed: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ts = now_unix();
-        let entry = guard.feeds.entry(feed.to_string()).or_default();
+        let entry = get_or_insert_str(&mut guard.feeds, feed);
         entry.last_sync_unix = Some(ts);
         entry.last_outcome = "not_modified".into();
         entry.last_error = None;
@@ -237,7 +257,7 @@ impl CloudTelemetry {
     pub fn record_feed_error(&self, feed: &str, err: &str, consecutive_failures: u32) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ts = now_unix();
-        let entry = guard.feeds.entry(feed.to_string()).or_default();
+        let entry = get_or_insert_str(&mut guard.feeds, feed);
         entry.last_outcome = "error".into();
         entry.last_error = Some(truncate_error(err));
         entry.consecutive_failures = consecutive_failures;
@@ -247,34 +267,30 @@ impl CloudTelemetry {
     }
 
     pub fn record_ipc_ban(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ts = now_unix();
-        guard.ipc.ban_events_total = guard.ipc.ban_events_total.saturating_add(1);
-        guard.ipc.last_event_unix = Some(ts);
-        guard.updated_at_unix = ts;
+        self.ipc_ban_events.fetch_add(1, Ordering::Relaxed);
+        self.ipc_last_event_unix
+            .store(now_unix(), Ordering::Relaxed);
         self.dirty.store(true, Ordering::Release);
     }
 
     pub fn record_ipc_status(&self, active_bans: usize) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ts = now_unix();
-        guard.ipc.status_events_total = guard.ipc.status_events_total.saturating_add(1);
-        guard.ipc.last_event_unix = Some(ts);
-        guard.ipc.last_core_active_bans = Some(active_bans);
-        guard.updated_at_unix = ts;
+        self.ipc_status_events.fetch_add(1, Ordering::Relaxed);
+        self.ipc_last_event_unix
+            .store(now_unix(), Ordering::Relaxed);
+        self.ipc_last_core_active_bans
+            .store(active_bans, Ordering::Relaxed);
+        self.ipc_has_core_active_bans.store(true, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
     }
 
     pub fn record_ipc_invalid(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.ipc.invalid_datagrams_total = guard.ipc.invalid_datagrams_total.saturating_add(1);
-        guard.updated_at_unix = now_unix();
+        self.ipc_invalid_datagrams.fetch_add(1, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Release);
     }
 
     pub fn record_webhook_ok(&self, name: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.webhooks.entry(name.to_string()).or_default();
+        let entry = get_or_insert_str(&mut guard.webhooks, name);
         entry.delivered_total = entry.delivered_total.saturating_add(1);
         entry.last_error = None;
         guard.updated_at_unix = now_unix();
@@ -283,7 +299,7 @@ impl CloudTelemetry {
 
     pub fn record_webhook_error(&self, name: &str, err: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.webhooks.entry(name.to_string()).or_default();
+        let entry = get_or_insert_str(&mut guard.webhooks, name);
         entry.error_total = entry.error_total.saturating_add(1);
         entry.last_error = Some(truncate_error(err));
         guard.updated_at_unix = now_unix();
@@ -292,7 +308,7 @@ impl CloudTelemetry {
 
     pub fn record_webhook_rate_limited(&self, name: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.webhooks.entry(name.to_string()).or_default();
+        let entry = get_or_insert_str(&mut guard.webhooks, name);
         entry.rate_limited_total = entry.rate_limited_total.saturating_add(1);
         guard.updated_at_unix = now_unix();
         self.dirty.store(true, Ordering::Release);
@@ -355,6 +371,17 @@ impl CloudTelemetry {
 
     pub fn snapshot(&self) -> CloudStatusSnapshot {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let last_event = self.ipc_last_event_unix.load(Ordering::Relaxed);
+        guard.ipc = IpcHealth {
+            ban_events_total: self.ipc_ban_events.load(Ordering::Relaxed),
+            status_events_total: self.ipc_status_events.load(Ordering::Relaxed),
+            invalid_datagrams_total: self.ipc_invalid_datagrams.load(Ordering::Relaxed),
+            last_event_unix: (last_event != 0).then_some(last_event),
+            last_core_active_bans: self
+                .ipc_has_core_active_bans
+                .load(Ordering::Acquire)
+                .then(|| self.ipc_last_core_active_bans.load(Ordering::Relaxed)),
+        };
         guard.updated_at_unix = now_unix();
         guard.clone()
     }
@@ -412,17 +439,20 @@ fn truncate_error(err: &str) -> String {
     cleaned
 }
 
-fn escape_prom_label(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(c),
+struct PromLabel<'a>(&'a str);
+
+impl fmt::Display for PromLabel<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self.0.chars() {
+            match c {
+                '\\' => f.write_str("\\\\")?,
+                '"' => f.write_str("\\\"")?,
+                '\n' => f.write_str("\\n")?,
+                _ => f.write_char(c)?,
+            }
         }
+        Ok(())
     }
-    out
 }
 
 pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
@@ -463,7 +493,7 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
         );
         let _ = writeln!(out, "# TYPE spritz_cloud_feed_v4_cidrs gauge");
         for (name, f) in &snap.feeds {
-            let lbl = escape_prom_label(name);
+            let lbl = PromLabel(name);
             let _ = writeln!(
                 out,
                 "spritz_cloud_feed_v4_cidrs{{feed=\"{lbl}\"}} {}",
@@ -477,7 +507,7 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
         );
         let _ = writeln!(out, "# TYPE spritz_cloud_feed_v6_cidrs gauge");
         for (name, f) in &snap.feeds {
-            let lbl = escape_prom_label(name);
+            let lbl = PromLabel(name);
             let _ = writeln!(
                 out,
                 "spritz_cloud_feed_v6_cidrs{{feed=\"{lbl}\"}} {}",
@@ -494,7 +524,7 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
             "# TYPE spritz_cloud_feed_last_sync_timestamp_seconds gauge"
         );
         for (name, f) in &snap.feeds {
-            let lbl = escape_prom_label(name);
+            let lbl = PromLabel(name);
             let _ = writeln!(
                 out,
                 "spritz_cloud_feed_last_sync_timestamp_seconds{{feed=\"{lbl}\"}} {}",
@@ -508,7 +538,7 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
         );
         let _ = writeln!(out, "# TYPE spritz_cloud_feed_consecutive_failures gauge");
         for (name, f) in &snap.feeds {
-            let lbl = escape_prom_label(name);
+            let lbl = PromLabel(name);
             let _ = writeln!(
                 out,
                 "spritz_cloud_feed_consecutive_failures{{feed=\"{lbl}\"}} {}",
@@ -522,7 +552,7 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
         );
         let _ = writeln!(out, "# TYPE spritz_cloud_feed_sync_total counter");
         for (name, f) in &snap.feeds {
-            let lbl = escape_prom_label(name);
+            let lbl = PromLabel(name);
             let _ = writeln!(
                 out,
                 "spritz_cloud_feed_sync_total{{feed=\"{lbl}\",outcome=\"updated\"}} {}",
@@ -569,7 +599,7 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
         );
         let _ = writeln!(out, "# TYPE spritz_cloud_webhook_deliveries_total counter");
         for (name, w) in &snap.webhooks {
-            let lbl = escape_prom_label(name);
+            let lbl = PromLabel(name);
             let _ = writeln!(
                 out,
                 "spritz_cloud_webhook_deliveries_total{{webhook=\"{lbl}\",outcome=\"ok\"}} {}",
