@@ -1,9 +1,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use flate2::read::MultiGzDecoder;
 
 use spritz_proto::feed::{
     parse_feed_str, read_verified_serial, signature_path_for, verify_feed_signature_any,
@@ -161,6 +164,7 @@ fn build_agent_with_resolver(
 ) -> Result<Agent, String> {
     let mut builder = Agent::config_builder()
         .https_only(true)
+        .proxy(None)
         .timeout_global(Some(timeout))
         .max_redirects(max_redirects)
         .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
@@ -181,6 +185,92 @@ fn build_agent_with_resolver(
         DefaultConnector::default(),
         resolver,
     ))
+}
+
+/// Format a `ureq::Error` while redacting any embedded raw URI (which may carry secret paths,
+/// query tokens, or credentials) in `BadUri` and `RequireHttpsOnly`.
+pub fn format_ureq_error(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::BadUri(uri) => format!("invalid URI '{}'", redact_url_for_log(uri)),
+        ureq::Error::RequireHttpsOnly(uri) => {
+            format!("refusing non-HTTPS URI '{}'", redact_url_for_log(uri))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = a.trim().parse::<Uri>() else {
+        return false;
+    };
+    let Ok(ub) = b.trim().parse::<Uri>() else {
+        return false;
+    };
+    let Some(ha) = ua.host() else {
+        return false;
+    };
+    let Some(hb) = ub.host() else {
+        return false;
+    };
+    let sa = ua.scheme_str().unwrap_or("");
+    let sb = ub.scheme_str().unwrap_or("");
+    let pa = ua.port_u16().unwrap_or(443);
+    let pb = ub.port_u16().unwrap_or(443);
+    sa.eq_ignore_ascii_case(sb) && ha.eq_ignore_ascii_case(hb) && pa == pb
+}
+
+fn read_response_bounded(
+    resp: ureq::http::Response<ureq::Body>,
+    max_bytes: usize,
+    allow_gzip: bool,
+) -> Result<Vec<u8>, String> {
+    let content_encoding = resp
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let content_length = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    if let Some(len) = content_length {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "response Content-Length ({len}) exceeds max size of {max_bytes} bytes"
+            ));
+        }
+    }
+
+    let wire_reader = resp.into_body().into_reader();
+    match content_encoding.as_deref() {
+        None | Some("") | Some("identity") => read_bounded(wire_reader, max_bytes),
+        Some("gzip") | Some("x-gzip") if allow_gzip => {
+            // Bound BOTH compressed wire bytes AND decompressed output bytes to prevent
+            // 0-byte-member gzip CPU/bandwidth amplification and classic zip bombs.
+            let limited_wire = wire_reader.take((max_bytes as u64).saturating_add(1));
+            let mut decoder = MultiGzDecoder::new(limited_wire);
+            let mut buf = Vec::new();
+            let cap = (max_bytes as u64).saturating_add(1);
+            (&mut decoder)
+                .take(cap)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed decompressing gzip response: {e}"))?;
+            if buf.len() > max_bytes {
+                return Err(format!(
+                    "decompressed response exceeds max size of {max_bytes} bytes"
+                ));
+            }
+            if decoder.into_inner().limit() == 0 {
+                return Err(format!(
+                    "compressed response exceeds max wire size of {max_bytes} bytes"
+                ));
+            }
+            Ok(buf)
+        }
+        Some(other) => Err(format!("unsupported Content-Encoding '{other}'")),
+    }
 }
 
 /// Fetch one configured feed over HTTPS with optional conditional GET headers, validate its
@@ -205,7 +295,7 @@ pub fn sync_feed(
         }
     }
 
-    let mut req = agent.get(&feed.url);
+    let mut req = agent.get(&feed.url).header("Accept-Encoding", "gzip");
     if let Some(ref token) = feed.bearer_token {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
@@ -216,9 +306,12 @@ pub fn sync_feed(
         req = req.header("If-Modified-Since", lm);
     }
 
-    let resp = req
-        .call()
-        .map_err(|e| format!("HTTPS request to '{redacted_url}' failed: {e}"))?;
+    let resp = req.call().map_err(|e| {
+        format!(
+            "HTTPS request to '{redacted_url}' failed: {}",
+            format_ureq_error(&e)
+        )
+    })?;
 
     let status = resp.status().as_u16();
     if status == 304 {
@@ -239,27 +332,32 @@ pub fn sync_feed(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
 
-    let feed_bytes = read_bounded(resp.into_body().into_reader(), feed.policy.max_file_bytes)
+    let feed_bytes = read_response_bounded(resp, feed.policy.max_file_bytes, true)
         .map_err(|e| format!("failed reading body from '{redacted_url}': {e}"))?;
 
     // Optional detached Ed25519 signature fetch & verification before writing anything to disk.
     let mut verified_serial: Option<u64> = None;
     let sig_bytes = if let Some(ref sig_url) = feed.signature_url {
         let redacted_sig_url = redact_url_for_log(sig_url);
-        let mut sreq = agent.get(sig_url);
+        let mut sreq = agent.get(sig_url).header("Accept-Encoding", "identity");
         if let Some(ref token) = feed.bearer_token {
-            sreq = sreq.header("Authorization", &format!("Bearer {token}"));
+            if same_origin(&feed.url, sig_url) {
+                sreq = sreq.header("Authorization", &format!("Bearer {token}"));
+            }
         }
-        let sresp = sreq
-            .call()
-            .map_err(|e| format!("HTTPS request to signature '{redacted_sig_url}' failed: {e}"))?;
+        let sresp = sreq.call().map_err(|e| {
+            format!(
+                "HTTPS request to signature '{redacted_sig_url}' failed: {}",
+                format_ureq_error(&e)
+            )
+        })?;
         let sstatus = sresp.status().as_u16();
         if !(200..300).contains(&sstatus) {
             return Err(format!(
                 "HTTP {sstatus} while fetching signature '{redacted_sig_url}'"
             ));
         }
-        let sb = read_bounded(sresp.into_body().into_reader(), MAX_SIG_DOWNLOAD_BYTES)
+        let sb = read_response_bounded(sresp, MAX_SIG_DOWNLOAD_BYTES, false)
             .map_err(|e| format!("failed reading signature from '{redacted_sig_url}': {e}"))?;
         if !feed.policy.public_keys_hex.is_empty() {
             let sig_text = std::str::from_utf8(&sb)
@@ -299,13 +397,44 @@ pub fn sync_feed(
             .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
     }
 
-    // Write `.sig` atomically BEFORE `.list` so when `spritz`'s inotify wakes up on `.list`,
-    // the matching `.sig` is already committed on disk.
-    if let Some(sb) = sig_bytes {
-        let sig_path = signature_path_for(&feed.output_path);
-        atomic_write_file(&sig_path, &sb)?;
+    // Stage and fsync BOTH `.sig` and `.list` temp files before renaming either into place so a
+    // disk-full failure on `.list` never leaves a mismatched `.sig`, and rename `.sig` immediately
+    // before `.list` to minimize the visibility window for inotify readers.
+    let staged_sig = match sig_bytes {
+        Some(ref sb) => {
+            let sig_path = signature_path_for(&feed.output_path);
+            Some((stage_temp_file_mode(&sig_path, sb, 0o640)?, sig_path))
+        }
+        None => None,
+    };
+    let staged_feed = match stage_temp_file_mode(&feed.output_path, &feed_bytes, 0o640) {
+        Ok(tmp) => tmp,
+        Err(e) => {
+            if let Some((sig_tmp, _)) = staged_sig {
+                let _ = fs::remove_file(sig_tmp);
+            }
+            return Err(e);
+        }
+    };
+    if let Some((sig_tmp, sig_path)) = staged_sig {
+        if let Err(e) = fs::rename(&sig_tmp, &sig_path) {
+            let _ = fs::remove_file(&sig_tmp);
+            let _ = fs::remove_file(&staged_feed);
+            return Err(format!(
+                "failed to atomically rename '{}' -> '{}': {e}",
+                sig_tmp.display(),
+                sig_path.display()
+            ));
+        }
     }
-    atomic_write_file(&feed.output_path, &feed_bytes)?;
+    fs::rename(&staged_feed, &feed.output_path).map_err(|e| {
+        let _ = fs::remove_file(&staged_feed);
+        format!(
+            "failed to atomically rename '{}' -> '{}': {e}",
+            staged_feed.display(),
+            feed.output_path.display()
+        )
+    })?;
 
     cache.etag = new_etag;
     cache.last_modified = new_lm;
@@ -322,7 +451,7 @@ pub fn sync_feed(
 
 fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    let mut limited = reader.take(max_bytes as u64 + 1);
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
     limited.read_to_end(&mut buf).map_err(|e| e.to_string())?;
     if buf.len() > max_bytes {
         return Err(format!("response exceeds max size of {max_bytes} bytes"));
@@ -330,41 +459,91 @@ fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String>
     Ok(buf)
 }
 
-fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    // Group-readable (0640) so `spritz` (in group `spritz`) can read feeds written by `spritz-cloud`.
-    atomic_write_file_mode(dest, bytes, 0o640)
-}
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub fn atomic_write_file_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = Path::new(&tmp_os);
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(tmp_path)
-        .map_err(|e| format!("failed to create temp file '{}': {e}", tmp_path.display()))?;
-
+fn open_exclusive_with_mode(path: &Path, mode: u32) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        opts.mode(mode & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    opts.open(path)
+}
+
+fn finish_file_with_mode(
+    mut file: fs::File,
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode & 0o777)) {
+            let _ = fs::remove_file(path);
+            return Err(format!(
+                "failed setting mode {:04o} on '{}': {e}",
+                mode & 0o777,
+                path.display()
+            ));
+        }
     }
     #[cfg(not(unix))]
     let _ = mode;
 
     if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-        let _ = fs::remove_file(tmp_path);
-        return Err(format!(
-            "failed writing temp file '{}': {e}",
-            tmp_path.display()
-        ));
+        let _ = fs::remove_file(path);
+        return Err(format!("failed writing file '{}': {e}", path.display()));
     }
-    drop(file);
+    Ok(())
+}
 
-    fs::rename(tmp_path, dest).map_err(|e| {
-        let _ = fs::remove_file(tmp_path);
+/// Atomically create a brand-new file at `dest` with `O_CREAT | O_EXCL` and POSIX `mode`.
+/// Fails with `AlreadyExists` without following symlinks if `dest` (or a dangling symlink) exists.
+pub fn write_new_file_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<bool, String> {
+    match open_exclusive_with_mode(dest, mode) {
+        Ok(file) => {
+            finish_file_with_mode(file, dest, bytes, mode)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(format!("failed to create '{}': {e}", dest.display())),
+    }
+}
+
+fn stage_temp_file_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = dest.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = PathBuf::from(tmp_os);
+        match open_exclusive_with_mode(&tmp_path, mode) {
+            Ok(file) => {
+                finish_file_with_mode(file, &tmp_path, bytes, mode)?;
+                return Ok(tmp_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file '{}': {e}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp file for '{}'",
+        dest.display()
+    ))
+}
+
+pub fn atomic_write_file_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let tmp_path = stage_temp_file_mode(dest, bytes, mode)?;
+    fs::rename(&tmp_path, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
         format!(
             "failed to atomically rename '{}' -> '{}': {e}",
             tmp_path.display(),

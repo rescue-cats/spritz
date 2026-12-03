@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::config::{Config, JailConfig, LogFormat, LogSourceKind};
-use crate::ip::{discover_local_interface_ips, IpKey};
+use crate::ip::{discover_local_interface_ips, IgnoreList, IpKey};
 use crate::logging::{emit_json_log, emit_log};
 use crate::matcher::{JailMatcher, MatchScratch};
 use crate::nft::NftClient;
@@ -80,6 +80,14 @@ struct CompiledRuntime {
     writer_jails: Vec<WriterJailSpec>,
     sources: Vec<SourceKey>,
     source_subscribers: Vec<Vec<usize>>,
+}
+
+pub(super) fn merge_jail_ignores(config: &Config) -> Result<IgnoreList, String> {
+    let mut raw: Vec<String> = Vec::new();
+    for jail in &config.jails {
+        raw.extend(jail.raw_ignore_ips.iter().cloned());
+    }
+    IgnoreList::from_strings(&raw, false)
 }
 
 fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String> {
@@ -272,9 +280,18 @@ impl DaemonLoop {
                 },
         } = plan;
 
+        let new_jail_ignores = match merge_jail_ignores(&new_cfg) {
+            Ok(ig) => ig,
+            Err(e) => {
+                self.log_reload_error(&e);
+                return;
+            }
+        };
+
         if let Err(e) = self.nft_writer.reload(WriterReloadRequest {
             nft: new_nft,
             ignores: new_cfg.global_ignores.clone(),
+            jail_ignores: new_jail_ignores,
             ignore_interfaces: new_cfg.ignore_interfaces.clone(),
             feeds: new_cfg.feeds.clone(),
             ban_set_policy: new_cfg.ban_set_policy,
@@ -408,9 +425,8 @@ impl DaemonLoop {
             self.feed_dirty_since = Some(Instant::now());
         }
         if let Some(dirty_at) = self.feed_dirty_since {
-            if dirty_at.elapsed() >= FEED_DEBOUNCE {
+            if dirty_at.elapsed() >= FEED_DEBOUNCE && self.nft_writer.reload_feeds(false) {
                 self.feed_dirty_since = None;
-                self.nft_writer.reload_feeds(false);
             }
         }
     }
@@ -513,8 +529,22 @@ pub fn run_daemon(
     let nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.nft_table, dry_run)?
         .with_log_format(log_format);
     let enable_feeds = active_cfg.has_block_feeds();
+    let jail_ignores = merge_jail_ignores(&active_cfg)?;
+    let feed_dirty = Arc::new(AtomicBool::new(false));
+    let mut initial_feed_manager = feeds::FeedManager::new(
+        active_cfg.feeds.clone(),
+        Arc::clone(&feed_dirty),
+        log_format,
+    );
+    let initial_feed_snap = initial_feed_manager.reload_all(log_format, true);
+    let initial_effective_ignores = match &initial_feed_snap {
+        Some(snap) if !snap.allow_v4.is_empty() || !snap.allow_v6.is_empty() => active_cfg
+            .global_ignores
+            .with_extra_cidrs(&snap.allow_v4, &snap.allow_v6),
+        _ => active_cfg.global_ignores.clone(),
+    };
     nft.init_with_options(
-        &active_cfg.global_ignores,
+        &initial_effective_ignores,
         &active_cfg.ignore_interfaces,
         enable_feeds,
     )?;
@@ -554,8 +584,10 @@ pub fn run_daemon(
     let nft_writer = NftWriterHandle::spawn(NftWriterConfig {
         nft,
         global_ignores: active_cfg.global_ignores.clone(),
+        jail_ignores,
         ignore_interfaces: active_cfg.ignore_interfaces.clone(),
         feeds: active_cfg.feeds.clone(),
+        preloaded_feeds: Some((initial_feed_manager, feed_dirty, initial_feed_snap)),
         ban_set_policy: active_cfg.ban_set_policy,
         log_format,
         signal_socket: active_cfg.signal_socket.clone(),

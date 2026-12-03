@@ -342,9 +342,12 @@ pub fn send_webhook(agent: &Agent, cfg: &WebhookConfig, event: &IpcEvent) -> Res
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
 
-    let resp = req
-        .send(&body[..])
-        .map_err(|e| format!("HTTPS POST to '{redacted_url}' failed: {e}"))?;
+    let resp = req.send(&body[..]).map_err(|e| {
+        format!(
+            "HTTPS POST to '{redacted_url}' failed: {}",
+            crate::sync::format_ureq_error(&e)
+        )
+    })?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status} from webhook '{redacted_url}'"));

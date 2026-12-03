@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
@@ -916,6 +916,7 @@ fn run_multiplexed_file_tailer(
 
     let mut dirty_flags = vec![false; files.len()];
     let mut parent_checked: Vec<Option<bool>> = vec![None; unique_parents.len()];
+    let mut last_sweep = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
         let all_watched = files.iter().all(|f| f.watch_installed);
@@ -935,8 +936,9 @@ fn run_multiplexed_file_tailer(
                 || state.shutdown
                 || state.all_dirty
                 || state.dirty.iter().any(|&d| d);
-            if !has_pending {
-                if let Ok((guard, _)) = cvar.wait_timeout(state, poll_wait) {
+            let wait_for = poll_wait.saturating_sub(last_sweep.elapsed());
+            if !has_pending && !wait_for.is_zero() {
+                if let Ok((guard, _)) = cvar.wait_timeout(state, wait_for) {
                     state = guard;
                 } else {
                     break;
@@ -945,7 +947,10 @@ fn run_multiplexed_file_tailer(
             if state.shutdown || shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            let sweep = state.all_dirty || (!has_more_pending && !state.dirty.iter().any(|&d| d));
+            let sweep = state.all_dirty || last_sweep.elapsed() >= poll_wait;
+            if sweep {
+                last_sweep = Instant::now();
+            }
             state.all_dirty = false;
             for idx in 0..dirty_flags.len() {
                 dirty_flags[idx] = sweep || state.dirty[idx] || more_pending[idx];

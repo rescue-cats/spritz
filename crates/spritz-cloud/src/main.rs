@@ -22,10 +22,7 @@ use spritz_proto::feed::{
     HARD_MIN_V6_PREFIX,
 };
 use spritz_proto::ipc::{IpcEvent, SignalListener, IPC_PROTOCOL_VERSION};
-use spritz_proto::util::{
-    format_utc_rfc3339, parse_duration_nonzero, read_regular_file_bounded,
-    read_regular_utf8_file_bounded,
-};
+use spritz_proto::util::{format_utc_rfc3339, parse_duration_nonzero, read_regular_file_bounded};
 use ureq::Agent;
 
 use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
@@ -183,6 +180,24 @@ fn log_format_from_u8(val: u8) -> LogFormat {
     }
 }
 
+const MAX_LOG_ERROR_CHARS: usize = 512;
+
+pub(crate) fn sanitize_log_str(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    for (count, ch) in s.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn emit_log(
     log_format: LogFormat,
     level: &str,
@@ -191,7 +206,13 @@ pub(crate) fn emit_log(
     json_fields: impl FnOnce() -> Value,
 ) {
     match log_format {
-        LogFormat::Text => eprintln!("{}", text()),
+        LogFormat::Text => {
+            let safe: String = text()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            eprintln!("{safe}");
+        }
         LogFormat::Json => {
             let mut fields = json_fields();
             if let Some(obj) = fields.as_object_mut() {
@@ -364,17 +385,19 @@ fn run_keygen(out_path: Option<&Path>, force: bool) -> Result<(), String> {
     let key_id = key_id_for_public_key_hex(&pk_hex)?;
 
     if let Some(dest) = out_path {
-        if dest.exists() && !force {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+        }
+        let payload = format!("{seed_hex}\n");
+        if force {
+            atomic_write_file_mode(dest, payload.as_bytes(), 0o600)?;
+        } else if !sync::write_new_file_mode(dest, payload.as_bytes(), 0o600)? {
             return Err(format!(
                 "secret key file '{}' already exists (pass --force to overwrite)",
                 dest.display()
             ));
         }
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
-        }
-        atomic_write_file_mode(dest, format!("{seed_hex}\n").as_bytes(), 0o600)?;
         println!("secret_key_file: {}", dest.display());
         println!("key_id:          {key_id}");
         println!("public_key:      {pk_hex}");
@@ -412,7 +435,20 @@ fn run_sign(
         ));
     }
     let validity = parse_duration_nonzero(expires_in, "expires-in")?;
-    let key_raw = read_regular_utf8_file_bounded(key_path, MAX_SECRET_KEY_FILE_BYTES, "key file")?;
+    let (key_raw, key_mode) = spritz_proto::util::read_regular_utf8_file_bounded_with_mode(
+        key_path,
+        MAX_SECRET_KEY_FILE_BYTES,
+        "key file",
+    )?;
+    if let Some(mode) = key_mode {
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "warning: secret key file '{}' has overly permissive mode {:04o}; restrict with chmod 0600",
+                key_path.display(),
+                mode
+            );
+        }
+    }
     let kp = parse_ed25519_secret_key(&key_raw)?;
 
     let (feed_bytes, _) = read_regular_file_bounded(feed_file, DEFAULT_MAX_FEED_BYTES)
@@ -565,7 +601,11 @@ fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), Stri
             Err(e) => {
                 failures += 1;
                 telemetry.record_feed_error(&feed.name, &e, 1);
-                eprintln!("[spritz-cloud] ERROR syncing feed '{}': {e}", feed.name);
+                let safe_err = sanitize_log_str(&e, MAX_LOG_ERROR_CHARS);
+                eprintln!(
+                    "[spritz-cloud] ERROR syncing feed '{}': {safe_err}",
+                    feed.name
+                );
             }
         }
     }
@@ -633,12 +673,13 @@ impl ActiveIpcListener {
                         Err(e) => {
                             telemetry.record_ipc_invalid();
                             let fmt = log_format_from_u8(log_format.load(Ordering::Relaxed));
+                            let safe_err = sanitize_log_str(&e, MAX_LOG_ERROR_CHARS);
                             emit_log(
                                 fmt,
                                 "warn",
                                 "ipc_recv_error",
-                                || format!("[spritz-cloud] warn: invalid IPC datagram: {e}"),
-                                || json!({ "error": e }),
+                                || format!("[spritz-cloud] warn: invalid IPC datagram: {safe_err}"),
+                                || json!({ "error": safe_err }),
                             );
                         }
                     }
@@ -1129,13 +1170,14 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                         rt.consecutive_failures[idx],
                         &feed.name,
                     );
+                    let safe_err = sanitize_log_str(&e, MAX_LOG_ERROR_CHARS);
                     emit_log(
                         rt.log_format,
                         "error",
                         "feed_sync_error",
                         || {
                             format!(
-                                "[spritz-cloud] ERROR syncing feed '{}': {e}; retrying in {}s",
+                                "[spritz-cloud] ERROR syncing feed '{}': {safe_err}; retrying in {}s",
                                 feed.name,
                                 retry.as_secs()
                             )
@@ -1143,7 +1185,7 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                         || {
                             json!({
                                 "feed": feed.name,
-                                "error": e,
+                                "error": safe_err,
                                 "retry_secs": retry.as_secs(),
                                 "consecutive_failures": rt.consecutive_failures[idx],
                             })

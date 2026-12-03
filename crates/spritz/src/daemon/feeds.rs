@@ -42,15 +42,21 @@ impl FeedManager {
         dirty: Arc<AtomicBool>,
         log_format: LogFormat,
     ) -> Self {
-        let count = configs.len();
         let watcher = if configs.is_empty() {
             None
         } else {
             build_feed_watcher(&configs, dirty, log_format)
         };
+        let loaded = configs
+            .iter()
+            .map(|cfg| LoadedFeed {
+                last_serial: spritz_proto::feed::read_verified_serial(&cfg.path, &cfg.policy),
+                ..LoadedFeed::default()
+            })
+            .collect();
         Self {
             configs,
-            loaded: (0..count).map(|_| LoadedFeed::default()).collect(),
+            loaded,
             _watcher: watcher,
             last_snapshot: FeedSnapshot::default(),
         }
