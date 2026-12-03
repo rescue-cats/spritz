@@ -20,11 +20,64 @@ pub(super) struct FeedSnapshot {
     pub(super) allow_v6: Vec<Ipv6Net>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn file_fingerprint(path: &Path) -> Option<(FileFingerprint, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok();
+    #[cfg(unix)]
+    let fp = {
+        use std::os::unix::fs::MetadataExt;
+        FileFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    };
+    #[cfg(not(unix))]
+    let fp = {
+        let secs = mtime
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let nsecs = mtime
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.subsec_nanos() as i64)
+            .unwrap_or(0);
+        FileFingerprint {
+            dev: 0,
+            ino: 0,
+            len: meta.len(),
+            mtime_sec: secs,
+            mtime_nsec: nsecs,
+            ctime_sec: secs,
+            ctime_nsec: nsecs,
+        }
+    };
+    Some((fp, mtime))
+}
+
 #[derive(Default)]
 struct LoadedFeed {
     v4: Vec<Ipv4Net>,
     v6: Vec<Ipv6Net>,
     loaded_at: Option<SystemTime>,
+    file_mtime: Option<SystemTime>,
+    feed_fp: Option<FileFingerprint>,
+    sig_fp: Option<FileFingerprint>,
     last_serial: Option<u64>,
     signature_expires_at: Option<u64>,
 }
@@ -101,8 +154,36 @@ impl FeedManager {
         }
         let now = SystemTime::now();
         let now_unix = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let mut any_reloaded = false;
 
         for (cfg, slot) in self.configs.iter().zip(self.loaded.iter_mut()) {
+            let cur_feed_meta = file_fingerprint(&cfg.path);
+            let cur_sig_meta = if cfg.policy.public_keys_hex.is_empty() {
+                None
+            } else {
+                file_fingerprint(&signature_path_for(&cfg.path))
+            };
+            if !force_return && slot.loaded_at.is_some() {
+                let feed_unchanged = cur_feed_meta
+                    .map(|(fp, _)| fp)
+                    .zip(slot.feed_fp)
+                    .is_some_and(|(a, b)| a == b);
+                let sig_unchanged = cfg.policy.public_keys_hex.is_empty()
+                    || cur_sig_meta
+                        .map(|(fp, _)| fp)
+                        .zip(slot.sig_fp)
+                        .is_some_and(|(a, b)| a == b);
+                let sig_not_expired = !slot.signature_expires_at.is_some_and(|exp| now_unix >= exp);
+                let age_not_expired = !cfg.policy.max_age.is_some_and(|max_age| {
+                    slot.file_mtime
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age > max_age)
+                });
+                if feed_unchanged && sig_unchanged && sig_not_expired && age_not_expired {
+                    continue;
+                }
+            }
+            any_reloaded = true;
             let mode_str = match cfg.mode {
                 FeedMode::Block => "block",
                 FeedMode::Allow => "allow",
@@ -116,6 +197,9 @@ impl FeedManager {
                     slot.v4 = parsed.v4;
                     slot.v6 = parsed.v6;
                     slot.loaded_at = Some(now);
+                    slot.feed_fp = cur_feed_meta.map(|(fp, _)| fp);
+                    slot.file_mtime = cur_feed_meta.and_then(|(_, m)| m);
+                    slot.sig_fp = cur_sig_meta.map(|(fp, _)| fp);
                     if let Some(serial) = parsed.signature_serial {
                         slot.last_serial = Some(serial);
                     }
@@ -153,6 +237,9 @@ impl FeedManager {
                     slot.v4.clear();
                     slot.v6.clear();
                     slot.loaded_at = None;
+                    slot.file_mtime = None;
+                    slot.feed_fp = None;
+                    slot.sig_fp = None;
                     slot.signature_expires_at = None;
                     emit_log(
                         log_format,
@@ -177,6 +264,9 @@ impl FeedManager {
                     slot.v4.clear();
                     slot.v6.clear();
                     slot.loaded_at = None;
+                    slot.file_mtime = None;
+                    slot.feed_fp = None;
+                    slot.sig_fp = None;
                     slot.signature_expires_at = None;
                     emit_log(
                         log_format,
@@ -203,7 +293,8 @@ impl FeedManager {
                     // has now expired, clear it so stale entries never linger past expiry.
                     let prev_expired = slot.signature_expires_at.is_some_and(|exp| now_unix >= exp)
                         || cfg.policy.max_age.is_some_and(|max_age| {
-                            slot.loaded_at
+                            slot.file_mtime
+                                .or(slot.loaded_at)
                                 .and_then(|t| now.duration_since(t).ok())
                                 .is_some_and(|age| age > max_age)
                         });
@@ -211,6 +302,9 @@ impl FeedManager {
                         slot.v4.clear();
                         slot.v6.clear();
                         slot.loaded_at = None;
+                        slot.file_mtime = None;
+                        slot.feed_fp = None;
+                        slot.sig_fp = None;
                         slot.signature_expires_at = None;
                     }
                     emit_log(
@@ -234,6 +328,10 @@ impl FeedManager {
                     );
                 }
             }
+        }
+
+        if !force_return && !any_reloaded {
+            return None;
         }
 
         let mut block_v4: Vec<Ipv4Net> = Vec::new();

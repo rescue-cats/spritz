@@ -18,7 +18,8 @@ LABEL org.opencontainers.image.title="spritz" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${SPRITZ_VERSION}"
 
-RUN apk add --no-cache nftables \
+RUN --mount=type=cache,target=/var/cache/apk \
+    apk add --cache-dir /var/cache/apk nftables \
     && addgroup -S -g 10001 spritz \
     && install -d -m 0755 /etc/spritz/jails.d /var/lib/spritz /run \
     && install -d -m 0750 -o 10001 -g 10001 /var/lib/spritz/feeds /run/spritz

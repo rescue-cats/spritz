@@ -162,7 +162,11 @@ fi
 for arch in x86_64 aarch64; do
   ARCH_DIR="${REPO_DIR}/rpm/${arch}"
   rm -f "${ARCH_DIR}/repodata/repomd.xml.asc"
-  createrepo_c --quiet "${ARCH_DIR}"
+  if [[ -d "${ARCH_DIR}/repodata" ]]; then
+    createrepo_c --quiet --update "${ARCH_DIR}"
+  else
+    createrepo_c --quiet "${ARCH_DIR}"
+  fi
 
   if [[ -n "${GPG_KEY_ID}" ]]; then
     GPG_ARGS=(--batch --yes --digest-algo SHA256 -u "${GPG_KEY_ID}")

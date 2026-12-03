@@ -28,8 +28,8 @@ use ureq::Agent;
 use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
 use metrics::{load_status_snapshot, render_human_status, render_prometheus, CloudTelemetry};
 use sync::{
-    atomic_write_file_mode, build_agent, build_no_redirect_agent, redact_url_for_log, sync_feed,
-    FeedHttpCache, SyncOutcome,
+    atomic_write_file_mode, build_agent, build_agents, build_no_redirect_agent, redact_url_for_log,
+    sync_feed, FeedHttpCache, SyncOutcome,
 };
 use upstream::{UpstreamEventSender, UpstreamUploaderHandle};
 use webhook::{WebhookDispatcherHandle, WebhookEventSender};
@@ -658,14 +658,34 @@ impl ActiveIpcListener {
                                     telemetry.record_ipc_status(*active_bans);
                                 }
                             }
-                            if let Some(ref tx) = webhook_tx {
-                                if !tx.try_send(event.clone()) {
-                                    telemetry.record_webhook_queue_dropped();
+                            let send_webhook = webhook_tx
+                                .as_ref()
+                                .is_some_and(WebhookEventSender::is_active);
+                            let send_upstream = upstream_tx
+                                .as_ref()
+                                .is_some_and(UpstreamEventSender::is_active);
+                            if send_webhook && send_upstream {
+                                if let Some(ref tx) = webhook_tx {
+                                    if !tx.try_send(event.clone()) {
+                                        telemetry.record_webhook_queue_dropped();
+                                    }
                                 }
-                            }
-                            if let Some(ref tx) = upstream_tx {
-                                if !tx.try_send(event) {
-                                    telemetry.record_upstream_dropped(1);
+                                if let Some(ref tx) = upstream_tx {
+                                    if !tx.try_send(event) {
+                                        telemetry.record_upstream_dropped(1);
+                                    }
+                                }
+                            } else if send_webhook {
+                                if let Some(ref tx) = webhook_tx {
+                                    if !tx.try_send(event) {
+                                        telemetry.record_webhook_queue_dropped();
+                                    }
+                                }
+                            } else if send_upstream {
+                                if let Some(ref tx) = upstream_tx {
+                                    if !tx.try_send(event) {
+                                        telemetry.record_upstream_dropped(1);
+                                    }
                                 }
                             }
                         }
@@ -785,20 +805,18 @@ impl CloudRuntime {
         if cfg.feeds.is_empty() && cfg.signal_socket.is_none() {
             return Err("no enabled feeds or signal_socket found in cloud config".into());
         }
-        let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
-        let webhook_agent = build_no_redirect_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
-        let upstream_agent = build_no_redirect_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+        let (agent, post_agent) = build_agents(cfg.request_timeout, cfg.ca_cert.as_deref())?;
         let log_format = log_format_override.unwrap_or(cfg.log_format);
         let shared_log_format = Arc::new(AtomicU8::new(log_format_to_u8(log_format)));
         let telemetry = Arc::new(CloudTelemetry::new(VERSION, &cfg));
         let webhook_dispatcher = WebhookDispatcherHandle::spawn(
-            webhook_agent,
+            post_agent.clone(),
             cfg.webhooks.clone(),
             log_format,
             Arc::clone(&telemetry),
         );
         let upstream_uploader = UpstreamUploaderHandle::spawn(
-            upstream_agent,
+            post_agent,
             cfg.upstream.clone(),
             log_format,
             Arc::clone(&telemetry),
@@ -891,28 +909,11 @@ impl CloudRuntime {
             }
         };
 
-        let new_agent = match build_agent(new_cfg.request_timeout, new_cfg.ca_cert.as_deref()) {
-            Ok(a) => a,
-            Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                            "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                        )
-                    },
-                    || json!({ "error": e }),
-                );
-                return;
-            }
-        };
-        let new_webhook_agent = match build_no_redirect_agent(
+        let (new_agent, new_post_agent) = match build_agents(
             new_cfg.request_timeout,
             new_cfg.ca_cert.as_deref(),
         ) {
-            Ok(a) => a,
+            Ok(agents) => agents,
             Err(e) => {
                 emit_log(
                     self.log_format,
@@ -928,33 +929,16 @@ impl CloudRuntime {
                 return;
             }
         };
-        let new_upstream_agent = match build_no_redirect_agent(
-            new_cfg.request_timeout,
-            new_cfg.ca_cert.as_deref(),
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                            "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                        )
-                    },
-                    || json!({ "error": e }),
-                );
-                return;
-            }
-        };
 
         let new_log_format = log_format_override.unwrap_or(new_cfg.log_format);
         self.telemetry.apply_reload(&new_cfg);
-        self.webhook_dispatcher
-            .reload(new_webhook_agent, new_cfg.webhooks.clone(), new_log_format);
+        self.webhook_dispatcher.reload(
+            new_post_agent.clone(),
+            new_cfg.webhooks.clone(),
+            new_log_format,
+        );
         self.upstream_uploader
-            .reload(new_upstream_agent, new_cfg.upstream.clone(), new_log_format);
+            .reload(new_post_agent, new_cfg.upstream.clone(), new_log_format);
         // Rebind signal_socket only when its configured path actually changed.
         let socket_changed = self.ipc_listener.as_ref().map(|l| l.path.as_path())
             != new_cfg.signal_socket.as_deref();
@@ -987,37 +971,42 @@ impl CloudRuntime {
         }
 
         // Preserve monotonic anti-rollback serials for surviving feeds whose identity matches
-        // and whose trusted signing keys overlap (preserving anti-rollback across key rotation).
-        let new_caches: Vec<FeedHttpCache> = new_cfg
-            .feeds
-            .iter()
-            .map(|new_feed| {
-                let mut cache = FeedHttpCache::seeded_from_disk(new_feed);
-                for (old_feed, old_cache) in self.cfg.feeds.iter().zip(self.caches.iter()) {
-                    let same_feed = old_feed.name == new_feed.name
-                        && old_feed.url == new_feed.url
-                        && old_feed.policy.feed_id == new_feed.policy.feed_id
-                        && old_feed.policy.shares_signing_key(&new_feed.policy);
-                    if same_feed {
-                        if let Some(prev) = old_cache.last_serial {
-                            cache.last_serial =
-                                Some(cache.last_serial.map_or(prev, |d| d.max(prev)));
-                        }
+        // and whose trusted signing keys overlap, and carry forward ETag/Last-Modified for
+        // unchanged feeds so SIGHUP re-syncs get lightweight 304 Not Modified responses instead
+        // of full re-downloads.
+        let mut new_caches: Vec<FeedHttpCache> = Vec::with_capacity(new_cfg.feeds.len());
+        for new_feed in &new_cfg.feeds {
+            let mut cache = FeedHttpCache::seeded_from_disk(new_feed);
+            for (old_feed, old_cache) in self.cfg.feeds.iter().zip(self.caches.iter()) {
+                let same_feed = old_feed.name == new_feed.name
+                    && old_feed.url == new_feed.url
+                    && old_feed.policy.feed_id == new_feed.policy.feed_id
+                    && old_feed.policy.shares_signing_key(&new_feed.policy);
+                if same_feed {
+                    if let Some(prev) = old_cache.last_serial {
+                        cache.last_serial = Some(cache.last_serial.map_or(prev, |d| d.max(prev)));
+                    }
+                    let identical_source = old_feed.signature_url == new_feed.signature_url
+                        && old_feed.output_path == new_feed.output_path
+                        && old_feed.policy == new_feed.policy;
+                    if identical_source {
+                        cache.etag = old_cache.etag.clone();
+                        cache.last_modified = old_cache.last_modified.clone();
                     }
                 }
-                cache
-            })
-            .collect();
+            }
+            new_caches.push(cache);
+        }
 
-        let count = new_cfg.feeds.len();
         self.log_format = new_log_format;
         self.shared_log_format
             .store(log_format_to_u8(new_log_format), Ordering::Relaxed);
+        let n = new_cfg.feeds.len();
         self.cfg = new_cfg;
         self.agent = new_agent;
         self.caches = new_caches;
-        self.next_due = vec![Instant::now(); count];
-        self.consecutive_failures = vec![0; count];
+        self.next_due = vec![Instant::now(); n];
+        self.consecutive_failures = vec![0; n];
         self.flush_telemetry(true);
         emit_config_warnings(self.log_format, &self.cfg.warnings);
 

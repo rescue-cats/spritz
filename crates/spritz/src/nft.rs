@@ -172,6 +172,25 @@ pub struct TableStatus {
     pub feed_dropped_bytes_v6: u64,
 }
 
+fn write_cidr_set_elements<T: fmt::Display>(
+    s: &mut String,
+    table: &str,
+    set_name: &str,
+    cidrs: &[T],
+) {
+    const CHUNK_SIZE: usize = 512;
+    for chunk in cidrs.chunks(CHUNK_SIZE) {
+        let _ = write!(s, "add element inet {table} {set_name} {{ ");
+        for (idx, net) in chunk.iter().enumerate() {
+            if idx > 0 {
+                s.push_str(", ");
+            }
+            let _ = write!(s, "{net}");
+        }
+        s.push_str(" }\n");
+    }
+}
+
 impl NftClient {
     pub fn new(
         nft_bin: impl Into<PathBuf>,
@@ -264,20 +283,8 @@ impl NftClient {
         s.push_str(&format!("flush set inet {t} {SET_IGNORE_V4}\n"));
         s.push_str(&format!("flush set inet {t} {SET_IGNORE_V6}\n"));
 
-        if !ignores.v4_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v4_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V4} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
-        if !ignores.v6_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v6_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V6} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V4, ignores.v4_cidrs());
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V6, ignores.v6_cidrs());
 
         if !ignore_interfaces.is_empty() {
             let quoted: Vec<String> = ignore_interfaces
@@ -322,31 +329,12 @@ impl NftClient {
     /// Build an atomic script that flushes and repopulates `feed_v4` / `feed_v6` inside one
     /// `nft -f -` transaction (leaving `ignore_*`, `banned_*`, and `prerouting` counters untouched).
     pub fn build_refresh_feeds_script(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> String {
-        const CHUNK_SIZE: usize = 512;
         let t = &self.table_name;
         let mut s = String::with_capacity(128 + (v4.len() + v6.len()) * 20);
         let _ = writeln!(s, "flush set inet {t} {SET_FEED_V4}");
         let _ = writeln!(s, "flush set inet {t} {SET_FEED_V6}");
-        for chunk in v4.chunks(CHUNK_SIZE) {
-            let _ = write!(s, "add element inet {t} {SET_FEED_V4} {{ ");
-            for (idx, net) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    s.push_str(", ");
-                }
-                let _ = write!(s, "{net}");
-            }
-            s.push_str(" }\n");
-        }
-        for chunk in v6.chunks(CHUNK_SIZE) {
-            let _ = write!(s, "add element inet {t} {SET_FEED_V6} {{ ");
-            for (idx, net) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    s.push_str(", ");
-                }
-                let _ = write!(s, "{net}");
-            }
-            s.push_str(" }\n");
-        }
+        write_cidr_set_elements(&mut s, t, SET_FEED_V4, v4);
+        write_cidr_set_elements(&mut s, t, SET_FEED_V6, v6);
         s
     }
 
@@ -354,23 +342,13 @@ impl NftClient {
     /// leaving chains and active `banned_v4` / `banned_v6` elements completely untouched.
     pub fn build_refresh_ignores_script(&self, ignores: &IgnoreList) -> String {
         let t = &self.table_name;
-        let mut s = String::with_capacity(512);
-        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V4}\n"));
-        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V6}\n"));
-        if !ignores.v4_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v4_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V4} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
-        if !ignores.v6_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v6_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V6} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
+        let v4 = ignores.v4_cidrs();
+        let v6 = ignores.v6_cidrs();
+        let mut s = String::with_capacity(128 + (v4.len() + v6.len()) * 20);
+        let _ = writeln!(s, "flush set inet {t} {SET_IGNORE_V4}");
+        let _ = writeln!(s, "flush set inet {t} {SET_IGNORE_V6}");
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V4, v4);
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V6, v6);
         s
     }
 
@@ -625,10 +603,12 @@ impl NftClient {
                 }
                 let mut migrate = format!("delete table inet {}\n{script}", self.table_name);
                 if !surviving.is_empty() {
-                    let restore = self
-                        .build_ban_batch_with_evictions_script(&surviving, &[])
-                        .map_err(NftError::InvalidInput)?;
-                    migrate.push_str(&restore);
+                    for chunk in surviving.chunks(512) {
+                        let restore = self
+                            .build_ban_batch_with_evictions_script(chunk, &[])
+                            .map_err(NftError::InvalidInput)?;
+                        migrate.push_str(&restore);
+                    }
                 }
                 self.apply_script(&migrate)
             }
@@ -644,6 +624,21 @@ impl NftClient {
     pub fn refresh_feeds(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> Result<(), NftError> {
         let script = self.build_refresh_feeds_script(v4, v6);
         self.apply_script(&script)
+    }
+
+    /// Reclaim kernel slab memory by removing `feed_v4`/`feed_v6` sets after all block feeds are
+    /// disabled (ignoring `MissingTableOrSet` if a set was never created).
+    pub fn delete_feed_sets(&self) -> Result<(), NftError> {
+        let t = &self.table_name;
+        for set_name in [SET_FEED_V4, SET_FEED_V6] {
+            let script = format!("delete set inet {t} {set_name}\n");
+            if let Err(e) = self.apply_script(&script) {
+                if !e.is_missing_table_or_set() {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn ban(&self, key: IpKey, timeout: Duration, comment: &str) -> Result<(), NftError> {

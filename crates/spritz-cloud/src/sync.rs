@@ -156,12 +156,44 @@ pub fn build_no_redirect_agent(timeout: Duration, ca_cert: Option<&Path>) -> Res
     build_agent_with_resolver(timeout, ca_cert, SafeResolver::production(), 0)
 }
 
+/// Build both the redirect-following feed `Agent` and the shared no-redirect `POST` `Agent`
+/// while loading and parsing `ca_cert` from disk only once.
+pub fn build_agents(timeout: Duration, ca_cert: Option<&Path>) -> Result<(Agent, Agent), String> {
+    let certs = match ca_cert {
+        Some(ca_path) => Some(load_ca_certs_pem(ca_path)?),
+        None => None,
+    };
+    let feed_agent =
+        build_agent_with_certs(timeout, certs.as_deref(), SafeResolver::production(), 3);
+    let post_agent =
+        build_agent_with_certs(timeout, certs.as_deref(), SafeResolver::production(), 0);
+    Ok((feed_agent, post_agent))
+}
+
 fn build_agent_with_resolver(
     timeout: Duration,
     ca_cert: Option<&Path>,
     resolver: SafeResolver,
     max_redirects: u32,
 ) -> Result<Agent, String> {
+    let certs = match ca_cert {
+        Some(ca_path) => Some(load_ca_certs_pem(ca_path)?),
+        None => None,
+    };
+    Ok(build_agent_with_certs(
+        timeout,
+        certs.as_deref(),
+        resolver,
+        max_redirects,
+    ))
+}
+
+fn build_agent_with_certs(
+    timeout: Duration,
+    certs: Option<&[Certificate<'static>]>,
+    resolver: SafeResolver,
+    max_redirects: u32,
+) -> Agent {
     let mut builder = Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -171,20 +203,15 @@ fn build_agent_with_resolver(
         .user_agent(format!("spritz-cloud/{}", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false);
 
-    if let Some(ca_path) = ca_cert {
-        let certs = load_ca_certs_pem(ca_path)?;
+    if let Some(certs) = certs {
         let tls = TlsConfig::builder()
-            .root_certs(RootCerts::new_with_certs(&certs))
+            .root_certs(RootCerts::new_with_certs(certs))
             .build();
         builder = builder.tls_config(tls);
     }
 
     let config = builder.build();
-    Ok(Agent::with_parts(
-        config,
-        DefaultConnector::default(),
-        resolver,
-    ))
+    Agent::with_parts(config, DefaultConnector::default(), resolver)
 }
 
 /// Format a `ureq::Error` while redacting any embedded raw URI (which may carry secret paths,

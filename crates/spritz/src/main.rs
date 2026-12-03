@@ -383,9 +383,13 @@ fn execute(cli: Cli) -> Result<(), String> {
                 resolve_nft_client(config.as_deref(), table.as_deref(), nft_bin.as_deref())?;
 
             if !force {
+                let default_ignores;
                 let ignores = match &cfg {
-                    Some(c) => c.global_ignores.clone(),
-                    None => IgnoreList::from_options(&[], true, true)?,
+                    Some(c) => &c.global_ignores,
+                    None => {
+                        default_ignores = IgnoreList::from_options(&[], true, true)?;
+                        &default_ignores
+                    }
                 };
                 if ignores.contains_key(key) {
                     return Err(format!(
@@ -893,17 +897,20 @@ fn run_test(
             }
         };
 
+        let mut batch_buf = String::with_capacity(READ_BUF_BYTES);
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => {
-                    if let Some(batch) = chunker.flush_partial() {
-                        process_batch(&batch);
+                    batch_buf.clear();
+                    if chunker.flush_partial_into(&mut batch_buf) {
+                        process_batch(&batch_buf);
                     }
                     break;
                 }
                 Ok(n) => {
-                    if let Some(batch) = chunker.push_bytes(&chunk[..n]) {
-                        process_batch(&batch);
+                    batch_buf.clear();
+                    if chunker.push_bytes_into(&chunk[..n], &mut batch_buf) {
+                        process_batch(&batch_buf);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

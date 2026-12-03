@@ -40,10 +40,10 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     && rm -rf crates/spritz-proto/src crates/spritz/src crates/spritz-cloud/src
 
 # Copy full workspace source + curated jails and build fully static musl release binaries
-ARG SPRITZ_VERSION=""
-ENV SPRITZ_VERSION=${SPRITZ_VERSION}
 COPY jails ./jails
 COPY crates ./crates
+ARG SPRITZ_VERSION=""
+ENV SPRITZ_VERSION=${SPRITZ_VERSION}
 RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=spritz-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=spritz-target-native,target=/src/target,sharing=locked \
@@ -54,14 +54,14 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     && cp "/src/target/${MUSL_TARGET}/release/spritz-cloud" /usr/local/bin/spritz-cloud \
     && chmod 0755 /usr/local/bin/spritz /usr/local/bin/spritz-cloud
 
-# Prepare minimal rootfs skeleton (non-root user 10001:10001 + runtime directories) for scratch runtime-cloud
-RUN install -d -m 0755 /cloud-rootfs/etc /cloud-rootfs/etc/spritz /cloud-rootfs/var/lib/spritz /cloud-rootfs/run \
-    && install -d -m 0750 -o 10001 -g 10001 /cloud-rootfs/var/lib/spritz/feeds /cloud-rootfs/run/spritz \
-    && printf 'spritz-cloud:x:10001:10001:spritz-cloud:/nonexistent:/sbin/nologin\n' > /cloud-rootfs/etc/passwd \
-    && printf 'spritz:x:10001:\n' > /cloud-rootfs/etc/group
-
-# Lint stage: runs rustfmt and clippy inside Docker with zero host toolchain dependencies
-FROM builder AS lint
+# Lint stage: runs rustfmt and clippy directly without triggering a full LTO musl release build
+FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS lint
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustc --version && cargo fmt --version && cargo clippy --version
+COPY Cargo.toml Cargo.lock ./
+COPY jails ./jails
+COPY crates ./crates
 RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=spritz-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=spritz-target-lint,target=/src/target,sharing=locked \
@@ -122,10 +122,10 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     done; \
     rm -rf crates/spritz-proto/src crates/spritz/src crates/spritz-cloud/src
 
-ARG SPRITZ_VERSION=""
-ENV SPRITZ_VERSION=${SPRITZ_VERSION}
 COPY jails ./jails
 COPY crates ./crates
+ARG SPRITZ_VERSION=""
+ENV SPRITZ_VERSION=${SPRITZ_VERSION}
 
 RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=spritz-cargo-git,target=/usr/local/cargo/git,sharing=locked \
@@ -153,7 +153,8 @@ LABEL org.opencontainers.image.title="spritz" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${SPRITZ_VERSION}"
 
-RUN apk add --no-cache nftables \
+RUN --mount=type=cache,target=/var/cache/apk \
+    apk add --cache-dir /var/cache/apk nftables \
     && addgroup -S -g 10001 spritz \
     && install -d -m 0755 /etc/spritz/jails.d /var/lib/spritz /run \
     && install -d -m 0750 -o 10001 -g 10001 /var/lib/spritz/feeds /run/spritz
@@ -164,6 +165,13 @@ COPY --chmod=0644 jails/ /usr/share/spritz/jails/
 
 ENTRYPOINT ["/usr/local/bin/spritz"]
 CMD ["run", "-c", "/etc/spritz/spritz.toml"]
+
+# Independent prep stage for scratch runtime-cloud rootfs so Rust source edits never bust this layer
+FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS cloud-rootfs
+RUN install -d -m 0755 /cloud-rootfs/etc /cloud-rootfs/etc/spritz /cloud-rootfs/var/lib/spritz /cloud-rootfs/run \
+    && install -d -m 0750 -o 10001 -g 10001 /cloud-rootfs/var/lib/spritz/feeds /cloud-rootfs/run/spritz \
+    && printf 'spritz-cloud:x:10001:10001:spritz-cloud:/nonexistent:/sbin/nologin\n' > /cloud-rootfs/etc/passwd \
+    && printf 'spritz:x:10001:\n' > /cloud-rootfs/etc/group
 
 # Zero-capability scratch runtime image for spritz-cloud (static musl + bundled webpki-roots, no shell or OS userland)
 FROM scratch AS runtime-cloud
@@ -176,7 +184,7 @@ LABEL org.opencontainers.image.title="spritz-cloud" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${SPRITZ_VERSION}"
 
-COPY --from=builder /cloud-rootfs/ /
+COPY --from=cloud-rootfs /cloud-rootfs/ /
 COPY --from=builder --chmod=0755 /usr/local/bin/spritz-cloud /usr/local/bin/spritz-cloud
 COPY --chmod=0644 cloud.toml.example /etc/spritz/cloud.toml.example
 
