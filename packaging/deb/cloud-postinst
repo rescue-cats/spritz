@@ -5,25 +5,36 @@ if [ "$1" = "configure" ]; then
     if ! getent group spritz >/dev/null 2>&1; then
         addgroup --system spritz >/dev/null 2>&1 || groupadd --system spritz
     fi
+    if ! getent group spritz-cloud >/dev/null 2>&1; then
+        addgroup --system spritz-cloud >/dev/null 2>&1 || groupadd --system spritz-cloud
+    fi
     if ! getent passwd spritz-cloud >/dev/null 2>&1; then
         adduser --system --ingroup spritz --no-create-home --home /nonexistent \
             --shell /usr/sbin/nologin spritz-cloud >/dev/null 2>&1 \
             || useradd --system --gid spritz --no-create-home --home-dir /nonexistent \
                --shell /usr/sbin/nologin spritz-cloud
     fi
-    install -d -m 0750 -o spritz-cloud -g spritz /var/lib/spritz/feeds
-    if [ -f /etc/spritz/cloud.toml ]; then
-        chown spritz-cloud:root /etc/spritz/cloud.toml
-        chmod 0600 /etc/spritz/cloud.toml
+    adduser spritz-cloud spritz-cloud >/dev/null 2>&1 || usermod -aG spritz-cloud spritz-cloud >/dev/null 2>&1 || true
+    if [ ! -L /var/lib/spritz ]; then
+        install -d -m 0755 -o root -g root /var/lib/spritz
     fi
-    if [ -d /run/systemd/system ]; then
+    if [ ! -L /var/lib/spritz/feeds ]; then
+        install -d -m 0750 -o spritz-cloud -g spritz /var/lib/spritz/feeds
+    fi
+    if [ -f /etc/spritz/cloud.toml ] && [ ! -L /etc/spritz/cloud.toml ]; then
+        if ! command -v dpkg-statoverride >/dev/null 2>&1 || ! dpkg-statoverride --list /etc/spritz/cloud.toml >/dev/null 2>&1; then
+            chmod 0640 /etc/spritz/cloud.toml
+            chown -h root:spritz-cloud /etc/spritz/cloud.toml
+        fi
+    fi
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ -n "$2" ] && systemctl is-active --quiet spritz-cloud.service; then
+            systemctl try-restart spritz-cloud.service >/dev/null 2>&1 || true
+        fi
         if systemctl is-active --quiet spritz.service; then
             # Pick up spritz.service.d/10-spritz-cloud.conf (SupplementaryGroups=spritz) while preserving kernel bans
             systemctl try-restart spritz.service >/dev/null 2>&1 || true
-        fi
-        if [ -n "$2" ] && systemctl is-active --quiet spritz-cloud.service; then
-            systemctl try-restart spritz-cloud.service >/dev/null 2>&1 || true
         fi
     fi
 fi

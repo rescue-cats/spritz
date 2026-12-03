@@ -55,7 +55,7 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     && chmod 0755 /usr/local/bin/spritz /usr/local/bin/spritz-cloud
 
 # Prepare minimal rootfs skeleton (non-root user 10001:10001 + runtime directories) for scratch runtime-cloud
-RUN install -d -m 0755 /cloud-rootfs/etc /cloud-rootfs/etc/spritz /cloud-rootfs/var/lib/spritz \
+RUN install -d -m 0755 /cloud-rootfs/etc /cloud-rootfs/etc/spritz /cloud-rootfs/var/lib/spritz /cloud-rootfs/run \
     && install -d -m 0750 -o 10001 -g 10001 /cloud-rootfs/var/lib/spritz/feeds /cloud-rootfs/run/spritz \
     && printf 'spritz-cloud:x:10001:10001:spritz-cloud:/nonexistent:/sbin/nologin\n' > /cloud-rootfs/etc/passwd \
     && printf 'spritz:x:10001:\n' > /cloud-rootfs/etc/group
@@ -153,11 +153,14 @@ LABEL org.opencontainers.image.title="spritz" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${SPRITZ_VERSION}"
 
-RUN apk add --no-cache nftables
+RUN apk add --no-cache nftables \
+    && addgroup -S -g 10001 spritz \
+    && install -d -m 0755 /etc/spritz/jails.d /var/lib/spritz /run \
+    && install -d -m 0750 -o 10001 -g 10001 /var/lib/spritz/feeds /run/spritz
 
 COPY --from=builder --chmod=0755 /usr/local/bin/spritz /usr/local/bin/spritz
-COPY spritz.toml.example /etc/spritz/spritz.toml.example
-COPY jails/ /usr/share/spritz/jails/
+COPY --chmod=0644 spritz.toml.example /etc/spritz/spritz.toml.example
+COPY --chmod=0644 jails/ /usr/share/spritz/jails/
 
 ENTRYPOINT ["/usr/local/bin/spritz"]
 CMD ["run", "-c", "/etc/spritz/spritz.toml"]
@@ -175,7 +178,7 @@ LABEL org.opencontainers.image.title="spritz-cloud" \
 
 COPY --from=builder /cloud-rootfs/ /
 COPY --from=builder --chmod=0755 /usr/local/bin/spritz-cloud /usr/local/bin/spritz-cloud
-COPY cloud.toml.example /etc/spritz/cloud.toml.example
+COPY --chmod=0644 cloud.toml.example /etc/spritz/cloud.toml.example
 
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/spritz-cloud"]

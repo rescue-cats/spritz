@@ -1,7 +1,7 @@
 # Hardened Kubernetes DaemonSet pairing offline `spritz` core (`CAP_NET_ADMIN` on hostNetwork)
 # with the zero-capability `spritz-cloud` sidecar over shared in-pod emptyDir volumes.
 #
-# Customize the ConfigMap entries (`spritz.toml`, `cloud.toml`) before applying:
+# Customize the ConfigMap (`spritz.toml`) and Secret (`cloud.toml`) before applying:
 #   kubectl apply -f deploy/kubernetes-daemonset.yaml
 apiVersion: v1
 kind: Namespace
@@ -27,15 +27,22 @@ data:
     max_retries = 5
     find_time = "10m"
     fail_regexes = [
-      '^Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+ ssh2$',
-      '^Invalid user .* from <HOST> port \d+$',
+      '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-session)?\[[0-9]+\]: +)?Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+(?: ssh2)?$',
+      '^(?:(?:[A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+) [^ ]+ sshd(?:-session)?\[[0-9]+\]: +)?Invalid user .* from <HOST> port \d+$',
     ]
 
     [feeds.spamhaus-drop]
     enabled = true
     path = "/var/lib/spritz/feeds/spamhaus-drop.list"
     max_age = "48h"
-
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: spritz-cloud-config
+  namespace: spritz-system
+type: Opaque
+stringData:
   cloud.toml: |
     [global]
     output_dir = "/var/lib/spritz/feeds"
@@ -71,9 +78,16 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 10001
+        supplementalGroups: [10001]
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: spritz
-          image: ghcr.io/rescue-cats/spritz:latest
+          image: ghcr.io/rescue-cats/spritz:v2.2.0
+          imagePullPolicy: IfNotPresent
           args:
             - run
             - -c
@@ -94,10 +108,10 @@ spec:
               cpu: 200m
               memory: 64Mi
           volumeMounts:
-            - name: config
-              mountPath: /etc/spritz/spritz.toml
-              subPath: spritz.toml
+            - name: spritz-config
+              mountPath: /etc/spritz
               readOnly: true
+            # Narrow to service-specific log directories where possible rather than all of /var/log:
             - name: host-logs
               mountPath: /var/log
               readOnly: true
@@ -106,8 +120,10 @@ spec:
               readOnly: true
             - name: runtime
               mountPath: /run/spritz
+              readOnly: true
         - name: spritz-cloud
-          image: ghcr.io/rescue-cats/spritz-cloud:latest
+          image: ghcr.io/rescue-cats/spritz-cloud:v2.2.0
+          imagePullPolicy: IfNotPresent
           args:
             - run
             - -c
@@ -116,6 +132,8 @@ spec:
             - json
           securityContext:
             runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -128,18 +146,21 @@ spec:
               cpu: 100m
               memory: 64Mi
           volumeMounts:
-            - name: config
-              mountPath: /etc/spritz/cloud.toml
-              subPath: cloud.toml
+            - name: cloud-config
+              mountPath: /etc/spritz
               readOnly: true
             - name: feeds
               mountPath: /var/lib/spritz/feeds
             - name: runtime
               mountPath: /run/spritz
       volumes:
-        - name: config
+        - name: spritz-config
           configMap:
             name: spritz-config
+        - name: cloud-config
+          secret:
+            secretName: spritz-cloud-config
+            defaultMode: 0440
         - name: host-logs
           hostPath:
             path: /var/log
