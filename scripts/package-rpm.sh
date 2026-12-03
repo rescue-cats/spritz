@@ -107,9 +107,21 @@ TOPDIR="${STAGE}/rpmbuild"
 mkdir -p "${TOPDIR}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 
 SPEC_FILE="${TOPDIR}/SPECS/${PACKAGE}.spec"
+SOURCES_DIR="${TOPDIR}/SOURCES"
 
 if [[ "${PACKAGE}" == "spritz" ]]; then
-  cat > "${SPEC_FILE}" << SPEC
+  cp -f "${BINARY_ABS}" "${SOURCES_DIR}/spritz"
+  cp -f "${ROOT_DIR}/spritz.toml.example" "${SOURCES_DIR}/spritz.toml"
+  mkdir -p "${SOURCES_DIR}/jails"
+  cp -f "${ROOT_DIR}"/jails/*.toml "${SOURCES_DIR}/jails/"
+  sed 's|/usr/local/bin/spritz|/usr/bin/spritz|g' "${ROOT_DIR}/contrib/spritz.service" \
+    > "${SOURCES_DIR}/spritz.service"
+  cp -f "${ROOT_DIR}/README.md" "${SOURCES_DIR}/README.md"
+  cp -f "${ROOT_DIR}/CHANGELOG.md" "${SOURCES_DIR}/CHANGELOG.md"
+  cp -f "${ROOT_DIR}/docs/CONFIGURATION.md" "${SOURCES_DIR}/CONFIGURATION.md"
+  cp -f "${ROOT_DIR}/LICENSE" "${SOURCES_DIR}/LICENSE"
+
+  cat > "${SPEC_FILE}" << 'SPEC'
 %global debug_package %{nil}
 %global _build_id_links none
 %global __brp_strip %{nil}
@@ -118,8 +130,8 @@ if [[ "${PACKAGE}" == "spritz" ]]; then
 %global __os_install_post %{nil}
 
 Name:           spritz
-Version:        ${RPM_VER}
-Release:        ${RELEASE}
+Version:        %{spritz_ver}
+Release:        %{spritz_rel}
 Summary:        Lightweight Fail2Ban replacement using Linux nftables timeout sets
 License:        MIT
 URL:            https://github.com/rescue-cats/spritz
@@ -144,36 +156,32 @@ install -d -m 0755 \
   %{buildroot}/usr/share/doc/spritz \
   %{buildroot}/usr/share/licenses/spritz
 
-install -m 0755 "${BINARY_ABS}" %{buildroot}/usr/bin/spritz
-install -m 0644 "${ROOT_DIR}/spritz.toml.example" %{buildroot}/etc/spritz/spritz.toml
-install -m 0644 "${ROOT_DIR}"/jails/*.toml %{buildroot}/usr/share/spritz/jails/
-
-sed 's|/usr/local/bin/spritz|/usr/bin/spritz|g' "${ROOT_DIR}/contrib/spritz.service" \
-  > %{buildroot}/usr/lib/systemd/system/spritz.service
-chmod 0644 %{buildroot}/usr/lib/systemd/system/spritz.service
-
-install -m 0644 "${ROOT_DIR}/README.md" %{buildroot}/usr/share/doc/spritz/README.md
-install -m 0644 "${ROOT_DIR}/CHANGELOG.md" %{buildroot}/usr/share/doc/spritz/CHANGELOG.md
-install -m 0644 "${ROOT_DIR}/docs/CONFIGURATION.md" %{buildroot}/usr/share/doc/spritz/CONFIGURATION.md
-install -m 0644 "${ROOT_DIR}/LICENSE" %{buildroot}/usr/share/licenses/spritz/LICENSE
+install -m 0755 %{_sourcedir}/spritz %{buildroot}/usr/bin/spritz
+install -m 0644 %{_sourcedir}/spritz.toml %{buildroot}/etc/spritz/spritz.toml
+install -m 0644 %{_sourcedir}/jails/*.toml %{buildroot}/usr/share/spritz/jails/
+install -m 0644 %{_sourcedir}/spritz.service %{buildroot}/usr/lib/systemd/system/spritz.service
+install -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/spritz/README.md
+install -m 0644 %{_sourcedir}/CHANGELOG.md %{buildroot}/usr/share/doc/spritz/CHANGELOG.md
+install -m 0644 %{_sourcedir}/CONFIGURATION.md %{buildroot}/usr/share/doc/spritz/CONFIGURATION.md
+install -m 0644 %{_sourcedir}/LICENSE %{buildroot}/usr/share/licenses/spritz/LICENSE
 
 %post
-if [ -d /run/systemd/system ]; then
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || :
-    if [ "\$1" -ge 2 ] && systemctl is-active --quiet spritz.service; then
-        systemctl try-restart spritz.service >/dev/null 2>&1 || :
-    fi
 fi
 
 %preun
-if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl stop spritz.service >/dev/null 2>&1 || :
     systemctl disable spritz.service >/dev/null 2>&1 || :
 fi
 
 %postun
-if [ -d /run/systemd/system ]; then
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || :
+    if [ "$1" -ge 1 ] && systemctl is-active --quiet spritz.service; then
+        systemctl try-restart spritz.service >/dev/null 2>&1 || :
+    fi
 fi
 
 %files
@@ -185,13 +193,22 @@ fi
 %dir %attr(0755, root, root) /usr/share/spritz
 %dir %attr(0755, root, root) /usr/share/spritz/jails
 %attr(0644, root, root) /usr/share/spritz/jails/*.toml
+%dir %attr(0755, root, root) /usr/share/doc/spritz
 %doc /usr/share/doc/spritz/README.md
 %doc /usr/share/doc/spritz/CHANGELOG.md
 %doc /usr/share/doc/spritz/CONFIGURATION.md
+%dir %attr(0755, root, root) /usr/share/licenses/spritz
 %license /usr/share/licenses/spritz/LICENSE
 SPEC
 else
-  cat > "${SPEC_FILE}" << SPEC
+  cp -f "${BINARY_ABS}" "${SOURCES_DIR}/spritz-cloud"
+  cp -f "${ROOT_DIR}/cloud.toml.example" "${SOURCES_DIR}/cloud.toml"
+  sed 's|/usr/local/bin/spritz-cloud|/usr/bin/spritz-cloud|g' "${ROOT_DIR}/contrib/spritz-cloud.service" \
+    > "${SOURCES_DIR}/spritz-cloud.service"
+  cp -f "${ROOT_DIR}/contrib/spritz-cloud-dropin.conf" "${SOURCES_DIR}/10-spritz-cloud.conf"
+  cp -f "${ROOT_DIR}/LICENSE" "${SOURCES_DIR}/LICENSE"
+
+  cat > "${SPEC_FILE}" << 'SPEC'
 %global debug_package %{nil}
 %global _build_id_links none
 %global __brp_strip %{nil}
@@ -200,13 +217,13 @@ else
 %global __os_install_post %{nil}
 
 Name:           spritz-cloud
-Version:        ${RPM_VER}
-Release:        ${RELEASE}
+Version:        %{spritz_ver}
+Release:        %{spritz_rel}
 Summary:        Unprivileged HTTPS threat feed sync and webhook companion for spritz
 License:        MIT
 URL:            https://github.com/rescue-cats/spritz
 AutoReqProv:    no
-Requires:       spritz >= ${RPM_VER}, ca-certificates
+Requires:       spritz >= %{spritz_ver}
 Requires(pre):  shadow-utils
 Recommends:     systemd
 
@@ -226,50 +243,54 @@ install -d -m 0755 \
   %{buildroot}/var/lib/spritz/feeds \
   %{buildroot}/usr/share/licenses/spritz-cloud
 
-install -m 0755 "${BINARY_ABS}" %{buildroot}/usr/bin/spritz-cloud
-install -m 0600 "${ROOT_DIR}/cloud.toml.example" %{buildroot}/etc/spritz/cloud.toml
-
-sed 's|/usr/local/bin/spritz-cloud|/usr/bin/spritz-cloud|g' "${ROOT_DIR}/contrib/spritz-cloud.service" \
-  > %{buildroot}/usr/lib/systemd/system/spritz-cloud.service
-chmod 0644 %{buildroot}/usr/lib/systemd/system/spritz-cloud.service
-install -m 0644 "${ROOT_DIR}/contrib/spritz-cloud-dropin.conf" \
-  %{buildroot}/usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
-install -m 0644 "${ROOT_DIR}/LICENSE" %{buildroot}/usr/share/licenses/spritz-cloud/LICENSE
+install -m 0755 %{_sourcedir}/spritz-cloud %{buildroot}/usr/bin/spritz-cloud
+install -m 0640 %{_sourcedir}/cloud.toml %{buildroot}/etc/spritz/cloud.toml
+install -m 0644 %{_sourcedir}/spritz-cloud.service %{buildroot}/usr/lib/systemd/system/spritz-cloud.service
+install -m 0644 %{_sourcedir}/10-spritz-cloud.conf %{buildroot}/usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
+install -m 0644 %{_sourcedir}/LICENSE %{buildroot}/usr/share/licenses/spritz-cloud/LICENSE
 
 %pre
 getent group spritz >/dev/null 2>&1 || groupadd --system spritz
+getent group spritz-cloud >/dev/null 2>&1 || groupadd --system spritz-cloud
 getent passwd spritz-cloud >/dev/null 2>&1 || useradd --system --gid spritz --no-create-home --home-dir /nonexistent --shell /sbin/nologin spritz-cloud
+usermod -aG spritz-cloud spritz-cloud >/dev/null 2>&1 || :
 
 %post
-if [ -d /run/systemd/system ]; then
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || :
-    if systemctl is-active --quiet spritz.service; then
+    if [ "$1" -eq 1 ] && systemctl is-active --quiet spritz.service; then
         systemctl try-restart spritz.service >/dev/null 2>&1 || :
-    fi
-    if [ "\$1" -ge 2 ] && systemctl is-active --quiet spritz-cloud.service; then
-        systemctl try-restart spritz-cloud.service >/dev/null 2>&1 || :
     fi
 fi
 
 %preun
-if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl stop spritz-cloud.service >/dev/null 2>&1 || :
     systemctl disable spritz-cloud.service >/dev/null 2>&1 || :
 fi
 
 %postun
-if [ -d /run/systemd/system ]; then
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || :
+    if [ "$1" -ge 1 ]; then
+        if systemctl is-active --quiet spritz-cloud.service; then
+            systemctl try-restart spritz-cloud.service >/dev/null 2>&1 || :
+        fi
+        if systemctl is-active --quiet spritz.service; then
+            systemctl try-restart spritz.service >/dev/null 2>&1 || :
+        fi
+    fi
 fi
 
 %files
 %attr(0755, root, root) /usr/bin/spritz-cloud
-%config(noreplace) %attr(0600, spritz-cloud, root) /etc/spritz/cloud.toml
+%config(noreplace) %attr(0640, root, spritz-cloud) /etc/spritz/cloud.toml
 %attr(0644, root, root) /usr/lib/systemd/system/spritz-cloud.service
 %dir %attr(0755, root, root) /usr/lib/systemd/system/spritz.service.d
 %attr(0644, root, root) /usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
 %dir %attr(0755, root, root) /var/lib/spritz
 %dir %attr(0750, spritz-cloud, spritz) /var/lib/spritz/feeds
+%dir %attr(0755, root, root) /usr/share/licenses/spritz-cloud
 %license /usr/share/licenses/spritz-cloud/LICENSE
 SPEC
 fi
@@ -277,6 +298,8 @@ fi
 rpmbuild -bb \
   --target "${ARCH}-linux" \
   --define "_topdir ${TOPDIR}" \
+  --define "spritz_ver ${RPM_VER}" \
+  --define "spritz_rel ${RELEASE}" \
   --define "_rpmfilename %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
   "${SPEC_FILE}" >/dev/null
 

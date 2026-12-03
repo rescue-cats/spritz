@@ -49,6 +49,18 @@ if [[ -z "${REPO_DIR}" || -z "${DEBS_DIR}" ]]; then
   exit 1
 fi
 
+REPO_URL="${REPO_URL%/}"
+REPO_URL_RE='^(https|file)://[^[:space:]"'"'"'<>]+$'
+if ! [[ "${REPO_URL}" =~ ${REPO_URL_RE} ]]; then
+  echo "ERROR: invalid --repo-url '${REPO_URL}'" >&2
+  exit 1
+fi
+
+if [[ -n "${GPG_KEY_ID}" ]] && ! [[ "${GPG_KEY_ID}" =~ ^[0-9A-Fa-f]{8,40}$ ]]; then
+  echo "ERROR: invalid --gpg-key-id '${GPG_KEY_ID}' (expected 8..40 hex characters)" >&2
+  exit 1
+fi
+
 shopt -s nullglob
 DEBS=("${DEBS_DIR}"/*.deb)
 shopt -u nullglob

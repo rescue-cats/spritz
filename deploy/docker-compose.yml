@@ -1,27 +1,33 @@
 # Hardened Docker Compose deployment pairing offline `spritz` core (`CAP_NET_ADMIN`)
 # with the zero-capability `spritz-cloud` HTTPS feed sync, webhook & upstream sidecar.
 #
-# Quick start:
-#   mkdir -p ./etc
-#   cp ../spritz.toml.example ./etc/spritz.toml
-#   cp ../cloud.toml.example  ./etc/cloud.toml
+# Quick start (from repository root):
+#   mkdir -p deploy/etc/jails.d
+#   cp spritz.toml.example deploy/etc/spritz.toml
+#   cp cloud.toml.example  deploy/etc/cloud.toml
 #   # Enable `[global].signal_socket = "/run/spritz/signals.sock"` in both configs
 #   # and configure `[feeds.*]` / `[webhooks.*]` / `[upstream]` as needed.
 #   docker compose -f deploy/docker-compose.yml up -d
 
 services:
   spritz:
-    image: ghcr.io/rescue-cats/spritz:latest
+    image: ghcr.io/rescue-cats/spritz:v2.2.0
     container_name: spritz
     restart: unless-stopped
+    depends_on:
+      - spritz-cloud
     network_mode: host
     read_only: true
+    group_add:
+      - "10001"
     cap_drop:
       - ALL
     cap_add:
       - NET_ADMIN
     security_opt:
       - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
     command:
       - run
       - -c
@@ -35,17 +41,20 @@ services:
       - /var/log:/var/log:ro
       # Shared privilege-separated feed & IPC volumes with spritz-cloud:
       - spritz-feeds:/var/lib/spritz/feeds:ro
-      - spritz-run:/run/spritz
+      - spritz-run:/run/spritz:ro
 
   spritz-cloud:
-    image: ghcr.io/rescue-cats/spritz-cloud:latest
+    image: ghcr.io/rescue-cats/spritz-cloud:v2.2.0
     container_name: spritz-cloud
     restart: unless-stopped
+    user: "10001:10001"
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
     command:
       - run
       - -c

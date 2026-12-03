@@ -468,7 +468,8 @@ pub fn send_signal_batch(
 
     let resp = req.send(&body[..]).map_err(|e| {
         UpstreamSendError::Transient(format!(
-            "HTTPS POST to upstream '{redacted_url}' failed: {e}"
+            "HTTPS POST to upstream '{redacted_url}' failed: {}",
+            crate::sync::format_ureq_error(&e)
         ))
     })?;
     let status = resp.status().as_u16();

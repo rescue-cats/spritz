@@ -607,29 +607,28 @@ impl NftClient {
             // sets carried different flags (e.g. `counter;`): snapshot surviving active bans and
             // atomically recreate the table with the new lean set definitions.
             Err(NftError::AlreadyExists { .. }) if !self.dry_run => {
+                let st = self.status()?;
                 let mut surviving: Vec<(IpKey, Duration, Option<String>)> = Vec::new();
-                if let Ok(st) = self.status() {
-                    for b in st.bans {
-                        let secs = b.expires_secs.or(b.timeout_secs).unwrap_or(0);
-                        if secs == 0 {
-                            continue;
-                        }
-                        if let Ok(key) = IpKey::parse_user_input(&b.ip) {
-                            if !key.is_unbannable_special() {
-                                let safe_comment = b
-                                    .comment
-                                    .filter(|c| validate_comment_safe(c, "ban comment").is_ok());
-                                surviving.push((key, Duration::from_secs(secs), safe_comment));
-                            }
+                for b in st.bans {
+                    let secs = b.expires_secs.or(b.timeout_secs).unwrap_or(0);
+                    if secs == 0 {
+                        continue;
+                    }
+                    if let Ok(key) = IpKey::parse_user_input(&b.ip) {
+                        if !key.is_unbannable_special() {
+                            let safe_comment = b
+                                .comment
+                                .filter(|c| validate_comment_safe(c, "ban comment").is_ok());
+                            surviving.push((key, Duration::from_secs(secs), safe_comment));
                         }
                     }
                 }
                 let mut migrate = format!("delete table inet {}\n{script}", self.table_name);
                 if !surviving.is_empty() {
-                    if let Ok(restore) = self.build_ban_batch_with_evictions_script(&surviving, &[])
-                    {
-                        migrate.push_str(&restore);
-                    }
+                    let restore = self
+                        .build_ban_batch_with_evictions_script(&surviving, &[])
+                        .map_err(NftError::InvalidInput)?;
+                    migrate.push_str(&restore);
                 }
                 self.apply_script(&migrate)
             }
@@ -709,6 +708,7 @@ impl NftClient {
         }
 
         let mut child = Command::new(&self.nft_bin)
+            .env("LC_ALL", "C")
             .args(["-f", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -765,24 +765,22 @@ impl NftClient {
             }
         };
 
-        if let Err(e) = write_res {
-            // Ignore BrokenPipe so we surface nft's real stderr error when nft exits early.
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(NftError::Io(format!(
-                    "failed writing nft script to stdin: {e}"
-                )));
-            }
-        }
-
         if !status.success() {
             let stderr_text = String::from_utf8_lossy(&stderr_buf);
             return Err(NftError::classify_exit(status, &stderr_text));
+        }
+
+        if let Err(e) = write_res {
+            return Err(NftError::Io(format!(
+                "failed writing nft script to stdin: {e}"
+            )));
         }
         Ok(())
     }
 
     pub fn status(&self) -> Result<TableStatus, NftError> {
         let output = Command::new(&self.nft_bin)
+            .env("LC_ALL", "C")
             .args(["-j", "list", "table", "inet", &self.table_name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

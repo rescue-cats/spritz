@@ -7,5 +7,5 @@ max_retries = 5
 find_time = "10m"
 ban_time = "1h"
 fail_regexes = [
-    '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [^\s]+ authenticator failed for (?:.* )?\[<HOST>\](?::\d+)?: 535 Incorrect authentication data(?: .*)?$',
+    '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [^\s]+ authenticator failed for (?:[^\s(\[]+ )?(?:\([^)\s]*\) )?\[<HOST>\](?::\d+)?(?: I=\[[^\]]+\](?::\d+)?)?: 535 Incorrect authentication data(?: \(set_id=.*\))?$',
 ]

@@ -50,6 +50,18 @@ if [[ -z "${REPO_DIR}" || -z "${RPMS_DIR}" ]]; then
   exit 1
 fi
 
+REPO_URL="${REPO_URL%/}"
+REPO_URL_RE='^(https|file)://[^[:space:]"'"'"'<>]+$'
+if ! [[ "${REPO_URL}" =~ ${REPO_URL_RE} ]]; then
+  echo "ERROR: invalid --repo-url '${REPO_URL}'" >&2
+  exit 1
+fi
+
+if [[ -n "${GPG_KEY_ID}" ]] && ! [[ "${GPG_KEY_ID}" =~ ^[0-9A-Fa-f]{8,40}$ ]]; then
+  echo "ERROR: invalid --gpg-key-id '${GPG_KEY_ID}' (expected 8..40 hex characters)" >&2
+  exit 1
+fi
+
 if ! command -v createrepo_c >/dev/null 2>&1; then
   echo "ERROR: createrepo_c is required to build RPM repository metadata" >&2
   exit 1
@@ -65,26 +77,35 @@ fi
 
 PASSPHRASE="${RPM_GPG_PASSPHRASE:-${APT_GPG_PASSPHRASE:-}}"
 PASS_FILE=""
-cleanup_pass() {
+VERIFY_DB=""
+cleanup_tmp() {
   if [[ -n "${PASS_FILE}" && -f "${PASS_FILE}" ]]; then
     rm -f "${PASS_FILE}"
   fi
+  if [[ -n "${VERIFY_DB}" && -d "${VERIFY_DB}" ]]; then
+    rm -rf "${VERIFY_DB}"
+  fi
 }
-trap cleanup_pass EXIT
+trap cleanup_tmp EXIT INT TERM
 
 mkdir -p "${REPO_DIR}/rpm/x86_64" "${REPO_DIR}/rpm/aarch64"
 touch "${REPO_DIR}/.nojekyll"
 
 COPIED=0
+STAGED_RPMS=()
 for rpm_pkg in "${RPMS[@]}"; do
   base="$(basename "${rpm_pkg}")"
   case "${base}" in
     *.x86_64.rpm)
-      cp -f "${rpm_pkg}" "${REPO_DIR}/rpm/x86_64/${base}"
+      dest="${REPO_DIR}/rpm/x86_64/${base}"
+      cp -f "${rpm_pkg}" "${dest}"
+      STAGED_RPMS+=("${dest}")
       COPIED=$((COPIED + 1))
       ;;
     *.aarch64.rpm)
-      cp -f "${rpm_pkg}" "${REPO_DIR}/rpm/aarch64/${base}"
+      dest="${REPO_DIR}/rpm/aarch64/${base}"
+      cp -f "${rpm_pkg}" "${dest}"
+      STAGED_RPMS+=("${dest}")
       COPIED=$((COPIED + 1))
       ;;
     *)
@@ -98,9 +119,11 @@ if [[ "${COPIED}" -eq 0 ]]; then
   exit 1
 fi
 
-GPG_BIN="$(command -v gpg)"
-
 if [[ -n "${GPG_KEY_ID}" ]]; then
+  if ! GPG_BIN="$(command -v gpg)"; then
+    echo "ERROR: gpg is required when --gpg-key-id is provided" >&2
+    exit 1
+  fi
   if ! command -v rpmsign >/dev/null 2>&1; then
     echo "ERROR: rpmsign is required when --gpg-key-id is provided" >&2
     exit 1
@@ -110,26 +133,30 @@ if [[ -n "${GPG_KEY_ID}" ]]; then
     PASS_FILE="$(mktemp)"
     chmod 600 "${PASS_FILE}"
     printf '%s' "${PASSPHRASE}" > "${PASS_FILE}"
-    GPG_EXTRA_ARGS="--batch --yes --pinentry-mode loopback --passphrase-file ${PASS_FILE}"
+    GPG_EXTRA_ARGS="--batch --yes --pinentry-mode loopback --passphrase-file '${PASS_FILE}'"
   else
     GPG_EXTRA_ARGS="--batch --yes"
   fi
 
-  for arch in x86_64 aarch64; do
-    shopt -s nullglob
-    ARCH_RPMS=("${REPO_DIR}/rpm/${arch}"/*.rpm)
-    shopt -u nullglob
-    if [[ ${#ARCH_RPMS[@]} -gt 0 ]]; then
-      rpmsign \
-        --define "_gpg_name ${GPG_KEY_ID}" \
-        --define "__gpg ${GPG_BIN}" \
-        --define "_gpg_digest_algo sha256" \
-        --define "_gpg_sign_cmd_extra_args ${GPG_EXTRA_ARGS}" \
-        --addsign "${ARCH_RPMS[@]}" >/dev/null
-    fi
-  done
+  rpmsign \
+    --define "_gpg_name ${GPG_KEY_ID}" \
+    --define "__gpg ${GPG_BIN}" \
+    --define "_gpg_digest_algo sha256" \
+    --define "_gpg_sign_cmd_extra_args ${GPG_EXTRA_ARGS}" \
+    --addsign "${STAGED_RPMS[@]}" >/dev/null
+
+  if [[ -n "${PASS_FILE}" && -f "${PASS_FILE}" ]]; then
+    rm -f "${PASS_FILE}"
+    PASS_FILE=""
+  fi
 
   gpg --batch --yes --armor --export "${GPG_KEY_ID}" > "${REPO_DIR}/rpm/gpg.key"
+
+  VERIFY_DB="$(mktemp -d)"
+  rpm --dbpath "${VERIFY_DB}" --import "${REPO_DIR}/rpm/gpg.key"
+  rpm --dbpath "${VERIFY_DB}" -K "${STAGED_RPMS[@]}" >/dev/null
+  rm -rf "${VERIFY_DB}"
+  VERIFY_DB=""
 fi
 
 for arch in x86_64 aarch64; do

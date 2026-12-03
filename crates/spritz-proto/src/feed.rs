@@ -277,18 +277,46 @@ pub fn parse_ed25519_public_keys(keys: &[String]) -> Result<Vec<(String, PublicK
     Ok(parsed)
 }
 
-/// Generate a fresh Ed25519 keypair from OS cryptographic randomness (`/dev/urandom`).
+/// Generate a fresh Ed25519 keypair from OS cryptographic randomness (`getrandom(2)` on Linux,
+/// `/dev/urandom` on other Unix targets).
 #[cfg(any(test, feature = "signing"))]
 pub fn generate_keypair() -> Result<KeyPair, String> {
-    use std::fs::File;
-    use std::io::Read;
-
     let mut seed_bytes = [0u8; 32];
-    let mut urandom = File::open("/dev/urandom")
-        .map_err(|e| format!("failed to open /dev/urandom for key generation: {e}"))?;
-    urandom
-        .read_exact(&mut seed_bytes)
-        .map_err(|e| format!("failed to read 32 random bytes from /dev/urandom: {e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < seed_bytes.len() {
+            let ret = unsafe {
+                libc::getrandom(
+                    seed_bytes[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                    seed_bytes.len() - filled,
+                    0,
+                )
+            };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("getrandom(2) failed for key generation: {err}"));
+            }
+            if ret == 0 {
+                return Err("getrandom(2) returned 0 bytes for key generation".into());
+            }
+            filled += ret as usize;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::fs::File;
+        use std::io::Read;
+
+        let mut urandom = File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open /dev/urandom for key generation: {e}"))?;
+        urandom
+            .read_exact(&mut seed_bytes)
+            .map_err(|e| format!("failed to read 32 random bytes from /dev/urandom: {e}"))?;
+    }
     Ok(KeyPair::from_seed(Seed::new(seed_bytes)))
 }
 

@@ -53,6 +53,32 @@ fn rename_ip_capture(expanded: &str, idx: usize) -> Option<String> {
     }
 }
 
+fn step_char_class(bytes: &[u8], i: usize, b: u8, class_starts: &mut Vec<usize>) -> bool {
+    if !class_starts.is_empty() {
+        if b == b'[' {
+            let start = if matches!(bytes.get(i + 1), Some(b':' | b'=' | b'.' | b'^')) {
+                i + 2
+            } else {
+                i + 1
+            };
+            class_starts.push(start);
+        } else if b == b']' && i > *class_starts.last().unwrap() {
+            class_starts.pop();
+        }
+        return true;
+    }
+    if b == b'[' {
+        let start = if bytes.get(i + 1) == Some(&b'^') {
+            i + 2
+        } else {
+            i + 1
+        };
+        class_starts.push(start);
+        return true;
+    }
+    false
+}
+
 /// Extract an identical leading `^(?:...)?` / `^(?:...)` prefix shared by every pattern in
 /// `expanded_fails` so multi-pattern jails with a common syslog header compile onto one shared
 /// DFA prefix instead of duplicating the header N times.
@@ -63,8 +89,7 @@ fn common_anchored_group_prefix(expanded_fails: &[String]) -> Option<&str> {
     }
     let bytes = first.as_bytes();
     let mut depth = 0usize;
-    let mut in_class = false;
-    let mut class_start = 0usize;
+    let mut class_starts: Vec<usize> = Vec::new();
     let mut escaped = false;
     let mut close_idx = None;
     for (i, &b) in bytes.iter().enumerate().skip(1) {
@@ -76,20 +101,10 @@ fn common_anchored_group_prefix(expanded_fails: &[String]) -> Option<&str> {
             escaped = true;
             continue;
         }
-        if in_class {
-            if b == b']' && i > class_start {
-                in_class = false;
-            }
+        if step_char_class(bytes, i, b, &mut class_starts) {
             continue;
         }
         match b {
-            b'[' => {
-                in_class = true;
-                class_start = i + 1;
-                if bytes.get(i + 1) == Some(&b'^') {
-                    class_start = i + 2;
-                }
-            }
             b'(' => depth += 1,
             b')' => {
                 depth = depth.saturating_sub(1);
@@ -117,6 +132,7 @@ fn common_anchored_group_prefix(expanded_fails: &[String]) -> Option<&str> {
             || rest.starts_with('?')
             || rest.starts_with('{')
             || rest.starts_with('|')
+            || split_top_level_alternations(rest).len() > 1
         {
             return None;
         }
@@ -440,8 +456,7 @@ fn split_top_level_alternations(pattern: &str) -> Vec<&str> {
     let mut branches = Vec::new();
     let mut start = 0usize;
     let mut paren_depth = 0usize;
-    let mut in_class = false;
-    let mut class_start = 0usize;
+    let mut class_starts: Vec<usize> = Vec::new();
     let mut escaped = false;
 
     for (i, &b) in bytes.iter().enumerate() {
@@ -453,20 +468,10 @@ fn split_top_level_alternations(pattern: &str) -> Vec<&str> {
             escaped = true;
             continue;
         }
-        if in_class {
-            if b == b']' && i > class_start {
-                in_class = false;
-            }
+        if step_char_class(bytes, i, b, &mut class_starts) {
             continue;
         }
         match b {
-            b'[' => {
-                in_class = true;
-                class_start = i + 1;
-                if bytes.get(i + 1) == Some(&b'^') {
-                    class_start = i + 2;
-                }
-            }
             b'(' => paren_depth += 1,
             b')' => paren_depth = paren_depth.saturating_sub(1),
             b'|' if paren_depth == 0 => {
@@ -956,6 +961,38 @@ mod tests {
         assert_eq!(
             scoped.match_line("EXACT from 203.0.113.20"),
             Some("203.0.113.20".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn nested_posix_char_class_does_not_bypass_lint_or_end_anchor() {
+        let pat = r"^[[:alnum:](]+ .+ <HOST>$|unanchored <HOST>";
+        let branches = split_top_level_alternations(pat);
+        assert_eq!(branches.len(), 2);
+        assert!(has_any_end_anchor(pat));
+        let warnings = lint_fail_regex(pat);
+        assert!(
+            warnings.iter().any(|w| w.message.contains("start-of-line")),
+            "expected unanchored branch warning, got: {warnings:?}"
+        );
+
+        // common_anchored_group_prefix must not factor across top-level `|` in the suffix.
+        let m = JailMatcher::compile(
+            &[
+                r"^(?:hdr )?foo|bar <HOST>$".into(),
+                r"^(?:hdr )?baz <HOST>$".into(),
+            ],
+            &[],
+            4096,
+        )
+        .unwrap();
+        assert_eq!(
+            m.match_line("bar 198.51.100.42"),
+            Some("198.51.100.42".parse().unwrap())
+        );
+        assert_eq!(
+            m.match_line("hdr baz 198.51.100.44"),
+            Some("198.51.100.44".parse().unwrap())
         );
     }
 }
