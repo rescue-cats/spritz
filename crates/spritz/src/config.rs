@@ -436,9 +436,15 @@ fn parse_global(raw: RawGlobal, base_dir: Option<&Path>) -> Result<ParsedGlobal,
     let nft_bin = raw
         .nft_bin
         .unwrap_or_else(|| PathBuf::from(DEFAULT_NFT_BIN));
+    if nft_bin.as_os_str().is_empty() {
+        return Err("global.nft_bin cannot be empty".into());
+    }
     let journalctl_bin = raw
         .journalctl_bin
         .unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNALCTL_BIN));
+    if journalctl_bin.as_os_str().is_empty() {
+        return Err("global.journalctl_bin cannot be empty".into());
+    }
     let nft_table = raw
         .nft_table
         .unwrap_or_else(|| DEFAULT_NFT_TABLE.to_string());
@@ -601,7 +607,14 @@ fn parse_jail(
         !units.is_empty() || raw_jail.syslog_identifier.is_some() || !matches.is_empty();
 
     let source = match (raw_jail.log_path, has_journald) {
-        (Some(path), false) => LogSourceKind::File(path),
+        (Some(path), false) => {
+            if path.as_os_str().is_empty() || path.file_name().is_none() {
+                return Err(format!(
+                    "jail '{name}': log_path must be a non-empty file path"
+                ));
+            }
+            LogSourceKind::File(path)
+        }
         (None, true) => {
             for u in &units {
                 validate_unit_name(u, &name)?;

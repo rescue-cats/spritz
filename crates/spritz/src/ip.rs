@@ -133,12 +133,7 @@ impl IpKey {
 
     /// Human-readable representation (shows CIDR suffix for prefix targets).
     pub fn display_cidr(&self) -> String {
-        match *self {
-            IpKey::V4(v4) => v4.to_string(),
-            IpKey::V4Prefix24(p) => format!("{}.{}.{}.0/24", p[0], p[1], p[2]),
-            IpKey::V6Prefix(prefix) => format!("{}/64", v6_prefix_to_addr(prefix)),
-            IpKey::V6Prefix48(prefix) => format!("{}/48", v6_prefix48_to_addr(prefix)),
-        }
+        self.to_string()
     }
 
     pub fn as_ip(&self) -> IpAddr {
@@ -153,7 +148,12 @@ impl IpKey {
 
 impl fmt::Display for IpKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.display_cidr())
+        match *self {
+            IpKey::V4(v4) => write!(f, "{v4}"),
+            IpKey::V4Prefix24(p) => write!(f, "{}.{}.{}.0/24", p[0], p[1], p[2]),
+            IpKey::V6Prefix(prefix) => write!(f, "{}/64", v6_prefix_to_addr(prefix)),
+            IpKey::V6Prefix48(prefix) => write!(f, "{}/48", v6_prefix48_to_addr(prefix)),
+        }
     }
 }
 
@@ -238,22 +238,60 @@ pub fn parse_cidr_or_ip(s: &str) -> Result<IpNet, String> {
 }
 
 /// Discover all local interface IPv4 and IPv6 addresses assigned to the current host/netns
-/// by reading Linux procfs (`/proc/net/fib_trie` and `/proc/net/if_inet6`) with zero C FFI.
+/// by streaming Linux procfs (`/proc/net/fib_trie` and `/proc/net/if_inet6`) with zero C FFI.
 pub fn discover_local_interface_ips() -> Vec<IpAddr> {
+    use std::io::{BufRead, BufReader};
+
     let mut ips = Vec::new();
-    if let Ok(content) = fs::read_to_string("/proc/net/fib_trie") {
-        ips.extend(
-            parse_fib_trie_local_v4(&content)
-                .into_iter()
-                .map(IpAddr::V4),
-        );
+    if let Ok(file) = fs::File::open("/proc/net/fib_trie") {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut last_ip: Option<Ipv4Addr> = None;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(ip) = step_fib_trie_line(&line, &mut last_ip) {
+                ips.push(IpAddr::V4(ip));
+            }
+            line.clear();
+        }
     }
-    if let Ok(content) = fs::read_to_string("/proc/net/if_inet6") {
-        ips.extend(parse_if_inet6(&content).into_iter().map(IpAddr::V6));
+    if let Ok(file) = fs::File::open("/proc/net/if_inet6") {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(ip) = parse_if_inet6_line(&line) {
+                ips.push(IpAddr::V6(ip));
+            }
+            line.clear();
+        }
     }
     ips.sort();
     ips.dedup();
     ips
+}
+
+fn step_fib_trie_line(line: &str, last_ip: &mut Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("|-- ")
+        .or_else(|| trimmed.strip_prefix("+-- "))
+    {
+        let token = rest.split_whitespace().next().unwrap_or("");
+        *last_ip = Ipv4Addr::from_str(token).ok();
+        None
+    } else if trimmed == "/32 host LOCAL" {
+        *last_ip
+    } else {
+        None
+    }
+}
+
+fn parse_if_inet6_line(line: &str) -> Option<Ipv6Addr> {
+    let hex = line.split_whitespace().next()?;
+    if hex.len() == 32 {
+        u128::from_str_radix(hex, 16).ok().map(Ipv6Addr::from)
+    } else {
+        None
+    }
 }
 
 /// Parse `/32 host LOCAL` IPv4 interface addresses from `/proc/net/fib_trie`.
@@ -262,17 +300,8 @@ pub fn parse_fib_trie_local_v4(content: &str) -> Vec<Ipv4Addr> {
     let mut last_ip: Option<Ipv4Addr> = None;
 
     for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("|-- ")
-            .or_else(|| trimmed.strip_prefix("+-- "))
-        {
-            let token = rest.split_whitespace().next().unwrap_or("");
-            last_ip = Ipv4Addr::from_str(token).ok();
-        } else if trimmed == "/32 host LOCAL" {
-            if let Some(ip) = last_ip {
-                result.push(ip);
-            }
+        if let Some(ip) = step_fib_trie_line(line, &mut last_ip) {
+            result.push(ip);
         }
     }
 
@@ -285,12 +314,8 @@ pub fn parse_fib_trie_local_v4(content: &str) -> Vec<Ipv4Addr> {
 pub fn parse_if_inet6(content: &str) -> Vec<Ipv6Addr> {
     let mut result = Vec::new();
     for line in content.lines() {
-        if let Some(hex) = line.split_whitespace().next() {
-            if hex.len() == 32 {
-                if let Ok(bits) = u128::from_str_radix(hex, 16) {
-                    result.push(Ipv6Addr::from(bits));
-                }
-            }
+        if let Some(ip) = parse_if_inet6_line(line) {
+            result.push(ip);
         }
     }
     result.sort();
@@ -344,6 +369,19 @@ impl IgnoreList {
         include_defaults: bool,
         ignore_self: bool,
     ) -> Result<Self, String> {
+        let local_ips = if ignore_self {
+            discover_local_interface_ips()
+        } else {
+            Vec::new()
+        };
+        Self::from_options_with_local_ips(entries, include_defaults, &local_ips)
+    }
+
+    pub fn from_options_with_local_ips(
+        entries: &[String],
+        include_defaults: bool,
+        local_ips: &[IpAddr],
+    ) -> Result<Self, String> {
         let mut list = Self::default();
         if include_defaults {
             list.push_net(IpNet::V4(
@@ -357,10 +395,8 @@ impl IgnoreList {
                 Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
             ));
         }
-        if ignore_self {
-            for ip in discover_local_interface_ips() {
-                list.push_ip_raw(ip);
-            }
+        for &ip in local_ips {
+            list.push_ip_raw(ip);
         }
         for entry in entries {
             let net = parse_cidr_or_ip(entry)?;
@@ -391,10 +427,8 @@ impl IgnoreList {
     }
 
     fn normalize(&mut self) {
-        self.v4.sort();
-        self.v4.dedup();
-        self.v6.sort();
-        self.v6.dedup();
+        self.v4 = Ipv4Net::aggregate(&self.v4);
+        self.v6 = Ipv6Net::aggregate(&self.v6);
 
         self.v4_ranges = merge_ranges(
             self.v4

@@ -88,7 +88,7 @@ fn read_regular_file_bounded_inner(
     #[cfg(not(unix))]
     let mode = None;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    let mut limited = file.take(max_bytes as u64 + 1);
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
     limited
         .read_to_end(&mut buf)
         .map_err(|e| RegularFileError::Io(format!("failed to read '{}': {e}", path.display())))?;
@@ -123,7 +123,7 @@ pub fn read_regular_utf8_file_bounded_with_mode(
     kind: &str,
 ) -> Result<(String, Option<u32>), String> {
     let read = read_regular_file_bounded_inner(path, max_bytes).map_err(|e| match e {
-        RegularFileError::Io(msg) => format!("failed to read {kind} '{}': {msg}", path.display()),
+        RegularFileError::Io(msg) => format!("failed to read {kind}: {msg}"),
         RegularFileError::NonRegularFile(_) => {
             format!("refusing to read non-regular {kind} '{}'", path.display())
         }
@@ -294,13 +294,8 @@ pub fn is_special_v6_net(net: Ipv6Net) -> bool {
     let start = u128::from(net.network());
     let end = u128::from(net.broadcast());
     const SPECIAL_V6: &[(u128, u128)] = &[
-        // ::/64 (unspecified ::, loopback ::1, IPv4-compatible space)
+        // ::/64 (unspecified ::, loopback ::1, IPv4-compatible, and ::ffff:0:0/96 IPv4-mapped space)
         (0, 0x0000_0000_0000_0000_ffff_ffff_ffff_ffff),
-        // ::ffff:0:0/96 (IPv4-mapped IPv6)
-        (
-            0x0000_0000_0000_0000_0000_ffff_0000_0000,
-            0x0000_0000_0000_0000_0000_ffff_ffff_ffff,
-        ),
         // fe80::/10 (link-local)
         (
             0xfe80_0000_0000_0000_0000_0000_0000_0000,
@@ -350,13 +345,24 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                 }
                 return is_special_v4_addr(mapped);
             }
-            let octets = v6.octets();
-            if v6.is_unspecified() || v6.is_multicast() {
+            // AWS EC2 IPv6 IMDS endpoint (`fd00:ec2::254`)
+            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
                 return true;
             }
-            if v6.is_loopback() {
-                return !allow_loopback;
+            let segs = v6.segments();
+            // RFC 6052 Well-Known NAT64 (`64:ff9b::/96`) and RFC 2765 SIIT (`::ffff:0:0:0/96`)
+            if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                let embedded = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                return is_special_v4_addr(embedded);
             }
+            // Unspecified (`::`), loopback (`::1`), and deprecated IPv4-compatible (`::/96`)
+            if segs[0..6] == [0; 6] {
+                return !(allow_loopback && v6.is_loopback());
+            }
+            if v6.is_multicast() {
+                return true;
+            }
+            let octets = v6.octets();
             octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
         }
     }
@@ -387,5 +393,37 @@ mod tests {
         assert!(parse_duration_nonzero("", "t").is_err());
         assert!(parse_duration_nonzero("10", "t").is_err());
         assert!(parse_duration_nonzero("10z", "t").is_err());
+    }
+
+    #[test]
+    fn ssrf_filter_blocks_ipv6_imds_nat64_siit_and_v4_compat() {
+        for addr in [
+            "fd00:ec2::254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::169.254.169.254",
+            "::127.0.0.1",
+            "::1",
+            "::",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(
+                is_blocked_ssrf_ip(ip, false),
+                "expected {addr} to be blocked as SSRF"
+            );
+        }
+        // General ULA (non-IMDS) and public IPv6 remain allowed
+        assert!(!is_blocked_ssrf_ip("fd00::1".parse().unwrap(), false));
+        assert!(!is_blocked_ssrf_ip(
+            "64:ff9b::198.51.100.1".parse().unwrap(),
+            false
+        ));
+        // Loopback allowed only when allow_loopback = true
+        assert!(!is_blocked_ssrf_ip("::1".parse().unwrap(), true));
+        assert!(is_blocked_ssrf_ip(
+            "::169.254.169.254".parse().unwrap(),
+            true
+        ));
     }
 }

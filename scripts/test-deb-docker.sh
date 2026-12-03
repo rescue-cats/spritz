@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export DOCKER_BUILDKIT=1
 
 # End-to-end Docker test for Debian .deb packaging and GPG-signed APT repository installation:
 # 1. Builds static musl release binary via Docker
@@ -72,7 +73,9 @@ docker run --rm \
     grep -Fq "./etc/spritz/spritz.toml" <<< "${DEB_FILES}"
     grep -Fq "./etc/spritz/jails.d/" <<< "${DEB_FILES}"
     grep -Fq "./usr/share/spritz/jails/sshd.toml" <<< "${DEB_FILES}"
-    grep -Fq "./lib/systemd/system/spritz.service" <<< "${DEB_FILES}"
+    grep -Fq "./usr/lib/systemd/system/spritz.service" <<< "${DEB_FILES}"
+    dpkg-deb -I "${DEB_FILE}" md5sums | grep -Fq "usr/bin/spritz"
+    grep -aFq "data.tar.xz" "${DEB_FILE}"
 
     CLOUD_DEB="/tmp/debs/spritz-cloud_${DEB_VER}_${DEB_ARCH}.deb"
     CLOUD_INFO="$(dpkg-deb -I "${CLOUD_DEB}")"
@@ -80,8 +83,10 @@ docker run --rm \
     grep -Fq "Package: spritz-cloud" <<< "${CLOUD_INFO}"
     grep -Fq "./usr/bin/spritz-cloud" <<< "${CLOUD_FILES}"
     grep -Fq "./etc/spritz/cloud.toml" <<< "${CLOUD_FILES}"
-    grep -Fq "./lib/systemd/system/spritz-cloud.service" <<< "${CLOUD_FILES}"
-    grep -Fq "./lib/systemd/system/spritz.service.d/10-spritz-cloud.conf" <<< "${CLOUD_FILES}"
+    grep -Fq "./usr/lib/systemd/system/spritz-cloud.service" <<< "${CLOUD_FILES}"
+    grep -Fq "./usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf" <<< "${CLOUD_FILES}"
+    dpkg-deb -I "${CLOUD_DEB}" md5sums | grep -Fq "usr/bin/spritz-cloud"
+    grep -aFq "data.tar.xz" "${CLOUD_DEB}"
 
     # Generate ephemeral GPG signing key and build a signed APT repo
     export GNUPGHOME="$(mktemp -d)"
@@ -107,17 +112,17 @@ docker run --rm \
     /usr/bin/spritz --version | grep -Fq "spritz ${CARGO_VER}"
     /usr/bin/spritz-cloud --version | grep -Fq "spritz-cloud ${CARGO_VER}"
     test -x /usr/sbin/nft
-    grep -Fq "ExecStart=/usr/bin/spritz run -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
-    grep -Fq "ExecReload=/usr/bin/spritz check -c /etc/spritz/spritz.toml" /lib/systemd/system/spritz.service
-    ! grep -Fq "/usr/local/bin/spritz" /lib/systemd/system/spritz.service
-    grep -Fq "ExecStart=/usr/bin/spritz-cloud run -c /etc/spritz/cloud.toml" /lib/systemd/system/spritz-cloud.service
-    grep -Fq "SupplementaryGroups=spritz" /lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
-    grep -Fq "ReadWritePaths=-/run/spritz" /lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
+    grep -Fq "ExecStart=/usr/bin/spritz run -c /etc/spritz/spritz.toml" /usr/lib/systemd/system/spritz.service
+    grep -Fq "ExecReload=/usr/bin/spritz check -c /etc/spritz/spritz.toml" /usr/lib/systemd/system/spritz.service
+    ! grep -Fq "/usr/local/bin/spritz" /usr/lib/systemd/system/spritz.service
+    grep -Fq "ExecStart=/usr/bin/spritz-cloud run -c /etc/spritz/cloud.toml" /usr/lib/systemd/system/spritz-cloud.service
+    grep -Fq "SupplementaryGroups=spritz" /usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
+    grep -Fq "ReadWritePaths=-/run/spritz" /usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
     test -d /etc/spritz/jails.d
     test -f /usr/share/spritz/jails/sshd.toml
     test -d /var/lib/spritz/feeds
-    test "$(stat -c %a /etc/spritz/cloud.toml)" = "600"
-    test "$(stat -c %U:%G /etc/spritz/cloud.toml)" = "spritz-cloud:root"
+    test "$(stat -c %a /etc/spritz/cloud.toml)" = "640"
+    test "$(stat -c %U:%G /etc/spritz/cloud.toml)" = "root:spritz-cloud"
     test "$(stat -c %a /var/lib/spritz/feeds)" = "750"
     test "$(stat -c %U:%G /var/lib/spritz/feeds)" = "spritz-cloud:spritz"
     /usr/bin/spritz check -c /etc/spritz/spritz.toml --include-disabled --strict >/dev/null
@@ -152,9 +157,9 @@ docker run --rm \
     apt-get purge -y -qq spritz-cloud spritz >/dev/null
     test ! -e /usr/bin/spritz
     test ! -e /usr/bin/spritz-cloud
-    test ! -e /lib/systemd/system/spritz.service
-    test ! -e /lib/systemd/system/spritz-cloud.service
-    test ! -e /lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
+    test ! -e /usr/lib/systemd/system/spritz.service
+    test ! -e /usr/lib/systemd/system/spritz-cloud.service
+    test ! -e /usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf
     test ! -e /etc/spritz/spritz.toml
     test ! -e /etc/spritz/cloud.toml
     test ! -d /etc/spritz

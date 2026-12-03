@@ -1,8 +1,31 @@
+# VCS and CI
 .git/
 .github/
+
+# Build outputs
 target/
 dist/
-benchmarks/__pycache__/
+
+# Secrets and local keys
+.env
+.env.*
+*.pem
+*.key
+*.seed
+*.sig
+
+# Non-build repository files
+assets/
+benchmarks/
+contrib/
+deploy/
+docs/
+packaging/
+scripts/
+*.md
+!README.md
+
+# Editor and OS artifacts
 **/__pycache__/
 *.pyc
 *.pyo

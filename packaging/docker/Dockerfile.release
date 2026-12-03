@@ -18,17 +18,27 @@ LABEL org.opencontainers.image.title="spritz" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${SPRITZ_VERSION}"
 
-RUN apk add --no-cache nftables
+RUN --mount=type=cache,target=/var/cache/apk \
+    apk add --cache-dir /var/cache/apk nftables \
+    && addgroup -S -g 10001 spritz \
+    && install -d -m 0755 /etc/spritz/jails.d /var/lib/spritz /run \
+    && install -d -m 0750 -o 10001 -g 10001 /var/lib/spritz/feeds /run/spritz
 
-COPY binaries/${TARGETARCH}/spritz /usr/local/bin/spritz
-COPY spritz.toml.example /etc/spritz/spritz.toml.example
-COPY jails/ /usr/share/spritz/jails/
-RUN chmod 0755 /usr/local/bin/spritz
+COPY --chmod=0755 binaries/${TARGETARCH}/spritz /usr/local/bin/spritz
+COPY --chmod=0644 spritz.toml.example /etc/spritz/spritz.toml.example
+COPY --chmod=0644 jails/ /usr/share/spritz/jails/
 
 ENTRYPOINT ["/usr/local/bin/spritz"]
 CMD ["run", "-c", "/etc/spritz/spritz.toml"]
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS spritz-cloud
+# Native-arch prep stage for the zero-capability scratch spritz-cloud rootfs (no QEMU emulation needed)
+FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS cloud-rootfs
+RUN install -d -m 0755 /cloud-rootfs/etc /cloud-rootfs/etc/spritz /cloud-rootfs/var/lib/spritz /cloud-rootfs/run \
+    && install -d -m 0750 -o 10001 -g 10001 /cloud-rootfs/var/lib/spritz/feeds /cloud-rootfs/run/spritz \
+    && printf 'spritz-cloud:x:10001:10001:spritz-cloud:/nonexistent:/sbin/nologin\n' > /cloud-rootfs/etc/passwd \
+    && printf 'spritz:x:10001:\n' > /cloud-rootfs/etc/group
+
+FROM scratch AS spritz-cloud
 ARG TARGETARCH
 ARG SPRITZ_VERSION=""
 
@@ -39,15 +49,10 @@ LABEL org.opencontainers.image.title="spritz-cloud" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${SPRITZ_VERSION}"
 
-RUN apk add --no-cache ca-certificates \
-    && addgroup -S -g 10001 spritz \
-    && adduser -S -u 10001 -G spritz -H -s /sbin/nologin spritz-cloud \
-    && install -d -m 0750 -o spritz-cloud -g spritz /var/lib/spritz/feeds /run/spritz
+COPY --from=cloud-rootfs /cloud-rootfs/ /
+COPY --chmod=0755 binaries/${TARGETARCH}/spritz-cloud /usr/local/bin/spritz-cloud
+COPY --chmod=0644 cloud.toml.example /etc/spritz/cloud.toml.example
 
-COPY binaries/${TARGETARCH}/spritz-cloud /usr/local/bin/spritz-cloud
-COPY cloud.toml.example /etc/spritz/cloud.toml.example
-RUN chmod 0755 /usr/local/bin/spritz-cloud
-
-USER spritz-cloud:spritz
+USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/spritz-cloud"]
 CMD ["run", "-c", "/etc/spritz/cloud.toml"]

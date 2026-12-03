@@ -2,9 +2,11 @@
 set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
-    if [ -d /run/systemd/system ]; then
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl stop spritz-cloud.service >/dev/null 2>&1 || true
-        systemctl disable spritz-cloud.service >/dev/null 2>&1 || true
+        if [ "$1" = "remove" ]; then
+            systemctl disable spritz-cloud.service >/dev/null 2>&1 || true
+        fi
     fi
 fi
 

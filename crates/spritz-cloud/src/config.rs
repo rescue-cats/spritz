@@ -10,11 +10,8 @@ use spritz_proto::feed::{
     DEFAULT_MAX_FEED_ENTRIES, DEFAULT_MIN_V4_PREFIX, DEFAULT_MIN_V6_PREFIX, HARD_MIN_V4_PREFIX,
     HARD_MIN_V6_PREFIX,
 };
-use spritz_proto::ipc::{validate_node_id, MAX_SIGNAL_BATCH_EVENTS};
-use spritz_proto::util::{
-    parse_duration_nonzero, read_regular_utf8_file_bounded,
-    read_regular_utf8_file_bounded_with_mode,
-};
+use spritz_proto::ipc::{validate_node_id, IpcEvent, MAX_SIGNAL_BATCH_EVENTS};
+use spritz_proto::util::{parse_duration_nonzero, read_regular_utf8_file_bounded_with_mode};
 
 pub const DEFAULT_CLOUD_CONFIG_PATH: &str = "/etc/spritz/cloud.toml";
 pub const DEFAULT_FEEDS_DIR: &str = "/var/lib/spritz/feeds";
@@ -71,7 +68,7 @@ pub enum WebhookEventKind {
     Status,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCloudConfig {
     #[serde(default)]
@@ -83,7 +80,7 @@ struct RawCloudConfig {
     upstream: Option<RawUpstream>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawUpstream {
     #[serde(default = "default_true")]
@@ -103,7 +100,7 @@ struct RawUpstream {
     max_batch_size: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWebhook {
     #[serde(default = "default_true")]
@@ -134,7 +131,7 @@ struct RawGlobal {
     metrics_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFeedSource {
     #[serde(default = "default_true")]
@@ -280,9 +277,10 @@ pub struct WebhookTestContext {
 
 impl CloudConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let raw = read_regular_utf8_file_bounded(path, MAX_CLOUD_CONFIG_BYTES, "cloud config")?;
+        let (raw, mode) =
+            read_regular_utf8_file_bounded_with_mode(path, MAX_CLOUD_CONFIG_BYTES, "cloud config")?;
         let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-        Self::parse_toml_inner(&raw, base_dir)
+        Self::parse_toml_inner(&raw, base_dir, Some((path, mode)))
     }
 
     /// Load a single `[webhooks.<name>]` definition for `spritz-cloud test-webhook`, allowing
@@ -292,45 +290,41 @@ impl CloudConfig {
         path: &Path,
         webhook_name: &str,
     ) -> Result<WebhookTestContext, String> {
-        let raw = read_regular_utf8_file_bounded(path, MAX_CLOUD_CONFIG_BYTES, "cloud config")?;
+        let (raw, mode) =
+            read_regular_utf8_file_bounded_with_mode(path, MAX_CLOUD_CONFIG_BYTES, "cloud config")?;
         let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-        Self::parse_webhook_for_test_inner(&raw, base_dir, webhook_name)
+        Self::parse_webhook_for_test_inner(&raw, base_dir, webhook_name, Some((path, mode)))
     }
 
     #[cfg(test)]
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
-        Self::parse_toml_inner(input, None)
+        Self::parse_toml_inner(input, None, None)
     }
 
     fn parse_webhook_for_test_inner(
         input: &str,
         base_dir: Option<&Path>,
         webhook_name: &str,
+        file_meta: Option<(&Path, Option<u32>)>,
     ) -> Result<WebhookTestContext, String> {
-        let parsed: RawCloudConfig =
+        let mut parsed: RawCloudConfig =
             toml::from_str(input).map_err(|e| format!("failed to parse cloud TOML config: {e}"))?;
         let ca_cert = resolve_optional_path(parsed.global.ca_cert, base_dir, "global.ca_cert")?;
         let request_timeout = match parsed.global.request_timeout.as_deref() {
             Some(s) => parse_duration_nonzero(s, "global.request_timeout")?,
             None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
         };
-        let Some(raw) =
-            parsed.webhooks.into_iter().find_map(
-                |(k, v)| {
-                    if k == webhook_name {
-                        Some(v)
-                    } else {
-                        None
-                    }
-                },
-            )
-        else {
+        let Some(raw) = parsed.webhooks.remove(webhook_name) else {
             return Err(format!(
                 "webhook '{webhook_name}' not found in [webhooks.*]"
             ));
         };
         let mut warnings = Vec::new();
+        let has_inline_token = raw.bearer_token.is_some();
         let webhook = parse_webhook_entry(webhook_name.to_string(), raw, base_dir, &mut warnings)?;
+        if has_inline_token {
+            warn_world_readable_config(file_meta, &mut warnings);
+        }
         Ok(WebhookTestContext {
             request_timeout,
             ca_cert,
@@ -339,7 +333,11 @@ impl CloudConfig {
         })
     }
 
-    fn parse_toml_inner(input: &str, base_dir: Option<&Path>) -> Result<Self, String> {
+    fn parse_toml_inner(
+        input: &str,
+        base_dir: Option<&Path>,
+        file_meta: Option<(&Path, Option<u32>)>,
+    ) -> Result<Self, String> {
         let parsed: RawCloudConfig =
             toml::from_str(input).map_err(|e| format!("failed to parse cloud TOML config: {e}"))?;
 
@@ -362,44 +360,33 @@ impl CloudConfig {
             None => Duration::from_secs(DEFAULT_SYNC_INTERVAL_SECS),
         };
         let log_format = parsed.global.log_format.unwrap_or_default();
-        let signal_socket = match parsed.global.signal_socket {
-            Some(p) => {
-                if p.as_os_str().is_empty() {
-                    return Err("global.signal_socket cannot be empty".into());
-                }
-                Some(p)
-            }
-            None => None,
-        };
-        let state_path = match parsed.global.state_path {
-            Some(p) => {
-                if p.as_os_str().is_empty() {
-                    return Err("global.state_path cannot be empty".into());
-                }
-                Some(p)
-            }
-            None => None,
-        };
-        let metrics_path = match parsed.global.metrics_path {
-            Some(p) => {
-                if p.as_os_str().is_empty() {
-                    return Err("global.metrics_path cannot be empty".into());
-                }
-                Some(p)
-            }
-            None => None,
-        };
+        let signal_socket =
+            validate_optional_nonempty_path(parsed.global.signal_socket, "global.signal_socket")?;
+        let state_path =
+            validate_optional_nonempty_path(parsed.global.state_path, "global.state_path")?;
+        let metrics_path =
+            validate_optional_nonempty_path(parsed.global.metrics_path, "global.metrics_path")?;
 
         let mut warnings = Vec::new();
+        let mut has_inline_token = false;
         let mut feeds = Vec::new();
+        let mut claimed_paths: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         for (name, raw) in parsed.feeds {
             if !raw.enabled {
                 continue;
             }
             validate_feed_id(&name).map_err(|e| format!("invalid feed name '{name}': {e}"))?;
-            validate_https_url(&raw.url, &format!("feeds.{name}.url"))?;
-            if let Some(ref sig_url) = raw.signature_url {
-                validate_https_url(sig_url, &format!("feeds.{name}.signature_url"))?;
+            let url = validate_https_url(&raw.url, &format!("feeds.{name}.url"))?;
+            let signature_url = match raw.signature_url {
+                Some(ref sig_url) => Some(validate_https_url(
+                    sig_url,
+                    &format!("feeds.{name}.signature_url"),
+                )?),
+                None => None,
+            };
+            if raw.bearer_token.is_some() {
+                has_inline_token = true;
             }
             let bearer_token = resolve_bearer_token(
                 raw.bearer_token,
@@ -421,7 +408,7 @@ impl CloudConfig {
                     .map(|k| k.trim().to_ascii_lowercase())
                     .collect()
             };
-            if !raw_keys.is_empty() && raw.signature_url.is_none() {
+            if !raw_keys.is_empty() && signature_url.is_none() {
                 return Err(format!(
                     "feeds.{name}: 'public_key'/'public_keys' requires 'signature_url'"
                 ));
@@ -446,6 +433,23 @@ impl CloudConfig {
                 None => format!("{name}.list"),
             };
 
+            let output_path = output_dir.join(&filename);
+            if !claimed_paths.insert(output_path.clone()) {
+                return Err(format!(
+                    "feeds.{name}: output path '{}' collides with another configured feed or signature file",
+                    output_path.display()
+                ));
+            }
+            if signature_url.is_some() {
+                let sig_path = spritz_proto::feed::signature_path_for(&output_path);
+                if !claimed_paths.insert(sig_path.clone()) {
+                    return Err(format!(
+                        "feeds.{name}: signature path '{}' collides with another configured feed file",
+                        sig_path.display()
+                    ));
+                }
+            }
+
             let min_v4_prefix = raw.min_v4_prefix.unwrap_or(DEFAULT_MIN_V4_PREFIX);
             if !(HARD_MIN_V4_PREFIX..=32).contains(&min_v4_prefix) {
                 return Err(format!(
@@ -458,21 +462,27 @@ impl CloudConfig {
                     "feeds.{name}.min_v6_prefix must be in {HARD_MIN_V6_PREFIX}..=128"
                 ));
             }
+            const HARD_MAX_FEED_ENTRIES: usize = 2_000_000;
+            const HARD_MAX_FEED_BYTES: usize = 64 * 1024 * 1024;
             let max_entries = raw.max_entries.unwrap_or(DEFAULT_MAX_FEED_ENTRIES);
-            if max_entries == 0 {
-                return Err(format!("feeds.{name}.max_entries must be >= 1"));
+            if !(1..=HARD_MAX_FEED_ENTRIES).contains(&max_entries) {
+                return Err(format!(
+                    "feeds.{name}.max_entries must be in 1..={HARD_MAX_FEED_ENTRIES}"
+                ));
             }
             let max_file_bytes = raw.max_file_bytes.unwrap_or(DEFAULT_MAX_FEED_BYTES);
-            if max_file_bytes < 1024 {
-                return Err(format!("feeds.{name}.max_file_bytes must be >= 1024"));
+            if !(1024..=HARD_MAX_FEED_BYTES).contains(&max_file_bytes) {
+                return Err(format!(
+                    "feeds.{name}.max_file_bytes must be in 1024..={HARD_MAX_FEED_BYTES}"
+                ));
             }
 
             feeds.push(FeedSourceConfig {
                 name,
-                url: raw.url,
-                signature_url: raw.signature_url,
+                url,
+                signature_url,
                 interval,
-                output_path: output_dir.join(filename),
+                output_path,
                 policy: FeedPolicy {
                     feed_id: Some(feed_id),
                     min_v4_prefix,
@@ -491,6 +501,9 @@ impl CloudConfig {
             if !raw.enabled {
                 continue;
             }
+            if raw.bearer_token.is_some() {
+                has_inline_token = true;
+            }
             webhooks.push(parse_webhook_entry(name, raw, base_dir, &mut warnings)?);
         }
 
@@ -503,9 +516,12 @@ impl CloudConfig {
 
         let upstream = match parsed.upstream {
             Some(raw) if raw.enabled => {
-                validate_https_url(&raw.url, "upstream.url")?;
+                let url = validate_https_url(&raw.url, "upstream.url")?;
                 if let Some(ref node_id) = raw.node_id {
                     validate_node_id(node_id).map_err(|e| format!("upstream.node_id: {e}"))?;
+                }
+                if raw.bearer_token.is_some() {
+                    has_inline_token = true;
                 }
                 let bearer_token = resolve_bearer_token(
                     raw.bearer_token,
@@ -540,7 +556,7 @@ impl CloudConfig {
                     );
                 }
                 Some(UpstreamConfig {
-                    url: raw.url,
+                    url,
                     node_id: raw.node_id,
                     bearer_token,
                     compress: raw.compress,
@@ -553,6 +569,10 @@ impl CloudConfig {
             }
             _ => None,
         };
+
+        if has_inline_token {
+            warn_world_readable_config(file_meta, &mut warnings);
+        }
 
         Ok(CloudConfig {
             output_dir,
@@ -594,10 +614,58 @@ fn resolve_optional_path(
     }
 }
 
+pub fn matches_event_filter(
+    event: &IpcEvent,
+    events: &[WebhookEventKind],
+    jails: &[String],
+    min_strike: u32,
+) -> bool {
+    match event {
+        IpcEvent::Ban { jail, strike, .. } => {
+            if !events.contains(&WebhookEventKind::Ban) {
+                return false;
+            }
+            if *strike < min_strike {
+                return false;
+            }
+            if !jails.is_empty() && !jails.iter().any(|j| j == jail) {
+                return false;
+            }
+            true
+        }
+        IpcEvent::StatusSnapshot { .. } => events.contains(&WebhookEventKind::Status),
+    }
+}
+
+fn validate_optional_nonempty_path(
+    path: Option<PathBuf>,
+    field: &str,
+) -> Result<Option<PathBuf>, String> {
+    match path {
+        Some(p) if p.as_os_str().is_empty() => Err(format!("{field} cannot be empty")),
+        other => Ok(other),
+    }
+}
+
+fn warn_world_readable_config(file_meta: Option<(&Path, Option<u32>)>, warnings: &mut Vec<String>) {
+    if let Some((path, Some(mode))) = file_meta {
+        if mode & 0o004 != 0 {
+            warnings.push(format!(
+                "cloud config '{}' contains inline bearer_token and is world-readable (mode {:04o}); restrict permissions with chmod 0600 or 0640",
+                path.display(),
+                mode
+            ));
+        }
+    }
+}
+
 fn validate_bearer_token_value(token: &str, field: &str) -> Result<(), String> {
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+    if token.is_empty()
+        || token.len() > MAX_TOKEN_FILE_BYTES
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
         return Err(format!(
-            "{field} must be non-empty printable ASCII without whitespace or control characters"
+            "{field} must be 1..={MAX_TOKEN_FILE_BYTES} bytes of printable ASCII without whitespace or control characters"
         ));
     }
     Ok(())
@@ -648,7 +716,7 @@ fn parse_webhook_entry(
     warnings: &mut Vec<String>,
 ) -> Result<WebhookConfig, String> {
     validate_feed_id(&name).map_err(|e| format!("invalid webhook name '{name}': {e}"))?;
-    validate_https_url(&raw.url, &format!("webhooks.{name}.url"))?;
+    let url = validate_https_url(&raw.url, &format!("webhooks.{name}.url"))?;
     let bearer_token = resolve_bearer_token(
         raw.bearer_token,
         raw.bearer_token_file,
@@ -673,7 +741,7 @@ fn parse_webhook_entry(
     }
     Ok(WebhookConfig {
         name,
-        url: raw.url,
+        url,
         format: raw.format,
         events,
         jails: raw.jails,
@@ -699,13 +767,18 @@ fn validate_filename(s: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_https_url(url: &str, field: &str) -> Result<(), String> {
+fn validate_https_url(url: &str, field: &str) -> Result<String, String> {
     let trimmed = url.trim();
-    if trimmed.starts_with("https://")
-        && trimmed.len() > "https://".len()
-        && !trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    {
-        return Ok(());
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(format!(
+            "{field} must be a valid https:// URL (plain http:// is never allowed)"
+        ));
+    }
+    let parsed: ureq::http::Uri = trimmed.parse().map_err(|_| {
+        format!("{field} must be a valid https:// URL (plain http:// is never allowed)")
+    })?;
+    if parsed.scheme_str() == Some("https") && parsed.host().is_some_and(|h| !h.is_empty()) {
+        return Ok(trimmed.to_string());
     }
     Err(format!(
         "{field} must be a valid https:// URL (plain http:// is never allowed)"

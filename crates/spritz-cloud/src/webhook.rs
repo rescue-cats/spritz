@@ -1,34 +1,45 @@
 use std::collections::VecDeque;
+use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 use spritz_proto::ipc::IpcEvent;
 use ureq::Agent;
 
-use crate::config::{LogFormat, WebhookConfig, WebhookEventKind, WebhookFormat};
+use crate::config::{matches_event_filter, LogFormat, WebhookConfig, WebhookFormat};
 use crate::emit_log;
 use crate::metrics::CloudTelemetry;
 use crate::sync::redact_url_for_log;
 
 const WEBHOOK_QUEUE_CAP: usize = 256;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_DRAIN_RESPONSE_BYTES: u64 = 4096;
 
 enum WebhookCommand {
     Event(IpcEvent),
-    Reload {
-        agent: Agent,
-        webhooks: Vec<WebhookConfig>,
-        log_format: LogFormat,
-    },
+    Wake,
+}
+
+struct WebhookReload {
+    agent: Agent,
+    webhooks: Vec<WebhookConfig>,
+    log_format: LogFormat,
 }
 
 /// Asynchronous, bounded, rate-limited HTTPS webhook dispatcher running inside zero-capability
 /// `spritz-cloud`. Never blocks the IPC listener thread under ban bursts.
 pub struct WebhookDispatcherHandle {
     tx: Option<SyncSender<WebhookCommand>>,
+    reload_slot: Arc<Mutex<Option<WebhookReload>>>,
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -38,38 +49,64 @@ impl WebhookDispatcherHandle {
         webhooks: Vec<WebhookConfig>,
         log_format: LogFormat,
         telemetry: Arc<CloudTelemetry>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<WebhookCommand>(WEBHOOK_QUEUE_CAP);
+        let reload_slot: Arc<Mutex<Option<WebhookReload>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(!webhooks.is_empty()));
+        let reload_thread = Arc::clone(&reload_slot);
+        let stop_thread = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("webhook-dispatch".to_string())
             .spawn(move || {
-                run_dispatcher(rx, agent, webhooks, log_format, telemetry);
+                run_dispatcher(
+                    rx,
+                    reload_thread,
+                    stop_thread,
+                    agent,
+                    webhooks,
+                    log_format,
+                    telemetry,
+                );
             })
-            .expect("failed to spawn webhook dispatcher thread");
-        Self {
+            .map_err(|e| format!("failed to spawn webhook dispatcher thread: {e}"))?;
+        Ok(Self {
             tx: Some(tx),
+            reload_slot,
+            stop,
+            active,
             handle: Some(handle),
-        }
+        })
     }
 
     /// Clone a non-blocking sender for the IPC listener thread.
     pub fn event_sender(&self) -> Option<WebhookEventSender> {
-        self.tx
-            .as_ref()
-            .map(|tx| WebhookEventSender { tx: tx.clone() })
+        self.tx.as_ref().map(|tx| WebhookEventSender {
+            tx: tx.clone(),
+            active: Arc::clone(&self.active),
+        })
     }
 
+    /// Non-blocking reload: swaps config via an out-of-band slot so SIGHUP never stalls behind
+    /// a full event queue against a slow/unreachable webhook endpoint.
     pub fn reload(&self, agent: Agent, webhooks: Vec<WebhookConfig>, log_format: LogFormat) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.send(WebhookCommand::Reload {
+        self.active.store(!webhooks.is_empty(), Ordering::Release);
+        {
+            let mut slot = self.reload_slot.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(WebhookReload {
                 agent,
                 webhooks,
                 log_format,
             });
         }
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(WebhookCommand::Wake);
+        }
     }
 
     pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.active.store(false, Ordering::Release);
         drop(self.tx.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -80,9 +117,15 @@ impl WebhookDispatcherHandle {
 #[derive(Clone)]
 pub struct WebhookEventSender {
     tx: SyncSender<WebhookCommand>,
+    active: Arc<AtomicBool>,
 }
 
 impl WebhookEventSender {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
     /// Non-blocking enqueue; drops excess events under extreme bursts so IPC never stalls.
     pub fn try_send(&self, event: IpcEvent) -> bool {
         self.tx.try_send(WebhookCommand::Event(event)).is_ok()
@@ -121,8 +164,42 @@ impl WebhookSlot {
     }
 }
 
+fn apply_pending_webhook_reload(
+    reload_slot: &Mutex<Option<WebhookReload>>,
+    agent: &mut Agent,
+    slots: &mut Vec<WebhookSlot>,
+    log_format: &mut LogFormat,
+) {
+    let pending = reload_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(r) = pending {
+        *agent = r.agent;
+        *log_format = r.log_format;
+        let old_slots = std::mem::take(slots);
+        *slots = r
+            .webhooks
+            .into_iter()
+            .map(|cfg| {
+                if let Some(prev) = old_slots
+                    .iter()
+                    .find(|s| s.cfg.name == cfg.name && s.cfg.url == cfg.url)
+                {
+                    WebhookSlot {
+                        cfg,
+                        recent_sends: prev.recent_sends.clone(),
+                        dropped_rate_limit: prev.dropped_rate_limit,
+                    }
+                } else {
+                    WebhookSlot::new(cfg)
+                }
+            })
+            .collect();
+    }
+}
+
 fn run_dispatcher(
     rx: Receiver<WebhookCommand>,
+    reload_slot: Arc<Mutex<Option<WebhookReload>>>,
+    stop: Arc<AtomicBool>,
     mut agent: Agent,
     initial_webhooks: Vec<WebhookConfig>,
     mut log_format: LogFormat,
@@ -131,73 +208,63 @@ fn run_dispatcher(
     let mut slots: Vec<WebhookSlot> = initial_webhooks.into_iter().map(WebhookSlot::new).collect();
 
     while let Ok(cmd) = rx.recv() {
-        match cmd {
-            WebhookCommand::Reload {
-                agent: new_agent,
-                webhooks,
-                log_format: new_fmt,
-            } => {
-                agent = new_agent;
-                slots = webhooks.into_iter().map(WebhookSlot::new).collect();
-                log_format = new_fmt;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        apply_pending_webhook_reload(&reload_slot, &mut agent, &mut slots, &mut log_format);
+        let WebhookCommand::Event(event) = cmd else {
+            continue;
+        };
+        if slots.is_empty() {
+            continue;
+        }
+        for slot in &mut slots {
+            if stop.load(Ordering::Acquire) {
+                return;
             }
-            WebhookCommand::Event(event) => {
-                if slots.is_empty() {
-                    continue;
+            if !matches_webhook_filter(&event, &slot.cfg) {
+                continue;
+            }
+            if !slot.allow_send(Instant::now()) {
+                telemetry.record_webhook_rate_limited(&slot.cfg.name);
+                if slot.dropped_rate_limit == 1 || slot.dropped_rate_limit.is_multiple_of(50) {
+                    let name = slot.cfg.name.as_str();
+                    let cap = slot.cfg.max_per_minute;
+                    let dropped = slot.dropped_rate_limit;
+                    emit_log(
+                        log_format,
+                        "warn",
+                        "webhook_rate_limited",
+                        || {
+                            format!(
+                                "[spritz-cloud] warn: webhook '{name}' rate-limited ({cap}/min; suppressed={dropped})"
+                            )
+                        },
+                        || {
+                            json!({
+                                "webhook": name,
+                                "max_per_minute": cap,
+                                "suppressed": dropped,
+                            })
+                        },
+                    );
                 }
-                let now = Instant::now();
-                for slot in &mut slots {
-                    if !matches_webhook_filter(&event, &slot.cfg) {
-                        continue;
-                    }
-                    if !slot.allow_send(now) {
-                        telemetry.record_webhook_rate_limited(&slot.cfg.name);
-                        if slot.dropped_rate_limit == 1
-                            || slot.dropped_rate_limit.is_multiple_of(50)
-                        {
-                            let name = slot.cfg.name.clone();
-                            let cap = slot.cfg.max_per_minute;
-                            let dropped = slot.dropped_rate_limit;
-                            emit_log(
-                                log_format,
-                                "warn",
-                                "webhook_rate_limited",
-                                || {
-                                    format!(
-                                        "[spritz-cloud] warn: webhook '{name}' rate-limited ({cap}/min; suppressed={dropped})"
-                                    )
-                                },
-                                || {
-                                    json!({
-                                        "webhook": name,
-                                        "max_per_minute": cap,
-                                        "suppressed": dropped,
-                                    })
-                                },
-                            );
-                        }
-                        continue;
-                    }
-                    match send_webhook(&agent, &slot.cfg, &event) {
-                        Ok(()) => {
-                            telemetry.record_webhook_ok(&slot.cfg.name);
-                        }
-                        Err(e) => {
-                            telemetry.record_webhook_error(&slot.cfg.name, &e);
-                            let name = slot.cfg.name.clone();
-                            emit_log(
-                                log_format,
-                                "error",
-                                "webhook_error",
-                                || {
-                                    format!(
-                                        "[spritz-cloud] ERROR webhook '{name}' delivery failed: {e}"
-                                    )
-                                },
-                                || json!({ "webhook": name, "error": e }),
-                            );
-                        }
-                    }
+                continue;
+            }
+            match send_webhook(&agent, &slot.cfg, &event) {
+                Ok(()) => {
+                    telemetry.record_webhook_ok(&slot.cfg.name);
+                }
+                Err(e) => {
+                    telemetry.record_webhook_error(&slot.cfg.name, &e);
+                    let name = slot.cfg.name.as_str();
+                    emit_log(
+                        log_format,
+                        "error",
+                        "webhook_error",
+                        || format!("[spritz-cloud] ERROR webhook '{name}' delivery failed: {e}"),
+                        || json!({ "webhook": name, "error": e }),
+                    );
                 }
             }
         }
@@ -205,23 +272,10 @@ fn run_dispatcher(
 }
 
 pub fn matches_webhook_filter(event: &IpcEvent, cfg: &WebhookConfig) -> bool {
-    match event {
-        IpcEvent::Ban { jail, strike, .. } => {
-            if !cfg.events.contains(&WebhookEventKind::Ban) {
-                return false;
-            }
-            if *strike < cfg.min_strike {
-                return false;
-            }
-            if !cfg.jails.is_empty() && !cfg.jails.iter().any(|j| j == jail) {
-                return false;
-            }
-            true
-        }
-        IpcEvent::StatusSnapshot { .. } => cfg.events.contains(&WebhookEventKind::Status),
-    }
+    matches_event_filter(event, &cfg.events, &cfg.jails, cfg.min_strike)
 }
 
+#[cfg(test)]
 pub fn format_webhook_payload(event: &IpcEvent, format: WebhookFormat) -> Value {
     match format {
         WebhookFormat::Json => serde_json::to_value(event).unwrap_or_else(|_| json!({})),
@@ -328,9 +382,25 @@ pub fn send_webhook(agent: &Agent, cfg: &WebhookConfig, event: &IpcEvent) -> Res
             (body, req)
         }
         WebhookFormat::Json | WebhookFormat::Slack | WebhookFormat::Discord => {
-            let payload = format_webhook_payload(event, cfg.format);
-            let body = serde_json::to_vec(&payload)
-                .map_err(|e| format!("failed to serialize webhook payload: {e}"))?;
+            #[derive(Serialize)]
+            struct SlackPayload {
+                text: String,
+            }
+            #[derive(Serialize)]
+            struct DiscordPayload {
+                content: String,
+            }
+            let body = match cfg.format {
+                WebhookFormat::Json => serde_json::to_vec(event),
+                WebhookFormat::Slack => serde_json::to_vec(&SlackPayload {
+                    text: format_human_summary(event),
+                }),
+                WebhookFormat::Discord => serde_json::to_vec(&DiscordPayload {
+                    content: format_human_summary(event),
+                }),
+                WebhookFormat::Ntfy => unreachable!(),
+            }
+            .map_err(|e| format!("failed to serialize webhook payload: {e}"))?;
             let req = agent
                 .post(&cfg.url)
                 .header("Content-Type", "application/json");
@@ -342,10 +412,21 @@ pub fn send_webhook(agent: &Agent, cfg: &WebhookConfig, event: &IpcEvent) -> Res
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
 
-    let resp = req
-        .send(&body[..])
-        .map_err(|e| format!("HTTPS POST to '{redacted_url}' failed: {e}"))?;
+    let resp = req.send(&body[..]).map_err(|e| {
+        format!(
+            "HTTPS POST to '{redacted_url}' failed: {}",
+            crate::sync::format_ureq_error(&e)
+        )
+    })?;
     let status = resp.status().as_u16();
+    // Drain short response bodies to EOF so `ureq` returns the TLS connection to its keep-alive pool.
+    let _ = std::io::copy(
+        &mut resp
+            .into_body()
+            .into_reader()
+            .take(MAX_DRAIN_RESPONSE_BYTES),
+        &mut std::io::sink(),
+    );
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status} from webhook '{redacted_url}'"));
     }
@@ -355,6 +436,7 @@ pub fn send_webhook(agent: &Agent, cfg: &WebhookConfig, event: &IpcEvent) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::WebhookEventKind;
     use spritz_proto::ipc::IPC_PROTOCOL_VERSION;
 
     #[test]

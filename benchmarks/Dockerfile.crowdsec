@@ -1,11 +1,15 @@
 # syntax=docker/dockerfile:1
 # Official CrowdSec Community Edition + crowdsec-firewall-bouncer-nftables on Debian Bookworm.
 # Matches spritz's e2e and fail2ban's debian:bookworm-slim + nftables base for apples-to-apples benchmarking.
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update \
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -30,12 +34,13 @@ RUN apt-get update \
         crowdsecurity/nginx \
         crowdsecurity/postfix \
     && apt-get purge -y --auto-remove curl gnupg \
-    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
+    && rm -rf /tmp/* /var/tmp/* \
     && mkdir -p /var/log /var/run/crowdsec
 
 # Benchmark & security harness image adds python3 only to execute bench_harness.py / security_compare.py.
 FROM runtime AS bench
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends python3

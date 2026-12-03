@@ -22,17 +22,14 @@ use spritz_proto::feed::{
     HARD_MIN_V6_PREFIX,
 };
 use spritz_proto::ipc::{IpcEvent, SignalListener, IPC_PROTOCOL_VERSION};
-use spritz_proto::util::{
-    format_utc_rfc3339, parse_duration_nonzero, read_regular_file_bounded,
-    read_regular_utf8_file_bounded,
-};
+use spritz_proto::util::{format_utc_rfc3339, parse_duration_nonzero, read_regular_file_bounded};
 use ureq::Agent;
 
 use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
 use metrics::{load_status_snapshot, render_human_status, render_prometheus, CloudTelemetry};
 use sync::{
-    atomic_write_file_mode, build_agent, build_no_redirect_agent, redact_url_for_log, sync_feed,
-    FeedHttpCache, SyncOutcome,
+    atomic_write_file_mode, build_agent, build_agents, build_no_redirect_agent, redact_url_for_log,
+    sync_feed, FeedHttpCache, SyncOutcome,
 };
 use upstream::{UpstreamEventSender, UpstreamUploaderHandle};
 use webhook::{WebhookDispatcherHandle, WebhookEventSender};
@@ -183,6 +180,24 @@ fn log_format_from_u8(val: u8) -> LogFormat {
     }
 }
 
+const MAX_LOG_ERROR_CHARS: usize = 512;
+
+pub(crate) fn sanitize_log_str(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    for (count, ch) in s.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn emit_log(
     log_format: LogFormat,
     level: &str,
@@ -191,7 +206,13 @@ pub(crate) fn emit_log(
     json_fields: impl FnOnce() -> Value,
 ) {
     match log_format {
-        LogFormat::Text => eprintln!("{}", text()),
+        LogFormat::Text => {
+            let safe: String = text()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            eprintln!("{safe}");
+        }
         LogFormat::Json => {
             let mut fields = json_fields();
             if let Some(obj) = fields.as_object_mut() {
@@ -364,17 +385,19 @@ fn run_keygen(out_path: Option<&Path>, force: bool) -> Result<(), String> {
     let key_id = key_id_for_public_key_hex(&pk_hex)?;
 
     if let Some(dest) = out_path {
-        if dest.exists() && !force {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+        }
+        let payload = format!("{seed_hex}\n");
+        if force {
+            atomic_write_file_mode(dest, payload.as_bytes(), 0o600)?;
+        } else if !sync::write_new_file_mode(dest, payload.as_bytes(), 0o600)? {
             return Err(format!(
                 "secret key file '{}' already exists (pass --force to overwrite)",
                 dest.display()
             ));
         }
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
-        }
-        atomic_write_file_mode(dest, format!("{seed_hex}\n").as_bytes(), 0o600)?;
         println!("secret_key_file: {}", dest.display());
         println!("key_id:          {key_id}");
         println!("public_key:      {pk_hex}");
@@ -412,7 +435,20 @@ fn run_sign(
         ));
     }
     let validity = parse_duration_nonzero(expires_in, "expires-in")?;
-    let key_raw = read_regular_utf8_file_bounded(key_path, MAX_SECRET_KEY_FILE_BYTES, "key file")?;
+    let (key_raw, key_mode) = spritz_proto::util::read_regular_utf8_file_bounded_with_mode(
+        key_path,
+        MAX_SECRET_KEY_FILE_BYTES,
+        "key file",
+    )?;
+    if let Some(mode) = key_mode {
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "warning: secret key file '{}' has overly permissive mode {:04o}; restrict with chmod 0600",
+                key_path.display(),
+                mode
+            );
+        }
+    }
     let kp = parse_ed25519_secret_key(&key_raw)?;
 
     let (feed_bytes, _) = read_regular_file_bounded(feed_file, DEFAULT_MAX_FEED_BYTES)
@@ -565,7 +601,11 @@ fn run_sync_once(config_path: &Path, only_feed: Option<&str>) -> Result<(), Stri
             Err(e) => {
                 failures += 1;
                 telemetry.record_feed_error(&feed.name, &e, 1);
-                eprintln!("[spritz-cloud] ERROR syncing feed '{}': {e}", feed.name);
+                let safe_err = sanitize_log_str(&e, MAX_LOG_ERROR_CHARS);
+                eprintln!(
+                    "[spritz-cloud] ERROR syncing feed '{}': {safe_err}",
+                    feed.name
+                );
             }
         }
     }
@@ -618,14 +658,34 @@ impl ActiveIpcListener {
                                     telemetry.record_ipc_status(*active_bans);
                                 }
                             }
-                            if let Some(ref tx) = webhook_tx {
-                                if !tx.try_send(event.clone()) {
-                                    telemetry.record_webhook_queue_dropped();
+                            let send_webhook = webhook_tx
+                                .as_ref()
+                                .is_some_and(WebhookEventSender::is_active);
+                            let send_upstream = upstream_tx
+                                .as_ref()
+                                .is_some_and(UpstreamEventSender::is_active);
+                            if send_webhook && send_upstream {
+                                if let Some(ref tx) = webhook_tx {
+                                    if !tx.try_send(event.clone()) {
+                                        telemetry.record_webhook_queue_dropped();
+                                    }
                                 }
-                            }
-                            if let Some(ref tx) = upstream_tx {
-                                if !tx.try_send(event) {
-                                    telemetry.record_upstream_dropped(1);
+                                if let Some(ref tx) = upstream_tx {
+                                    if !tx.try_send(event) {
+                                        telemetry.record_upstream_dropped(1);
+                                    }
+                                }
+                            } else if send_webhook {
+                                if let Some(ref tx) = webhook_tx {
+                                    if !tx.try_send(event) {
+                                        telemetry.record_webhook_queue_dropped();
+                                    }
+                                }
+                            } else if send_upstream {
+                                if let Some(ref tx) = upstream_tx {
+                                    if !tx.try_send(event) {
+                                        telemetry.record_upstream_dropped(1);
+                                    }
                                 }
                             }
                         }
@@ -633,12 +693,13 @@ impl ActiveIpcListener {
                         Err(e) => {
                             telemetry.record_ipc_invalid();
                             let fmt = log_format_from_u8(log_format.load(Ordering::Relaxed));
+                            let safe_err = sanitize_log_str(&e, MAX_LOG_ERROR_CHARS);
                             emit_log(
                                 fmt,
                                 "warn",
                                 "ipc_recv_error",
-                                || format!("[spritz-cloud] warn: invalid IPC datagram: {e}"),
-                                || json!({ "error": e }),
+                                || format!("[spritz-cloud] warn: invalid IPC datagram: {safe_err}"),
+                                || json!({ "error": safe_err }),
                             );
                         }
                     }
@@ -744,24 +805,22 @@ impl CloudRuntime {
         if cfg.feeds.is_empty() && cfg.signal_socket.is_none() {
             return Err("no enabled feeds or signal_socket found in cloud config".into());
         }
-        let agent = build_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
-        let webhook_agent = build_no_redirect_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
-        let upstream_agent = build_no_redirect_agent(cfg.request_timeout, cfg.ca_cert.as_deref())?;
+        let (agent, post_agent) = build_agents(cfg.request_timeout, cfg.ca_cert.as_deref())?;
         let log_format = log_format_override.unwrap_or(cfg.log_format);
         let shared_log_format = Arc::new(AtomicU8::new(log_format_to_u8(log_format)));
         let telemetry = Arc::new(CloudTelemetry::new(VERSION, &cfg));
         let webhook_dispatcher = WebhookDispatcherHandle::spawn(
-            webhook_agent,
+            post_agent.clone(),
             cfg.webhooks.clone(),
             log_format,
             Arc::clone(&telemetry),
-        );
+        )?;
         let upstream_uploader = UpstreamUploaderHandle::spawn(
-            upstream_agent,
+            post_agent,
             cfg.upstream.clone(),
             log_format,
             Arc::clone(&telemetry),
-        );
+        )?;
         let ipc_listener = match cfg.signal_socket.clone() {
             Some(sock) => Some(ActiveIpcListener::spawn(
                 sock,
@@ -819,164 +878,130 @@ impl CloudRuntime {
         self.last_telemetry_flush = Instant::now();
     }
 
+    fn log_reload_error(&self, err: &str) {
+        emit_log(
+            self.log_format,
+            "error",
+            "cloud_reload_error",
+            || {
+                format!(
+                    "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {err}"
+                )
+            },
+            || json!({ "error": err }),
+        );
+    }
+
     fn try_reload(&mut self, config_path: &Path, log_format_override: Option<LogFormat>) {
-        let new_cfg = match CloudConfig::from_file(config_path) {
+        let mut new_cfg = match CloudConfig::from_file(config_path) {
             Ok(c) if !c.feeds.is_empty() || c.signal_socket.is_some() => c,
             Ok(_) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        "[spritz-cloud] ERROR SIGHUP reload rejected: no enabled feeds or signal_socket (keeping previous config)".into()
-                    },
-                    || json!({ "error": "no enabled feeds or signal_socket found in cloud config" }),
-                );
+                self.log_reload_error("no enabled feeds or signal_socket found in cloud config");
                 return;
             }
             Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                            "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                        )
-                    },
-                    || json!({ "error": e }),
-                );
+                self.log_reload_error(&e);
                 return;
             }
         };
 
-        let new_agent = match build_agent(new_cfg.request_timeout, new_cfg.ca_cert.as_deref()) {
-            Ok(a) => a,
-            Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                            "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                        )
-                    },
-                    || json!({ "error": e }),
-                );
-                return;
-            }
-        };
-        let new_webhook_agent = match build_no_redirect_agent(
-            new_cfg.request_timeout,
-            new_cfg.ca_cert.as_deref(),
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                                "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                            )
-                    },
-                    || json!({ "error": e }),
-                );
-                return;
-            }
-        };
-        let new_upstream_agent = match build_no_redirect_agent(
-            new_cfg.request_timeout,
-            new_cfg.ca_cert.as_deref(),
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                            "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                        )
-                    },
-                    || json!({ "error": e }),
-                );
-                return;
-            }
-        };
+        let (new_agent, new_post_agent) =
+            match build_agents(new_cfg.request_timeout, new_cfg.ca_cert.as_deref()) {
+                Ok(agents) => agents,
+                Err(e) => {
+                    self.log_reload_error(&e);
+                    return;
+                }
+            };
 
         let new_log_format = log_format_override.unwrap_or(new_cfg.log_format);
-        self.telemetry.apply_reload(&new_cfg);
-        self.webhook_dispatcher
-            .reload(new_webhook_agent, new_cfg.webhooks.clone(), new_log_format);
-        self.upstream_uploader
-            .reload(new_upstream_agent, new_cfg.upstream.clone(), new_log_format);
-        // Rebind signal_socket only when its configured path actually changed.
+        // Rebind signal_socket only when its configured path actually changed. Bind the new
+        // socket BEFORE tearing down the working old listener so a bind error leaves the
+        // existing IPC listener operational and consistent with `self.cfg` and `self.telemetry`.
         let socket_changed = self.ipc_listener.as_ref().map(|l| l.path.as_path())
             != new_cfg.signal_socket.as_deref();
         if socket_changed {
-            if let Some(old_ipc) = self.ipc_listener.take() {
-                old_ipc.shutdown();
-            }
-            if let Some(sock) = new_cfg.signal_socket.clone() {
-                match ActiveIpcListener::spawn(
+            match new_cfg.signal_socket.clone() {
+                Some(sock) => match ActiveIpcListener::spawn(
                     sock,
                     Arc::clone(&self.shared_log_format),
                     self.webhook_dispatcher.event_sender(),
                     self.upstream_uploader.event_sender(),
                     Arc::clone(&self.telemetry),
                 ) {
-                    Ok(listener) => self.ipc_listener = Some(listener),
+                    Ok(new_listener) => {
+                        if let Some(old_ipc) = self.ipc_listener.replace(new_listener) {
+                            old_ipc.shutdown();
+                        }
+                    }
                     Err(e) => {
                         emit_log(
                             self.log_format,
                             "error",
                             "cloud_reload_error",
                             || {
-                                format!("[spritz-cloud] ERROR failed to bind new signal_socket on SIGHUP: {e}")
+                                format!(
+                                    "[spritz-cloud] ERROR failed to bind new signal_socket on SIGHUP (keeping previous socket): {e}"
+                                )
                             },
                             || json!({ "error": e }),
                         );
+                        new_cfg.signal_socket = self.ipc_listener.as_ref().map(|l| l.path.clone());
+                    }
+                },
+                None => {
+                    if let Some(old_ipc) = self.ipc_listener.take() {
+                        old_ipc.shutdown();
                     }
                 }
             }
         }
+        self.telemetry.apply_reload(&new_cfg);
+        self.webhook_dispatcher.reload(
+            new_post_agent.clone(),
+            new_cfg.webhooks.clone(),
+            new_log_format,
+        );
+        self.upstream_uploader
+            .reload(new_post_agent, new_cfg.upstream.clone(), new_log_format);
 
         // Preserve monotonic anti-rollback serials for surviving feeds whose identity matches
-        // and whose trusted signing keys overlap (preserving anti-rollback across key rotation).
-        let new_caches: Vec<FeedHttpCache> = new_cfg
-            .feeds
-            .iter()
-            .map(|new_feed| {
-                let mut cache = FeedHttpCache::seeded_from_disk(new_feed);
-                for (old_feed, old_cache) in self.cfg.feeds.iter().zip(self.caches.iter()) {
-                    let same_feed = old_feed.name == new_feed.name
-                        && old_feed.url == new_feed.url
-                        && old_feed.policy.feed_id == new_feed.policy.feed_id
-                        && old_feed.policy.shares_signing_key(&new_feed.policy);
-                    if same_feed {
-                        if let Some(prev) = old_cache.last_serial {
-                            cache.last_serial =
-                                Some(cache.last_serial.map_or(prev, |d| d.max(prev)));
-                        }
+        // and whose trusted signing keys overlap, and carry forward ETag/Last-Modified for
+        // unchanged feeds so SIGHUP re-syncs get lightweight 304 Not Modified responses instead
+        // of full re-downloads.
+        let mut new_caches: Vec<FeedHttpCache> = Vec::with_capacity(new_cfg.feeds.len());
+        for new_feed in &new_cfg.feeds {
+            let mut cache = FeedHttpCache::seeded_from_disk(new_feed);
+            for (old_feed, old_cache) in self.cfg.feeds.iter().zip(self.caches.iter()) {
+                let same_feed = old_feed.name == new_feed.name
+                    && old_feed.url == new_feed.url
+                    && old_feed.policy.feed_id == new_feed.policy.feed_id
+                    && old_feed.policy.shares_signing_key(&new_feed.policy);
+                if same_feed {
+                    if let Some(prev) = old_cache.last_serial {
+                        cache.last_serial = Some(cache.last_serial.map_or(prev, |d| d.max(prev)));
+                    }
+                    let identical_source = old_feed.signature_url == new_feed.signature_url
+                        && old_feed.output_path == new_feed.output_path
+                        && old_feed.policy == new_feed.policy;
+                    if identical_source {
+                        cache.etag = old_cache.etag.clone();
+                        cache.last_modified = old_cache.last_modified.clone();
                     }
                 }
-                cache
-            })
-            .collect();
+            }
+            new_caches.push(cache);
+        }
 
-        let count = new_cfg.feeds.len();
         self.log_format = new_log_format;
         self.shared_log_format
             .store(log_format_to_u8(new_log_format), Ordering::Relaxed);
+        let n = new_cfg.feeds.len();
         self.cfg = new_cfg;
         self.agent = new_agent;
         self.caches = new_caches;
-        self.next_due = vec![Instant::now(); count];
-        self.consecutive_failures = vec![0; count];
+        self.next_due = vec![Instant::now(); n];
+        self.consecutive_failures = vec![0; n];
         self.flush_telemetry(true);
         emit_config_warnings(self.log_format, &self.cfg.warnings);
 
@@ -1074,7 +1099,7 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
 
         let now = Instant::now();
         for idx in 0..rt.cfg.feeds.len() {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.load(Ordering::Relaxed) || reload_requested.load(Ordering::Relaxed) {
                 break;
             }
             if now < rt.next_due[idx] {
@@ -1129,13 +1154,14 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                         rt.consecutive_failures[idx],
                         &feed.name,
                     );
+                    let safe_err = sanitize_log_str(&e, MAX_LOG_ERROR_CHARS);
                     emit_log(
                         rt.log_format,
                         "error",
                         "feed_sync_error",
                         || {
                             format!(
-                                "[spritz-cloud] ERROR syncing feed '{}': {e}; retrying in {}s",
+                                "[spritz-cloud] ERROR syncing feed '{}': {safe_err}; retrying in {}s",
                                 feed.name,
                                 retry.as_secs()
                             )
@@ -1143,7 +1169,7 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                         || {
                             json!({
                                 "feed": feed.name,
-                                "error": e,
+                                "error": safe_err,
                                 "retry_secs": retry.as_secs(),
                                 "consecutive_failures": rt.consecutive_failures[idx],
                             })
@@ -1152,6 +1178,7 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                     rt.next_due[idx] = Instant::now() + retry;
                 }
             }
+            rt.flush_telemetry(false);
         }
 
         rt.flush_telemetry(false);

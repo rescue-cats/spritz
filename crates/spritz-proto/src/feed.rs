@@ -149,7 +149,7 @@ impl From<RegularFileError> for FeedError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedPolicy {
     pub feed_id: Option<String>,
     pub min_v4_prefix: u8,
@@ -277,18 +277,46 @@ pub fn parse_ed25519_public_keys(keys: &[String]) -> Result<Vec<(String, PublicK
     Ok(parsed)
 }
 
-/// Generate a fresh Ed25519 keypair from OS cryptographic randomness (`/dev/urandom`).
+/// Generate a fresh Ed25519 keypair from OS cryptographic randomness (`getrandom(2)` on Linux,
+/// `/dev/urandom` on other Unix targets).
 #[cfg(any(test, feature = "signing"))]
 pub fn generate_keypair() -> Result<KeyPair, String> {
-    use std::fs::File;
-    use std::io::Read;
-
     let mut seed_bytes = [0u8; 32];
-    let mut urandom = File::open("/dev/urandom")
-        .map_err(|e| format!("failed to open /dev/urandom for key generation: {e}"))?;
-    urandom
-        .read_exact(&mut seed_bytes)
-        .map_err(|e| format!("failed to read 32 random bytes from /dev/urandom: {e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < seed_bytes.len() {
+            let ret = unsafe {
+                libc::getrandom(
+                    seed_bytes[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                    seed_bytes.len() - filled,
+                    0,
+                )
+            };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("getrandom(2) failed for key generation: {err}"));
+            }
+            if ret == 0 {
+                return Err("getrandom(2) returned 0 bytes for key generation".into());
+            }
+            filled += ret as usize;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::fs::File;
+        use std::io::Read;
+
+        let mut urandom = File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open /dev/urandom for key generation: {e}"))?;
+        urandom
+            .read_exact(&mut seed_bytes)
+            .map_err(|e| format!("failed to read 32 random bytes from /dev/urandom: {e}"))?;
+    }
     Ok(KeyPair::from_seed(Seed::new(seed_bytes)))
 }
 
@@ -470,7 +498,15 @@ pub fn verify_feed_signature_any(
     let sig = Signature::from_slice(&sig_bytes)
         .map_err(|e| FeedError::InvalidSignature(format!("invalid Ed25519 signature: {e}")))?;
 
-    let payload = build_signed_payload(feed_bytes, feed_id, sig_key_id, serial, expires_at);
+    let header = build_signed_header(feed_id, sig_key_id, serial, expires_at);
+    let verify_with_pk = |pk: &PublicKey| -> bool {
+        let Ok(mut st) = pk.verify_incremental(&sig) else {
+            return false;
+        };
+        st.absorb(header.as_bytes());
+        st.absorb(feed_bytes);
+        st.verify().is_ok()
+    };
     let matched_key_id = if let Some(kid) = sig_key_id {
         let kid_lower = kid.to_ascii_lowercase();
         let (_, pk) = trusted_keys
@@ -479,15 +515,16 @@ pub fn verify_feed_signature_any(
             .ok_or_else(|| {
                 FeedError::InvalidSignature(format!("unknown or untrusted key_id '{kid}'"))
             })?;
-        pk.verify(&payload, &sig)
-            .map_err(|_| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?;
+        if !verify_with_pk(pk) {
+            return Err(FeedError::InvalidSignature(
+                "cryptographic signature mismatch".into(),
+            ));
+        }
         kid_lower
     } else {
         trusted_keys
             .iter()
-            .find_map(|(trusted_kid, pk)| {
-                pk.verify(&payload, &sig).ok().map(|()| trusted_kid.clone())
-            })
+            .find_map(|(trusted_kid, pk)| verify_with_pk(pk).then(|| trusted_kid.clone()))
             .ok_or_else(|| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?
     };
 
@@ -536,18 +573,16 @@ pub fn read_verified_serial(path: &Path, policy: &FeedPolicy) -> Option<u64> {
     let sig_text = std::str::from_utf8(&sig_bytes).ok()?;
     // Passing `now_unix = 0` checks Ed25519 authenticity and `feed_id` binding without failing
     // on an expired timestamp, so an expired high-serial file still blocks rollback to an older one.
-    match verify_feed_signature_any(
+    verify_feed_signature_any(
         &bytes,
         sig_text,
         &policy.public_keys_hex,
         expected_feed_id,
         None,
         0,
-    ) {
-        Ok(verified) => Some(verified.serial),
-        Err(FeedError::SignatureExpired { .. }) => None,
-        Err(_) => None,
-    }
+    )
+    .ok()
+    .map(|verified| verified.serial)
 }
 
 /// Safely read a regular feed file from disk (O_NONBLOCK + fstat regular-file check + size cap),
@@ -739,6 +774,23 @@ fn validate_key_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn build_signed_header(
+    feed_id: &str,
+    key_id: Option<&str>,
+    serial: u64,
+    expires_at: u64,
+) -> String {
+    match key_id {
+        Some(kid) => format!(
+            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nkey_id:{kid}\nserial:{serial}\nexpires_at:{expires_at}\n"
+        ),
+        None => format!(
+            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n"
+        ),
+    }
+}
+
+#[cfg(any(test, feature = "signing"))]
 fn build_signed_payload(
     feed_bytes: &[u8],
     feed_id: &str,
@@ -746,14 +798,7 @@ fn build_signed_payload(
     serial: u64,
     expires_at: u64,
 ) -> Vec<u8> {
-    let header = match key_id {
-        Some(kid) => format!(
-            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nkey_id:{kid}\nserial:{serial}\nexpires_at:{expires_at}\n"
-        ),
-        None => format!(
-            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n"
-        ),
-    };
+    let header = build_signed_header(feed_id, key_id, serial, expires_at);
     let mut out = Vec::with_capacity(header.len() + feed_bytes.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(feed_bytes);

@@ -172,6 +172,25 @@ pub struct TableStatus {
     pub feed_dropped_bytes_v6: u64,
 }
 
+fn write_cidr_set_elements<T: fmt::Display>(
+    s: &mut String,
+    table: &str,
+    set_name: &str,
+    cidrs: &[T],
+) {
+    const CHUNK_SIZE: usize = 512;
+    for chunk in cidrs.chunks(CHUNK_SIZE) {
+        let _ = write!(s, "add element inet {table} {set_name} {{ ");
+        for (idx, net) in chunk.iter().enumerate() {
+            if idx > 0 {
+                s.push_str(", ");
+            }
+            let _ = write!(s, "{net}");
+        }
+        s.push_str(" }\n");
+    }
+}
+
 impl NftClient {
     pub fn new(
         nft_bin: impl Into<PathBuf>,
@@ -230,123 +249,109 @@ impl NftClient {
 
         let t = &self.table_name;
         let mut s = String::with_capacity(1024);
-        s.push_str(&format!("add table inet {t}\n"));
-        s.push_str(&format!(
-            "add set inet {t} {SET_IGNORE_V4} {{ type ipv4_addr; flags interval; auto-merge; }}\n"
-        ));
-        s.push_str(&format!(
-            "add set inet {t} {SET_IGNORE_V6} {{ type ipv6_addr; flags interval; auto-merge; }}\n"
-        ));
+        let _ = writeln!(s, "add table inet {t}");
+        let _ = writeln!(
+            s,
+            "add set inet {t} {SET_IGNORE_V4} {{ type ipv4_addr; flags interval; auto-merge; }}"
+        );
+        let _ = writeln!(
+            s,
+            "add set inet {t} {SET_IGNORE_V6} {{ type ipv6_addr; flags interval; auto-merge; }}"
+        );
         if enable_feeds {
-            s.push_str(&format!(
-                "add set inet {t} {SET_FEED_V4} {{ type ipv4_addr; flags interval; auto-merge; policy memory; }}\n"
-            ));
-            s.push_str(&format!(
-                "add set inet {t} {SET_FEED_V6} {{ type ipv6_addr; flags interval; auto-merge; policy memory; }}\n"
-            ));
+            let _ = writeln!(
+                s,
+                "add set inet {t} {SET_FEED_V4} {{ type ipv4_addr; flags interval; auto-merge; policy memory; }}"
+            );
+            let _ = writeln!(
+                s,
+                "add set inet {t} {SET_FEED_V6} {{ type ipv6_addr; flags interval; auto-merge; policy memory; }}"
+            );
         }
-        s.push_str(&format!(
-            "add set inet {t} {SET_BANNED_V4} {{ type ipv4_addr; flags timeout; policy memory; }}\n"
-        ));
-        s.push_str(&format!(
-            "add set inet {t} {SET_BANNED_V4_24} {{ type ipv4_addr; flags timeout; policy memory; }}\n"
-        ));
-        s.push_str(&format!(
-            "add set inet {t} {SET_BANNED_V6} {{ type ipv6_addr; flags timeout; policy memory; }}\n"
-        ));
-        s.push_str(&format!(
-            "add set inet {t} {SET_BANNED_V6_48} {{ type ipv6_addr; flags timeout; policy memory; }}\n"
-        ));
-        s.push_str(&format!(
-            "add chain inet {t} {CHAIN_PREROUTING} {{ type filter hook prerouting priority raw; policy accept; }}\n"
-        ));
-        s.push_str(&format!("flush chain inet {t} {CHAIN_PREROUTING}\n"));
-        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V4}\n"));
-        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V6}\n"));
+        let _ = writeln!(
+            s,
+            "add set inet {t} {SET_BANNED_V4} {{ type ipv4_addr; flags timeout; policy memory; }}"
+        );
+        let _ = writeln!(
+            s,
+            "add set inet {t} {SET_BANNED_V4_24} {{ type ipv4_addr; flags timeout; policy memory; }}"
+        );
+        let _ = writeln!(
+            s,
+            "add set inet {t} {SET_BANNED_V6} {{ type ipv6_addr; flags timeout; policy memory; }}"
+        );
+        let _ = writeln!(
+            s,
+            "add set inet {t} {SET_BANNED_V6_48} {{ type ipv6_addr; flags timeout; policy memory; }}"
+        );
+        let _ = writeln!(
+            s,
+            "add chain inet {t} {CHAIN_PREROUTING} {{ type filter hook prerouting priority raw; policy accept; }}"
+        );
+        let _ = writeln!(s, "flush chain inet {t} {CHAIN_PREROUTING}");
+        let _ = writeln!(s, "flush set inet {t} {SET_IGNORE_V4}");
+        let _ = writeln!(s, "flush set inet {t} {SET_IGNORE_V6}");
 
-        if !ignores.v4_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v4_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V4} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
-        if !ignores.v6_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v6_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V6} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V4, ignores.v4_cidrs());
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V6, ignores.v6_cidrs());
 
         if !ignore_interfaces.is_empty() {
-            let quoted: Vec<String> = ignore_interfaces
-                .iter()
-                .map(|i| format!("\"{i}\""))
-                .collect();
-            s.push_str(&format!(
-                "add rule inet {t} {CHAIN_PREROUTING} iifname {{ {} }} return\n",
-                quoted.join(", ")
-            ));
+            let _ = write!(s, "add rule inet {t} {CHAIN_PREROUTING} iifname {{ ");
+            for (idx, iface) in ignore_interfaces.iter().enumerate() {
+                if idx > 0 {
+                    s.push_str(", ");
+                }
+                let _ = write!(s, "\"{iface}\"");
+            }
+            s.push_str(" } return\n");
         }
 
-        s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_IGNORE_V4} return\n"
-        ));
-        s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_IGNORE_V6} return\n"
-        ));
+        let _ = writeln!(
+            s,
+            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_IGNORE_V4} return"
+        );
+        let _ = writeln!(
+            s,
+            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_IGNORE_V6} return"
+        );
         if enable_feeds {
-            s.push_str(&format!(
-                "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_FEED_V4} counter drop\n"
-            ));
-            s.push_str(&format!(
-                "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_FEED_V6} counter drop\n"
-            ));
+            let _ = writeln!(
+                s,
+                "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_FEED_V4} counter drop"
+            );
+            let _ = writeln!(
+                s,
+                "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr @{SET_FEED_V6} counter drop"
+            );
         }
-        s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_BANNED_V4} counter drop\n"
-        ));
-        s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip saddr & 255.255.255.0 @{SET_BANNED_V4_24} counter drop\n"
-        ));
-        s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:ffff:: @{SET_BANNED_V6} counter drop\n"
-        ));
-        s.push_str(&format!(
-            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:: @{SET_BANNED_V6_48} counter drop\n"
-        ));
+        let _ = writeln!(
+            s,
+            "add rule inet {t} {CHAIN_PREROUTING} ip saddr @{SET_BANNED_V4} counter drop"
+        );
+        let _ = writeln!(
+            s,
+            "add rule inet {t} {CHAIN_PREROUTING} ip saddr & 255.255.255.0 @{SET_BANNED_V4_24} counter drop"
+        );
+        let _ = writeln!(
+            s,
+            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:ffff:: @{SET_BANNED_V6} counter drop"
+        );
+        let _ = writeln!(
+            s,
+            "add rule inet {t} {CHAIN_PREROUTING} ip6 saddr & ffff:ffff:ffff:: @{SET_BANNED_V6_48} counter drop"
+        );
         Ok(s)
     }
 
     /// Build an atomic script that flushes and repopulates `feed_v4` / `feed_v6` inside one
     /// `nft -f -` transaction (leaving `ignore_*`, `banned_*`, and `prerouting` counters untouched).
     pub fn build_refresh_feeds_script(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> String {
-        const CHUNK_SIZE: usize = 512;
         let t = &self.table_name;
         let mut s = String::with_capacity(128 + (v4.len() + v6.len()) * 20);
         let _ = writeln!(s, "flush set inet {t} {SET_FEED_V4}");
         let _ = writeln!(s, "flush set inet {t} {SET_FEED_V6}");
-        for chunk in v4.chunks(CHUNK_SIZE) {
-            let _ = write!(s, "add element inet {t} {SET_FEED_V4} {{ ");
-            for (idx, net) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    s.push_str(", ");
-                }
-                let _ = write!(s, "{net}");
-            }
-            s.push_str(" }\n");
-        }
-        for chunk in v6.chunks(CHUNK_SIZE) {
-            let _ = write!(s, "add element inet {t} {SET_FEED_V6} {{ ");
-            for (idx, net) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    s.push_str(", ");
-                }
-                let _ = write!(s, "{net}");
-            }
-            s.push_str(" }\n");
-        }
+        write_cidr_set_elements(&mut s, t, SET_FEED_V4, v4);
+        write_cidr_set_elements(&mut s, t, SET_FEED_V6, v6);
         s
     }
 
@@ -354,23 +359,13 @@ impl NftClient {
     /// leaving chains and active `banned_v4` / `banned_v6` elements completely untouched.
     pub fn build_refresh_ignores_script(&self, ignores: &IgnoreList) -> String {
         let t = &self.table_name;
-        let mut s = String::with_capacity(512);
-        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V4}\n"));
-        s.push_str(&format!("flush set inet {t} {SET_IGNORE_V6}\n"));
-        if !ignores.v4_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v4_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V4} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
-        if !ignores.v6_cidrs().is_empty() {
-            let elems: Vec<String> = ignores.v6_cidrs().iter().map(|c| c.to_string()).collect();
-            s.push_str(&format!(
-                "add element inet {t} {SET_IGNORE_V6} {{ {} }}\n",
-                elems.join(", ")
-            ));
-        }
+        let v4 = ignores.v4_cidrs();
+        let v6 = ignores.v6_cidrs();
+        let mut s = String::with_capacity(128 + (v4.len() + v6.len()) * 20);
+        let _ = writeln!(s, "flush set inet {t} {SET_IGNORE_V4}");
+        let _ = writeln!(s, "flush set inet {t} {SET_IGNORE_V6}");
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V4, v4);
+        write_cidr_set_elements(&mut s, t, SET_IGNORE_V6, v6);
         s
     }
 
@@ -607,27 +602,28 @@ impl NftClient {
             // sets carried different flags (e.g. `counter;`): snapshot surviving active bans and
             // atomically recreate the table with the new lean set definitions.
             Err(NftError::AlreadyExists { .. }) if !self.dry_run => {
+                let st = self.status()?;
                 let mut surviving: Vec<(IpKey, Duration, Option<String>)> = Vec::new();
-                if let Ok(st) = self.status() {
-                    for b in st.bans {
-                        let secs = b.expires_secs.or(b.timeout_secs).unwrap_or(0);
-                        if secs == 0 {
-                            continue;
-                        }
-                        if let Ok(key) = IpKey::parse_user_input(&b.ip) {
-                            if !key.is_unbannable_special() {
-                                let safe_comment = b
-                                    .comment
-                                    .filter(|c| validate_comment_safe(c, "ban comment").is_ok());
-                                surviving.push((key, Duration::from_secs(secs), safe_comment));
-                            }
+                for b in st.bans {
+                    let secs = b.expires_secs.or(b.timeout_secs).unwrap_or(0);
+                    if secs == 0 {
+                        continue;
+                    }
+                    if let Ok(key) = IpKey::parse_user_input(&b.ip) {
+                        if !key.is_unbannable_special() {
+                            let safe_comment = b
+                                .comment
+                                .filter(|c| validate_comment_safe(c, "ban comment").is_ok());
+                            surviving.push((key, Duration::from_secs(secs), safe_comment));
                         }
                     }
                 }
                 let mut migrate = format!("delete table inet {}\n{script}", self.table_name);
                 if !surviving.is_empty() {
-                    if let Ok(restore) = self.build_ban_batch_with_evictions_script(&surviving, &[])
-                    {
+                    for chunk in surviving.chunks(512) {
+                        let restore = self
+                            .build_ban_batch_with_evictions_script(chunk, &[])
+                            .map_err(NftError::InvalidInput)?;
                         migrate.push_str(&restore);
                     }
                 }
@@ -645,6 +641,21 @@ impl NftClient {
     pub fn refresh_feeds(&self, v4: &[Ipv4Net], v6: &[Ipv6Net]) -> Result<(), NftError> {
         let script = self.build_refresh_feeds_script(v4, v6);
         self.apply_script(&script)
+    }
+
+    /// Reclaim kernel slab memory by removing `feed_v4`/`feed_v6` sets after all block feeds are
+    /// disabled (ignoring `MissingTableOrSet` if a set was never created).
+    pub fn delete_feed_sets(&self) -> Result<(), NftError> {
+        let t = &self.table_name;
+        for set_name in [SET_FEED_V4, SET_FEED_V6] {
+            let script = format!("delete set inet {t} {set_name}\n");
+            if let Err(e) = self.apply_script(&script) {
+                if !e.is_missing_table_or_set() {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn ban(&self, key: IpKey, timeout: Duration, comment: &str) -> Result<(), NftError> {
@@ -709,6 +720,7 @@ impl NftClient {
         }
 
         let mut child = Command::new(&self.nft_bin)
+            .env("LC_ALL", "C")
             .args(["-f", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -765,24 +777,22 @@ impl NftClient {
             }
         };
 
-        if let Err(e) = write_res {
-            // Ignore BrokenPipe so we surface nft's real stderr error when nft exits early.
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(NftError::Io(format!(
-                    "failed writing nft script to stdin: {e}"
-                )));
-            }
-        }
-
         if !status.success() {
             let stderr_text = String::from_utf8_lossy(&stderr_buf);
             return Err(NftError::classify_exit(status, &stderr_text));
+        }
+
+        if let Err(e) = write_res {
+            return Err(NftError::Io(format!(
+                "failed writing nft script to stdin: {e}"
+            )));
         }
         Ok(())
     }
 
     pub fn status(&self) -> Result<TableStatus, NftError> {
         let output = Command::new(&self.nft_bin)
+            .env("LC_ALL", "C")
             .args(["-j", "list", "table", "inet", &self.table_name])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -978,33 +988,38 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
         "# HELP spritz_table_exists Whether the spritz nftables table exists (1 = yes, 0 = no).\n",
     );
     out.push_str("# TYPE spritz_table_exists gauge\n");
-    out.push_str(&format!(
-        "spritz_table_exists{{table=\"{tbl}\"}} {}\n",
+    let _ = writeln!(
+        out,
+        "spritz_table_exists{{table=\"{tbl}\"}} {}",
         if status.exists { 1 } else { 0 }
-    ));
+    );
 
     let v4_bans = status.bans.iter().filter(|b| b.family == "ipv4").count();
     let v6_bans = status.bans.iter().filter(|b| b.family == "ipv6").count();
 
     out.push_str("# HELP spritz_active_bans Currently active bans in nftables sets.\n");
     out.push_str("# TYPE spritz_active_bans gauge\n");
-    out.push_str(&format!(
-        "spritz_active_bans{{table=\"{tbl}\",family=\"ipv4\"}} {v4_bans}\n"
-    ));
-    out.push_str(&format!(
-        "spritz_active_bans{{table=\"{tbl}\",family=\"ipv6\"}} {v6_bans}\n"
-    ));
+    let _ = writeln!(
+        out,
+        "spritz_active_bans{{table=\"{tbl}\",family=\"ipv4\"}} {v4_bans}"
+    );
+    let _ = writeln!(
+        out,
+        "spritz_active_bans{{table=\"{tbl}\",family=\"ipv6\"}} {v6_bans}"
+    );
 
     out.push_str("# HELP spritz_ignore_entries Number of ignored CIDR entries in nftables sets.\n");
     out.push_str("# TYPE spritz_ignore_entries gauge\n");
-    out.push_str(&format!(
-        "spritz_ignore_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+    let _ = writeln!(
+        out,
+        "spritz_ignore_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}",
         status.ignore_v4.len()
-    ));
-    out.push_str(&format!(
-        "spritz_ignore_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "spritz_ignore_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}",
         status.ignore_v6.len()
-    ));
+    );
 
     // True monotonic lifetime drop counters maintained directly by kernel prerouting drop rules
     // (never decrease when individual set elements expire).
@@ -1012,66 +1027,76 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
         "# HELP spritz_dropped_packets_total Monotonic total packets dropped by nftables ban rules.\n",
     );
     out.push_str("# TYPE spritz_dropped_packets_total counter\n");
-    out.push_str(&format!(
-        "spritz_dropped_packets_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+    let _ = writeln!(
+        out,
+        "spritz_dropped_packets_total{{table=\"{tbl}\",family=\"ipv4\"}} {}",
         status.total_dropped_packets_v4
-    ));
-    out.push_str(&format!(
-        "spritz_dropped_packets_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "spritz_dropped_packets_total{{table=\"{tbl}\",family=\"ipv6\"}} {}",
         status.total_dropped_packets_v6
-    ));
+    );
 
     out.push_str(
         "# HELP spritz_dropped_bytes_total Monotonic total bytes dropped by nftables ban rules.\n",
     );
     out.push_str("# TYPE spritz_dropped_bytes_total counter\n");
-    out.push_str(&format!(
-        "spritz_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+    let _ = writeln!(
+        out,
+        "spritz_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv4\"}} {}",
         status.total_dropped_bytes_v4
-    ));
-    out.push_str(&format!(
-        "spritz_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "spritz_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv6\"}} {}",
         status.total_dropped_bytes_v6
-    ));
+    );
 
     out.push_str(
         "# HELP spritz_feed_entries Number of CIDR entries loaded in nftables feed sets.\n",
     );
     out.push_str("# TYPE spritz_feed_entries gauge\n");
-    out.push_str(&format!(
-        "spritz_feed_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+    let _ = writeln!(
+        out,
+        "spritz_feed_entries{{table=\"{tbl}\",family=\"ipv4\"}} {}",
         status.feed_v4_count
-    ));
-    out.push_str(&format!(
-        "spritz_feed_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "spritz_feed_entries{{table=\"{tbl}\",family=\"ipv6\"}} {}",
         status.feed_v6_count
-    ));
+    );
 
     out.push_str(
         "# HELP spritz_feed_dropped_packets_total Monotonic total packets dropped by nftables feed rules.\n",
     );
     out.push_str("# TYPE spritz_feed_dropped_packets_total counter\n");
-    out.push_str(&format!(
-        "spritz_feed_dropped_packets_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+    let _ = writeln!(
+        out,
+        "spritz_feed_dropped_packets_total{{table=\"{tbl}\",family=\"ipv4\"}} {}",
         status.feed_dropped_packets_v4
-    ));
-    out.push_str(&format!(
-        "spritz_feed_dropped_packets_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "spritz_feed_dropped_packets_total{{table=\"{tbl}\",family=\"ipv6\"}} {}",
         status.feed_dropped_packets_v6
-    ));
+    );
 
     out.push_str(
         "# HELP spritz_feed_dropped_bytes_total Monotonic total bytes dropped by nftables feed rules.\n",
     );
     out.push_str("# TYPE spritz_feed_dropped_bytes_total counter\n");
-    out.push_str(&format!(
-        "spritz_feed_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv4\"}} {}\n",
+    let _ = writeln!(
+        out,
+        "spritz_feed_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv4\"}} {}",
         status.feed_dropped_bytes_v4
-    ));
-    out.push_str(&format!(
-        "spritz_feed_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv6\"}} {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "spritz_feed_dropped_bytes_total{{table=\"{tbl}\",family=\"ipv6\"}} {}",
         status.feed_dropped_bytes_v6
-    ));
+    );
 
     // Per-jail breakdown over currently active ban elements (gauges, since entries expire).
     let mut per_jail: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1086,9 +1111,10 @@ pub fn format_prometheus_metrics(status: &TableStatus) -> String {
     out.push_str("# TYPE spritz_active_bans_by_jail gauge\n");
     for (jail, count) in &per_jail {
         let j = escape_prom_label(jail);
-        out.push_str(&format!(
-            "spritz_active_bans_by_jail{{table=\"{tbl}\",jail=\"{j}\"}} {count}\n"
-        ));
+        let _ = writeln!(
+            out,
+            "spritz_active_bans_by_jail{{table=\"{tbl}\",jail=\"{j}\"}} {count}"
+        );
     }
 
     out

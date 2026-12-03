@@ -198,7 +198,6 @@ checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
- "zlib-rs",
 ]
 
 [[package]]
@@ -620,7 +619,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "spritz"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "clap",
  "ed25519-compact",
@@ -638,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "spritz-cloud"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "clap",
  "ed25519-compact",
@@ -656,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "spritz-proto"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "ed25519-compact",
  "ipnet",
@@ -759,7 +758,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
 dependencies = [
  "base64",
- "flate2",
  "log",
  "percent-encoding",
  "rustls",
@@ -932,12 +930,6 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

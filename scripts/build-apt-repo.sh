@@ -49,6 +49,18 @@ if [[ -z "${REPO_DIR}" || -z "${DEBS_DIR}" ]]; then
   exit 1
 fi
 
+REPO_URL="${REPO_URL%/}"
+REPO_URL_RE='^(https|file)://[^[:space:]"'"'"'<>]+$'
+if ! [[ "${REPO_URL}" =~ ${REPO_URL_RE} ]]; then
+  echo "ERROR: invalid --repo-url '${REPO_URL}'" >&2
+  exit 1
+fi
+
+if [[ -n "${GPG_KEY_ID}" ]] && ! [[ "${GPG_KEY_ID}" =~ ^[0-9A-Fa-f]{8,40}$ ]]; then
+  echo "ERROR: invalid --gpg-key-id '${GPG_KEY_ID}' (expected 8..40 hex characters)" >&2
+  exit 1
+fi
+
 shopt -s nullglob
 DEBS=("${DEBS_DIR}"/*.deb)
 shopt -u nullglob
@@ -75,7 +87,7 @@ touch "${REPO_DIR}/.nojekyll"
   for arch in amd64 arm64; do
     BIN_DIR="dists/stable/main/binary-${arch}"
     apt-ftparchive --arch "${arch}" packages pool/main > "${BIN_DIR}/Packages"
-    gzip -9kf "${BIN_DIR}/Packages"
+    gzip -9kfn "${BIN_DIR}/Packages"
   done
 
   rm -f dists/stable/Release dists/stable/Release.gpg dists/stable/InRelease
@@ -126,7 +138,7 @@ cat > "${REPO_DIR}/index.html" << HTML
 <body>
   <h1>spritz Package Repositories</h1>
   <p>Official Debian &amp; Ubuntu APT repository for <a href="https://github.com/rescue-cats/spritz">spritz</a> (<code>amd64</code> and <code>arm64</code>). For RHEL, Fedora, AlmaLinux &amp; Rocky Linux, see the <a href="${REPO_URL}/rpm/">RPM repository</a>.</p>
-  <pre><code>curl -fsSL ${REPO_URL}/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/spritz.gpg
+  <pre><code>curl -fsSL ${REPO_URL}/gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/spritz.gpg
 echo "deb [signed-by=/usr/share/keyrings/spritz.gpg] ${REPO_URL} stable main" | sudo tee /etc/apt/sources.list.d/spritz.list
 sudo apt-get update &amp;&amp; sudo apt-get install -y spritz
 sudo systemctl enable --now spritz</code></pre>

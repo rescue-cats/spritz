@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export DOCKER_BUILDKIT=1
 
 # End-to-end Docker test for RPM (.rpm) packaging, GPG-signed YUM/DNF repository hosting,
 # dnf installation, upgrade conffile preservation, and clean removal inside AlmaLinux 9:
@@ -131,8 +132,8 @@ docker run --rm \
     test -d /etc/spritz/jails.d
     test -f /usr/share/spritz/jails/sshd.toml
     test -d /var/lib/spritz/feeds
-    test "$(stat -c %a /etc/spritz/cloud.toml)" = "600"
-    test "$(stat -c %U:%G /etc/spritz/cloud.toml)" = "spritz-cloud:root"
+    test "$(stat -c %a /etc/spritz/cloud.toml)" = "640"
+    test "$(stat -c %U:%G /etc/spritz/cloud.toml)" = "root:spritz-cloud"
     test "$(stat -c %a /var/lib/spritz/feeds)" = "750"
     test "$(stat -c %U:%G /var/lib/spritz/feeds)" = "spritz-cloud:spritz"
     /usr/bin/spritz check -c /etc/spritz/spritz.toml --include-disabled --strict >/dev/null

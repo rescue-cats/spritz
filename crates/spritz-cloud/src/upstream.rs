@@ -1,17 +1,20 @@
 use std::collections::VecDeque;
-use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::{write::GzEncoder, Compression};
+use serde::Serialize;
 use serde_json::json;
-use spritz_proto::ipc::{validate_signal_batch, IpcEvent, SignalBatch, SIGNAL_BATCH_VERSION};
+use spritz_proto::ipc::{
+    validate_ipc_event, validate_node_id, IpcEvent, MAX_SIGNAL_BATCH_EVENTS, SIGNAL_BATCH_VERSION,
+};
 use ureq::Agent;
 
-use crate::config::{LogFormat, UpstreamCompression, UpstreamConfig, WebhookEventKind};
+use crate::config::{matches_event_filter, LogFormat, UpstreamCompression, UpstreamConfig};
 use crate::emit_log;
 use crate::metrics::CloudTelemetry;
 use crate::sync::redact_url_for_log;
@@ -22,7 +25,7 @@ const UPSTREAM_BASE_RETRY_SECS: u64 = 5;
 const UPSTREAM_MAX_RETRY_SECS: u64 = 300;
 const MIN_RETRY_AFTER_SECS: u64 = 1;
 const MAX_RETRY_AFTER_SECS: u64 = 3600;
-const TICK_SLICE: Duration = Duration::from_millis(250);
+const MAX_DRAIN_RESPONSE_BYTES: u64 = 4096;
 
 static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -85,9 +88,11 @@ impl UploaderQueue {
         self.next_retry_at = None;
     }
 
-    fn clear_all(&mut self) {
+    fn clear_all(&mut self) -> usize {
+        let discarded = self.queued_events();
         self.in_flight = None;
         self.pending.clear();
+        discarded
     }
 
     fn flush_one_batch(
@@ -95,7 +100,7 @@ impl UploaderQueue {
         agent: &Agent,
         cfg: &UpstreamConfig,
         log_format: LogFormat,
-        telemetry: &CloudTelemetry,
+        telemetry: Option<&CloudTelemetry>,
     ) -> bool {
         if self.in_flight.is_none() {
             if self.pending.is_empty() {
@@ -125,7 +130,9 @@ impl UploaderQueue {
             Ok(()) => {
                 self.in_flight = None;
                 self.reset_backoff();
-                telemetry.record_upstream_ok(take_n);
+                if let Some(tel) = telemetry {
+                    tel.record_upstream_ok(take_n);
+                }
                 emit_log(
                     log_format,
                     "info",
@@ -149,7 +156,9 @@ impl UploaderQueue {
             Err(UpstreamSendError::Rejected { status, message }) => {
                 self.in_flight = None;
                 self.reset_backoff();
-                telemetry.record_upstream_rejected(take_n, &message);
+                if let Some(tel) = telemetry {
+                    tel.record_upstream_rejected(take_n, &message);
+                }
                 emit_log(
                     log_format,
                     "warn",
@@ -183,7 +192,9 @@ impl UploaderQueue {
                 };
                 self.next_retry_at = Some(Instant::now() + backoff);
                 let msg = err.message().to_string();
-                telemetry.record_upstream_error(&msg, self.consecutive_failures);
+                if let Some(tel) = telemetry {
+                    tel.record_upstream_error(&msg, self.consecutive_failures);
+                }
                 let fails = self.consecutive_failures;
                 emit_log(
                     log_format,
@@ -214,11 +225,13 @@ impl UploaderQueue {
 
 enum UpstreamCommand {
     Event(IpcEvent),
-    Reload {
-        agent: Agent,
-        upstream: Option<UpstreamConfig>,
-        log_format: LogFormat,
-    },
+    Wake,
+}
+
+struct UpstreamReload {
+    agent: Agent,
+    upstream: Option<UpstreamConfig>,
+    log_format: LogFormat,
 }
 
 /// Asynchronous, bounded, batched HTTPS signal uploader running inside zero-capability
@@ -227,6 +240,9 @@ enum UpstreamCommand {
 /// transport with bounded memory and exponential retry backoff.
 pub struct UpstreamUploaderHandle {
     tx: Option<SyncSender<UpstreamCommand>>,
+    reload_slot: Arc<Mutex<Option<UpstreamReload>>>,
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -236,38 +252,64 @@ impl UpstreamUploaderHandle {
         upstream: Option<UpstreamConfig>,
         log_format: LogFormat,
         telemetry: Arc<CloudTelemetry>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<UpstreamCommand>(UPSTREAM_QUEUE_CAP);
+        let reload_slot: Arc<Mutex<Option<UpstreamReload>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(upstream.is_some()));
+        let reload_thread = Arc::clone(&reload_slot);
+        let stop_thread = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("upstream-upload".to_string())
             .spawn(move || {
-                run_uploader(rx, agent, upstream, log_format, telemetry);
+                run_uploader(
+                    rx,
+                    reload_thread,
+                    stop_thread,
+                    agent,
+                    upstream,
+                    log_format,
+                    telemetry,
+                );
             })
-            .expect("failed to spawn upstream uploader thread");
-        Self {
+            .map_err(|e| format!("failed to spawn upstream uploader thread: {e}"))?;
+        Ok(Self {
             tx: Some(tx),
+            reload_slot,
+            stop,
+            active,
             handle: Some(handle),
-        }
+        })
     }
 
     /// Clone a non-blocking sender for the IPC listener thread.
     pub fn event_sender(&self) -> Option<UpstreamEventSender> {
-        self.tx
-            .as_ref()
-            .map(|tx| UpstreamEventSender { tx: tx.clone() })
+        self.tx.as_ref().map(|tx| UpstreamEventSender {
+            tx: tx.clone(),
+            active: Arc::clone(&self.active),
+        })
     }
 
+    /// Non-blocking reload: swaps config via an out-of-band slot so SIGHUP never stalls behind
+    /// a full event queue when the upstream collector is slow or unreachable.
     pub fn reload(&self, agent: Agent, upstream: Option<UpstreamConfig>, log_format: LogFormat) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.send(UpstreamCommand::Reload {
+        self.active.store(upstream.is_some(), Ordering::Release);
+        {
+            let mut slot = self.reload_slot.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(UpstreamReload {
                 agent,
                 upstream,
                 log_format,
             });
         }
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(UpstreamCommand::Wake);
+        }
     }
 
     pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.active.store(false, Ordering::Release);
         drop(self.tx.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -278,9 +320,15 @@ impl UpstreamUploaderHandle {
 #[derive(Clone)]
 pub struct UpstreamEventSender {
     tx: SyncSender<UpstreamCommand>,
+    active: Arc<AtomicBool>,
 }
 
 impl UpstreamEventSender {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
     /// Non-blocking enqueue; drops excess events under extreme bursts so IPC never stalls.
     pub fn try_send(&self, event: IpcEvent) -> bool {
         self.tx.try_send(UpstreamCommand::Event(event)).is_ok()
@@ -288,21 +336,7 @@ impl UpstreamEventSender {
 }
 
 pub fn matches_upstream_filter(event: &IpcEvent, cfg: &UpstreamConfig) -> bool {
-    match event {
-        IpcEvent::Ban { jail, strike, .. } => {
-            if !cfg.events.contains(&WebhookEventKind::Ban) {
-                return false;
-            }
-            if *strike < cfg.min_strike {
-                return false;
-            }
-            if !cfg.jails.is_empty() && !cfg.jails.iter().any(|j| j == jail) {
-                return false;
-            }
-            true
-        }
-        IpcEvent::StatusSnapshot { .. } => cfg.events.contains(&WebhookEventKind::Status),
-    }
+    matches_event_filter(event, &cfg.events, &cfg.jails, cfg.min_strike)
 }
 
 pub fn generate_idempotency_key() -> String {
@@ -329,13 +363,7 @@ pub fn generate_idempotency_key() -> String {
         bytes[..8].copy_from_slice(&hi.to_be_bytes());
         bytes[8..].copy_from_slice(&lo.to_be_bytes());
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    spritz_proto::feed::encode_hex(&bytes)
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -427,26 +455,59 @@ pub fn send_signal_batch(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let batch = SignalBatch {
+    #[derive(Serialize)]
+    struct SignalBatchRef<'a> {
+        v: u8,
+        sent_at_unix: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node_id: Option<&'a str>,
+        events: &'a [IpcEvent],
+    }
+
+    if let Some(ref nid) = cfg.node_id {
+        validate_node_id(nid).map_err(|e| UpstreamSendError::Rejected {
+            status: 0,
+            message: format!("local signal batch validation failed: {e}"),
+        })?;
+    }
+    if events.is_empty() || events.len() > MAX_SIGNAL_BATCH_EVENTS {
+        return Err(UpstreamSendError::Rejected {
+            status: 0,
+            message: format!(
+                "local signal batch validation failed: batch size {} must be in 1..={MAX_SIGNAL_BATCH_EVENTS}",
+                events.len()
+            ),
+        });
+    }
+    for ev in events {
+        validate_ipc_event(ev).map_err(|e| UpstreamSendError::Rejected {
+            status: 0,
+            message: format!("local signal batch validation failed: {e}"),
+        })?;
+    }
+
+    let batch_ref = SignalBatchRef {
         v: SIGNAL_BATCH_VERSION,
         sent_at_unix: now_unix,
-        node_id: cfg.node_id.clone(),
-        events: events.to_vec(),
+        node_id: cfg.node_id.as_deref(),
+        events,
     };
-    validate_signal_batch(&batch).map_err(|e| UpstreamSendError::Rejected {
-        status: 0,
-        message: format!("local signal batch validation failed: {e}"),
-    })?;
-    let raw_json = serde_json::to_vec(&batch).map_err(|e| {
-        UpstreamSendError::Transient(format!("failed to serialize upstream signal batch: {e}"))
-    })?;
 
     let (body, content_encoding) = match cfg.compress {
-        UpstreamCompression::None => (raw_json, None),
+        UpstreamCompression::None => {
+            let raw_json = serde_json::to_vec(&batch_ref).map_err(|e| {
+                UpstreamSendError::Transient(format!(
+                    "failed to serialize upstream signal batch: {e}"
+                ))
+            })?;
+            (raw_json, None)
+        }
         UpstreamCompression::Gzip => {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(&raw_json).map_err(|e| {
-                UpstreamSendError::Transient(format!("failed to gzip upstream signal batch: {e}"))
+            serde_json::to_writer(&mut encoder, &batch_ref).map_err(|e| {
+                UpstreamSendError::Transient(format!(
+                    "failed to serialize/gzip upstream signal batch: {e}"
+                ))
             })?;
             let gz = encoder.finish().map_err(|e| {
                 UpstreamSendError::Transient(format!("failed to finish gzip stream: {e}"))
@@ -468,10 +529,27 @@ pub fn send_signal_batch(
 
     let resp = req.send(&body[..]).map_err(|e| {
         UpstreamSendError::Transient(format!(
-            "HTTPS POST to upstream '{redacted_url}' failed: {e}"
+            "HTTPS POST to upstream '{redacted_url}' failed: {}",
+            crate::sync::format_ureq_error(&e)
         ))
     })?;
     let status = resp.status().as_u16();
+    let retry_after_delay = if matches!(status, 429 | 503) {
+        resp.headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parse_retry_after(s, SystemTime::now()))
+    } else {
+        None
+    };
+    // Drain short response bodies to EOF so `ureq` returns the TLS connection to its keep-alive pool.
+    let _ = std::io::copy(
+        &mut resp
+            .into_body()
+            .into_reader()
+            .take(MAX_DRAIN_RESPONSE_BYTES),
+        &mut std::io::sink(),
+    );
     if (200..300).contains(&status) {
         return Ok(());
     }
@@ -479,18 +557,11 @@ pub fn send_signal_batch(
     match status {
         400 | 413 | 422 => Err(UpstreamSendError::Rejected { status, message }),
         401 | 403 => Err(UpstreamSendError::Auth { status, message }),
-        429 | 503 => {
-            let delay = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| parse_retry_after(s, SystemTime::now()));
-            Err(UpstreamSendError::RetryAfter {
-                status,
-                delay,
-                message,
-            })
-        }
+        429 | 503 => Err(UpstreamSendError::RetryAfter {
+            status,
+            delay: retry_after_delay,
+            message,
+        }),
         _ => Err(UpstreamSendError::Transient(message)),
     }
 }
@@ -520,8 +591,70 @@ fn push_bounded(
     dropped
 }
 
+fn apply_pending_upstream_reload(
+    reload_slot: &Mutex<Option<UpstreamReload>>,
+    agent: &mut Agent,
+    cfg: &mut Option<UpstreamConfig>,
+    log_format: &mut LogFormat,
+    queue: &mut UploaderQueue,
+    last_flush: &mut Instant,
+) {
+    let pending = reload_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(r) = pending {
+        if let Some(ref old_cfg) = cfg {
+            let unchanged = r.upstream.as_ref().is_some_and(|n| n.url == old_cfg.url);
+            if !unchanged && queue.has_work() {
+                // Telemetry has already been reset for the replacement upstream (or disabled),
+                // so flush one final batch to `old_cfg` without polluting the new upstream's metrics.
+                let _ = queue.flush_one_batch(agent, old_cfg, *log_format, None);
+                let discarded = queue.clear_all();
+                if discarded > 0 {
+                    let old_url = redact_url_for_log(&old_cfg.url);
+                    emit_log(
+                        *log_format,
+                        "warn",
+                        "upstream_reload_discarded",
+                        || {
+                            format!(
+                                "[spritz-cloud] warn: discarded {discarded} queued upstream event(s) for '{old_url}' on SIGHUP reload"
+                            )
+                        },
+                        || json!({ "url": old_url, "discarded_events": discarded }),
+                    );
+                }
+            }
+        }
+        *agent = r.agent;
+        *cfg = r.upstream;
+        *log_format = r.log_format;
+        // Reset backoff on reload (e.g. SIGHUP token rotation retries immediately while
+        // preserving any in_flight batch & its Idempotency-Key).
+        queue.reset_backoff();
+        *last_flush = Instant::now();
+    }
+}
+
+fn next_flush_deadline(
+    queue: &UploaderQueue,
+    active: &UpstreamConfig,
+    last_flush: Instant,
+) -> Option<Instant> {
+    if !queue.has_work() {
+        return None;
+    }
+    if let Some(retry_at) = queue.next_retry_at {
+        return Some(retry_at);
+    }
+    if queue.in_flight.is_some() || queue.queued_events() >= active.max_batch_size {
+        return Some(Instant::now());
+    }
+    Some(last_flush + active.flush_interval)
+}
+
 fn run_uploader(
     rx: Receiver<UpstreamCommand>,
+    reload_slot: Arc<Mutex<Option<UpstreamReload>>>,
+    stop: Arc<AtomicBool>,
     mut agent: Agent,
     mut cfg: Option<UpstreamConfig>,
     mut log_format: LogFormat,
@@ -531,74 +664,94 @@ fn run_uploader(
     let mut last_flush = Instant::now();
 
     loop {
-        match rx.recv_timeout(TICK_SLICE) {
-            Ok(UpstreamCommand::Reload {
-                agent: new_agent,
-                upstream: new_cfg,
-                log_format: new_fmt,
-            }) => {
-                // Flush queued events against the old upstream if it is being disabled/changed
-                if let Some(ref old_cfg) = cfg {
-                    let unchanged = new_cfg.as_ref().is_some_and(|n| n.url == old_cfg.url);
-                    if !unchanged && queue.has_work() {
-                        let _ = queue.flush_one_batch(&agent, old_cfg, log_format, &telemetry);
-                        queue.clear_all();
+        if stop.load(Ordering::Acquire) {
+            if let Some(ref active) = cfg {
+                if queue.has_work() && queue.retry_ready(Instant::now()) {
+                    let _ = queue.flush_one_batch(&agent, active, log_format, Some(&telemetry));
+                }
+            }
+            break;
+        }
+        apply_pending_upstream_reload(
+            &reload_slot,
+            &mut agent,
+            &mut cfg,
+            &mut log_format,
+            &mut queue,
+            &mut last_flush,
+        );
+
+        let deadline = cfg
+            .as_ref()
+            .and_then(|active| next_flush_deadline(&queue, active, last_flush));
+
+        let recv_res = match deadline {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(dl) => {
+                let wait = dl.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    Err(RecvTimeoutError::Timeout)
+                } else {
+                    rx.recv_timeout(wait)
+                }
+            }
+        };
+
+        if stop.load(Ordering::Acquire) {
+            if let Some(ref active) = cfg {
+                if queue.has_work() && queue.retry_ready(Instant::now()) {
+                    let _ = queue.flush_one_batch(&agent, active, log_format, Some(&telemetry));
+                }
+            }
+            break;
+        }
+
+        apply_pending_upstream_reload(
+            &reload_slot,
+            &mut agent,
+            &mut cfg,
+            &mut log_format,
+            &mut queue,
+            &mut last_flush,
+        );
+
+        match recv_res {
+            Ok(UpstreamCommand::Wake) => {}
+            Ok(UpstreamCommand::Event(event)) => {
+                if let Some(ref active) = cfg {
+                    if matches_upstream_filter(&event, active) {
+                        push_bounded(&mut queue.pending, event, &telemetry);
                     }
                 }
-                agent = new_agent;
-                cfg = new_cfg;
-                log_format = new_fmt;
-                // Reset backoff on reload (e.g. SIGHUP token rotation retries immediately while
-                // preserving any in_flight batch & its Idempotency-Key).
-                queue.reset_backoff();
-                last_flush = Instant::now();
             }
-            Ok(UpstreamCommand::Event(event)) => {
-                let Some(ref active) = cfg else {
-                    continue;
-                };
-                if !matches_upstream_filter(&event, active) {
-                    continue;
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                // Bounded final flush on graceful disconnect (single batch attempt).
+                if let Some(ref active) = cfg {
+                    if queue.has_work() && queue.retry_ready(Instant::now()) {
+                        let _ = queue.flush_one_batch(&agent, active, log_format, Some(&telemetry));
+                    }
                 }
-                push_bounded(&mut queue.pending, event, &telemetry);
+                break;
+            }
+        }
 
-                if queue.retry_ready(Instant::now())
-                    && queue.queued_events() >= active.max_batch_size
-                    && queue.flush_one_batch(&agent, active, log_format, &telemetry)
-                {
-                    last_flush = Instant::now();
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let Some(ref active) = cfg else {
-                    continue;
-                };
-                if !queue.has_work() {
-                    continue;
-                }
+        // Evaluate flush/retry deadlines uniformly on every wakeup (prevents steady IPC traffic
+        // from starving `flush_interval` or `next_retry_at` while keeping idle wait at 0 Hz).
+        if let Some(ref active) = cfg {
+            if queue.has_work() {
                 let now = Instant::now();
                 let interval_due = queue.in_flight.is_some()
                     || now.saturating_duration_since(last_flush) >= active.flush_interval
                     || queue.queued_events() >= active.max_batch_size;
                 if queue.retry_ready(now) && interval_due {
-                    while queue.has_work() {
-                        if !queue.flush_one_batch(&agent, active, log_format, &telemetry) {
+                    while queue.has_work() && !stop.load(Ordering::Acquire) {
+                        if !queue.flush_one_batch(&agent, active, log_format, Some(&telemetry)) {
                             break;
                         }
                     }
                     last_flush = Instant::now();
                 }
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                // Best-effort final flush on graceful shutdown (single attempt per remaining batch)
-                if let Some(ref active) = cfg {
-                    while queue.has_work() {
-                        if !queue.flush_one_batch(&agent, active, log_format, &telemetry) {
-                            break;
-                        }
-                    }
-                }
-                break;
             }
         }
     }
@@ -607,8 +760,8 @@ fn run_uploader(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CloudConfig;
-    use spritz_proto::ipc::IPC_PROTOCOL_VERSION;
+    use crate::config::{CloudConfig, WebhookEventKind};
+    use spritz_proto::ipc::{SignalBatch, IPC_PROTOCOL_VERSION};
 
     fn sample_ban(jail: &str, strike: u32) -> IpcEvent {
         IpcEvent::Ban {
@@ -818,7 +971,7 @@ url = "https://hub.example.invalid/v1/signals"
         queue.pending.push_back(sample_ban("postfix", 1));
 
         // 1) 429 with huge Retry-After -> fails, clamps retry <= 3600s, keeps in_flight intact
-        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, Some(&tel)));
         assert_eq!(queue.consecutive_failures, 1);
         assert!(queue.in_flight.is_some());
         let wait = queue
@@ -831,20 +984,20 @@ url = "https://hub.example.invalid/v1/signals"
         );
 
         // 2) Retry of same batch succeeds (200) with identical Idempotency-Key
-        assert!(queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(queue.flush_one_batch(&agent, &cfg, LogFormat::Text, Some(&tel)));
         assert!(queue.in_flight.is_none());
         assert_eq!(queue.consecutive_failures, 0);
 
         // 3) Batch 2 hits 400 -> dropped immediately (returns true so batch 3 can proceed)
-        assert!(queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(queue.flush_one_batch(&agent, &cfg, LogFormat::Text, Some(&tel)));
         assert!(queue.in_flight.is_none());
 
         // 4) Batch 3 succeeds immediately (200)
-        assert!(queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(queue.flush_one_batch(&agent, &cfg, LogFormat::Text, Some(&tel)));
         assert!(queue.in_flight.is_none());
 
         // 5) Batch 4 hits 401 -> retained in_flight for token rotation recovery
-        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, Some(&tel)));
         assert!(queue.in_flight.is_some());
 
         srv.join().unwrap();
@@ -961,9 +1114,9 @@ url = "https://hub.example.invalid/v1/signals"
         queue.pending.push_back(sample_ban("sshd", 1));
 
         // Both 302 and 307 must fail as transient (batch retained, zero redirect follows)
-        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, Some(&tel)));
         assert!(queue.in_flight.is_some());
-        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, &tel));
+        assert!(!queue.flush_one_batch(&agent, &cfg, LogFormat::Text, Some(&tel)));
         assert!(queue.in_flight.is_some());
 
         origin_srv.join().unwrap();

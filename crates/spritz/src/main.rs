@@ -383,9 +383,13 @@ fn execute(cli: Cli) -> Result<(), String> {
                 resolve_nft_client(config.as_deref(), table.as_deref(), nft_bin.as_deref())?;
 
             if !force {
+                let default_ignores;
                 let ignores = match &cfg {
-                    Some(c) => c.global_ignores.clone(),
-                    None => IgnoreList::from_options(&[], true, true)?,
+                    Some(c) => &c.global_ignores,
+                    None => {
+                        default_ignores = IgnoreList::from_options(&[], true, true)?;
+                        &default_ignores
+                    }
                 };
                 if ignores.contains_key(key) {
                     return Err(format!(
@@ -492,6 +496,83 @@ fn resolve_jails_dir(
     Ok(PathBuf::from(DEFAULT_JAILS_DIR))
 }
 
+/// Create `path` atomically:
+/// - When `force == false`, uses `O_CREAT | O_EXCL` (`create_new(true)`) so existing files and
+///   dangling symlinks are never overwritten or followed, returning `Ok(false)` on `AlreadyExists`.
+/// - When `force == true`, writes to a sibling `create_new` temp file and atomically renames over
+///   `path` so concurrent `SIGHUP` readers never see a truncated file.
+fn write_file_safe(path: &Path, content: &str, force: bool) -> Result<bool, String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if !force {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+                    let _ = std::fs::remove_file(path);
+                    return Err(format!("failed to write '{}': {e}", path.display()));
+                }
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(format!("failed to write '{}': {e}", path.display())),
+        }
+    }
+
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{pid}.{seq}"));
+        let candidate = PathBuf::from(tmp_os);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file '{}': {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    let (tmp_path, mut file) = match (tmp_path, file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(format!(
+                "failed to allocate unique temp file for '{}'",
+                path.display()
+            ));
+        }
+    };
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write '{}': {e}", path.display()));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("failed to write '{}': {e}", path.display())
+    })?;
+    Ok(true)
+}
+
 fn run_init(
     config_path: &Path,
     jails_dir: &Path,
@@ -514,29 +595,25 @@ fn run_init(
         return Ok(());
     }
 
-    if config_path.exists() && !force {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    if !write_file_safe(config_path, &starter, force)? {
         return Err(format!(
             "config file '{}' already exists (pass --force to overwrite)",
             config_path.display()
         ));
     }
-    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
-    }
     std::fs::create_dir_all(jails_dir)
         .map_err(|e| format!("failed to create '{}': {e}", jails_dir.display()))?;
-    std::fs::write(config_path, starter)
-        .map_err(|e| format!("failed to write '{}': {e}", config_path.display()))?;
 
     let mut enabled_names = Vec::with_capacity(detected.len());
     for jail in &detected {
         let dest = jails_dir.join(format!("{}.toml", jail.name));
-        if dest.exists() && !force {
+        if !write_file_safe(&dest, jail.toml, force)? {
             continue;
         }
-        std::fs::write(&dest, jail.toml)
-            .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
         enabled_names.push(jail.name);
     }
 
@@ -585,14 +662,12 @@ fn run_jail_action(action: JailAction) -> Result<(), String> {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
             let dest = dir.join(format!("{}.toml", jail.name));
-            if dest.exists() && !force {
+            if !write_file_safe(&dest, jail.toml, force)? {
                 return Err(format!(
                     "jail drop-in '{}' already exists (pass --force to overwrite)",
                     dest.display()
                 ));
             }
-            std::fs::write(&dest, jail.toml)
-                .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
             println!(
                 "Enabled curated jail '{}' at '{}' (reload spritz with `systemctl reload spritz`)",
                 jail.name,
@@ -611,11 +686,15 @@ fn run_jail_action(action: JailAction) -> Result<(), String> {
             }
             let dir = resolve_jails_dir(config.as_deref(), jails_dir.as_deref())?;
             let dest = dir.join(format!("{name}.toml"));
-            if !dest.exists() {
-                return Err(format!("jail drop-in '{}' does not exist", dest.display()));
+            match std::fs::remove_file(&dest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("jail drop-in '{}' does not exist", dest.display()));
+                }
+                Err(e) => {
+                    return Err(format!("failed to remove '{}': {e}", dest.display()));
+                }
             }
-            std::fs::remove_file(&dest)
-                .map_err(|e| format!("failed to remove '{}': {e}", dest.display()))?;
             println!(
                 "Disabled jail '{}' (removed '{}'; reload spritz to apply)",
                 name,
@@ -624,6 +703,33 @@ fn run_jail_action(action: JailAction) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn collect_jail_warnings(jail: &spritz::config::JailConfig, warnings: &mut Vec<String>) -> bool {
+    let mut uses_journald = false;
+    if let LogSourceKind::Journald {
+        units,
+        syslog_identifier,
+        matches,
+    } = &jail.source
+    {
+        uses_journald = true;
+        if units.is_empty() && matches.is_empty() {
+            if let Some(ident) = syslog_identifier {
+                warnings.push(format!(
+                    "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
+                    jail.name, ident
+                ));
+            }
+        }
+    }
+    for w in lint_fail_regexes(&jail.fail_regexes) {
+        warnings.push(format!(
+            "jail '{}' pattern '{}': {}",
+            jail.name, w.pattern, w.message
+        ));
+    }
+    uses_journald
 }
 
 fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result<(), String> {
@@ -637,28 +743,7 @@ fn run_check(config_path: &Path, include_disabled: bool, strict: bool) -> Result
 
     for jail in &cfg.jails {
         JailMatcher::compile(&jail.fail_regexes, &jail.ignore_regexes, cfg.max_line_bytes)?;
-        if let LogSourceKind::Journald {
-            units,
-            syslog_identifier,
-            matches,
-        } = &jail.source
-        {
-            uses_journald = true;
-            if units.is_empty() && matches.is_empty() {
-                if let Some(ident) = syslog_identifier {
-                    warnings.push(format!(
-                        "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
-                        jail.name, ident
-                    ));
-                }
-            }
-        }
-        for w in lint_fail_regexes(&jail.fail_regexes) {
-            warnings.push(format!(
-                "jail '{}' pattern '{}': {}",
-                jail.name, w.pattern, w.message
-            ));
-        }
+        uses_journald |= collect_jail_warnings(jail, &mut warnings);
     }
 
     let now = std::time::SystemTime::now();
@@ -738,25 +823,7 @@ fn run_test(
         let matcher = JailMatcher::compile(&j.fail_regexes, &j.ignore_regexes, cfg.max_line_bytes)?;
         let scratch = matcher.new_scratch();
         matchers.push((matcher, scratch));
-        if let LogSourceKind::Journald {
-            units,
-            syslog_identifier: Some(ident),
-            matches,
-        } = &j.source
-        {
-            if units.is_empty() && matches.is_empty() {
-                warnings.push(format!(
-                    "jail '{}' uses syslog_identifier '{}' without systemd_units or journald_matches — SYSLOG_IDENTIFIER is forgeable by unprivileged local users (add systemd_units or journald_matches to bind to a trusted unit/container)",
-                    j.name, ident
-                ));
-            }
-        }
-        for w in lint_fail_regexes(&j.fail_regexes) {
-            warnings.push(format!(
-                "jail '{}' pattern '{}': {}",
-                j.name, w.pattern, w.message
-            ));
-        }
+        collect_jail_warnings(j, &mut warnings);
     }
 
     for w in &warnings {
@@ -818,17 +885,20 @@ fn run_test(
             }
         };
 
+        let mut batch_buf = String::with_capacity(READ_BUF_BYTES);
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => {
-                    if let Some(batch) = chunker.flush_partial() {
-                        process_batch(&batch);
+                    batch_buf.clear();
+                    if chunker.flush_partial_into(&mut batch_buf) {
+                        process_batch(&batch_buf);
                     }
                     break;
                 }
                 Ok(n) => {
-                    if let Some(batch) = chunker.push_bytes(&chunk[..n]) {
-                        process_batch(&batch);
+                    batch_buf.clear();
+                    if chunker.push_bytes_into(&chunk[..n], &mut batch_buf) {
+                        process_batch(&batch_buf);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

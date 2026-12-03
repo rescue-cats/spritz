@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
@@ -608,7 +608,11 @@ fn ensure_parent_watch(
     log_format: LogFormat,
 ) -> bool {
     let Some(cur_id) = dir_dev_ino(parent) else {
-        watched_dirs.remove(parent);
+        if watched_dirs.remove(parent).is_some() {
+            if let Some(ref mut w) = watcher {
+                let _ = w.unwatch(parent);
+            }
+        }
         return false;
     };
     if watched_dirs.get(parent) == Some(&cur_id) {
@@ -675,7 +679,9 @@ fn poll_managed_file(
                     );
                 }
                 if let Some(ref mut open) = f.current {
-                    open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
+                    if open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool) {
+                        return true;
+                    }
                     open.flush_partial(f.source_id, tx, pool);
                 }
                 f.current = None;
@@ -707,9 +713,15 @@ fn poll_managed_file(
                 }
                 Some(ref mut open) => {
                     if meta.dev() != open.dev || meta.ino() != open.ino {
-                        // Inode rotated (e.g. logrotate rename + create): finish draining old fd first.
-                        open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
+                        // Inode rotated (e.g. logrotate rename + create): finish draining old fd
+                        // to EOF across round-robin turns before switching to the new file.
+                        if open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool) {
+                            return true;
+                        }
                         open.flush_partial(f.source_id, tx, pool);
+                        if shutdown.load(Ordering::Relaxed) {
+                            return false;
+                        }
                         if let Ok(mut new_open) = OpenFile::open(&f.path, false) {
                             emit_log(
                                 log_format,
@@ -916,6 +928,7 @@ fn run_multiplexed_file_tailer(
 
     let mut dirty_flags = vec![false; files.len()];
     let mut parent_checked: Vec<Option<bool>> = vec![None; unique_parents.len()];
+    let mut last_sweep = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
         let all_watched = files.iter().all(|f| f.watch_installed);
@@ -935,8 +948,9 @@ fn run_multiplexed_file_tailer(
                 || state.shutdown
                 || state.all_dirty
                 || state.dirty.iter().any(|&d| d);
-            if !has_pending {
-                if let Ok((guard, _)) = cvar.wait_timeout(state, poll_wait) {
+            let wait_for = poll_wait.saturating_sub(last_sweep.elapsed());
+            if !has_pending && !wait_for.is_zero() {
+                if let Ok((guard, _)) = cvar.wait_timeout(state, wait_for) {
                     state = guard;
                 } else {
                     break;
@@ -945,7 +959,10 @@ fn run_multiplexed_file_tailer(
             if state.shutdown || shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            let sweep = state.all_dirty || (!has_more_pending && !state.dirty.iter().any(|&d| d));
+            let sweep = state.all_dirty || last_sweep.elapsed() >= poll_wait;
+            if sweep {
+                last_sweep = Instant::now();
+            }
             state.all_dirty = false;
             for idx in 0..dirty_flags.len() {
                 dirty_flags[idx] = sweep || state.dirty[idx] || more_pending[idx];
@@ -1132,9 +1149,9 @@ fn run_journald_tailer(
 
         match child_res {
             Ok(mut child) => {
+                let spawned_at = Instant::now();
                 let stdout = child.stdout.take();
                 let handle = children.register(child);
-                backoff = Duration::from_secs(1);
 
                 let stream_ok = match stdout {
                     Some(out) => {
@@ -1157,6 +1174,9 @@ fn run_journald_tailer(
 
                 if shutdown.load(Ordering::Relaxed) || !stream_ok {
                     break;
+                }
+                if spawned_at.elapsed() >= Duration::from_secs(10) {
+                    backoff = Duration::from_secs(1);
                 }
                 emit_log(
                     log_format,

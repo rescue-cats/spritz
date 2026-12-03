@@ -4,7 +4,7 @@ mod writer;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::config::{Config, JailConfig, LogFormat, LogSourceKind};
-use crate::ip::{discover_local_interface_ips, IpKey};
-use crate::logging::{emit_json_log, emit_log};
+use crate::ip::{discover_local_interface_ips, IgnoreList, IpKey};
+use crate::logging::emit_log;
 use crate::matcher::{JailMatcher, MatchScratch};
 use crate::nft::NftClient;
 use crate::source::{
@@ -37,16 +37,6 @@ struct CompiledJail {
     matcher: JailMatcher,
     scratch: MatchScratch,
     tracker: FailureTracker,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum SourceKey {
-    File(PathBuf),
-    Journald {
-        units: Vec<String>,
-        syslog_identifier: Option<String>,
-        matches: Vec<String>,
-    },
 }
 
 struct ActiveTailers {
@@ -78,8 +68,16 @@ impl ActiveTailers {
 struct CompiledRuntime {
     jails: Vec<CompiledJail>,
     writer_jails: Vec<WriterJailSpec>,
-    sources: Vec<SourceKey>,
+    sources: Vec<LogSourceKind>,
     source_subscribers: Vec<Vec<usize>>,
+}
+
+pub(super) fn merge_jail_ignores(config: &Config) -> Result<IgnoreList, String> {
+    let mut raw: Vec<String> = Vec::new();
+    for jail in &config.jails {
+        raw.extend(jail.raw_ignore_ips.iter().cloned());
+    }
+    IgnoreList::from_strings(&raw, false)
 }
 
 fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String> {
@@ -89,8 +87,8 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
 
     let mut compiled_jails = Vec::with_capacity(config.jails.len());
     let mut writer_jails = Vec::with_capacity(config.jails.len());
-    let mut source_map: HashMap<SourceKey, usize> = HashMap::new();
-    let mut sources: Vec<SourceKey> = Vec::new();
+    let mut source_map: HashMap<LogSourceKind, usize> = HashMap::new();
+    let mut sources: Vec<LogSourceKind> = Vec::new();
     let mut source_subscribers: Vec<Vec<usize>> = Vec::new();
 
     for jail_cfg in &config.jails {
@@ -119,24 +117,12 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
             max_tracked_ips: jail_cfg.max_tracked_ips,
         });
 
-        let source_key = match &jail_cfg.source {
-            LogSourceKind::File(path) => SourceKey::File(path.clone()),
-            LogSourceKind::Journald {
-                units,
-                syslog_identifier,
-                matches,
-            } => SourceKey::Journald {
-                units: units.clone(),
-                syslog_identifier: syslog_identifier.clone(),
-                matches: matches.clone(),
-            },
-        };
-        let source_id = match source_map.get(&source_key) {
+        let source_id = match source_map.get(&jail_cfg.source) {
             Some(&id) => id,
             None => {
                 let id = sources.len();
-                source_map.insert(source_key.clone(), id);
-                sources.push(source_key);
+                source_map.insert(jail_cfg.source.clone(), id);
+                sources.push(jail_cfg.source.clone());
                 source_subscribers.push(Vec::new());
                 id
             }
@@ -152,7 +138,11 @@ fn compile_jails_and_sources(config: &Config) -> Result<CompiledRuntime, String>
     })
 }
 
-fn spawn_tailers(config: &Config, sources: Vec<SourceKey>, log_format: LogFormat) -> ActiveTailers {
+fn spawn_tailers(
+    config: &Config,
+    sources: Vec<LogSourceKind>,
+    log_format: LogFormat,
+) -> ActiveTailers {
     let stop = Arc::new(AtomicBool::new(false));
     let children = Arc::new(ChildRegistry::default());
     // Each LogEvent carries up to a 64 KiB line-framed chunk, so 32 slots bounds in-flight RAM
@@ -165,14 +155,14 @@ fn spawn_tailers(config: &Config, sources: Vec<SourceKey>, log_format: LogFormat
 
     for (source_id, source_key) in sources.into_iter().enumerate() {
         match source_key {
-            SourceKey::File(path) => {
+            LogSourceKind::File(path) => {
                 file_specs.push(FileSourceSpec {
                     source_id,
                     path,
                     start_at_end: true,
                 });
             }
-            SourceKey::Journald {
+            LogSourceKind::Journald {
                 units,
                 syslog_identifier,
                 matches,
@@ -272,9 +262,18 @@ impl DaemonLoop {
                 },
         } = plan;
 
+        let new_jail_ignores = match merge_jail_ignores(&new_cfg) {
+            Ok(ig) => ig,
+            Err(e) => {
+                self.log_reload_error(&e);
+                return;
+            }
+        };
+
         if let Err(e) = self.nft_writer.reload(WriterReloadRequest {
             nft: new_nft,
             ignores: new_cfg.global_ignores.clone(),
+            jail_ignores: new_jail_ignores,
             ignore_interfaces: new_cfg.ignore_interfaces.clone(),
             feeds: new_cfg.feeds.clone(),
             ban_set_policy: new_cfg.ban_set_policy,
@@ -300,7 +299,6 @@ impl DaemonLoop {
         self.log_format = new_log_format;
         self.has_log_sources = !new_sources.is_empty();
         self.feed_dirty_since = None;
-        let _ = self.nft_writer.take_feed_dirty();
         self.last_local_ips = initial_local_ips(&new_cfg);
         self.last_self_refresh = Instant::now();
         self.active_cfg = new_cfg;
@@ -408,9 +406,8 @@ impl DaemonLoop {
             self.feed_dirty_since = Some(Instant::now());
         }
         if let Some(dirty_at) = self.feed_dirty_since {
-            if dirty_at.elapsed() >= FEED_DEBOUNCE {
+            if dirty_at.elapsed() >= FEED_DEBOUNCE && self.nft_writer.reload_feeds(false) {
                 self.feed_dirty_since = None;
-                self.nft_writer.reload_feeds(false);
             }
         }
     }
@@ -434,6 +431,7 @@ impl DaemonLoop {
             &mut self.active_cfg,
             &mut self.compiled_jails,
             &self.nft_writer,
+            &current_local_ips,
         ) {
             Ok(()) => {
                 self.last_local_ips = current_local_ips;
@@ -479,17 +477,18 @@ impl DaemonLoop {
     }
 
     fn shutdown(self) {
-        match self.log_format {
-            LogFormat::Text => eprintln!(
-                "[spritz] shutting down (preserving active bans in kernel table 'inet {}')",
-                self.active_cfg.nft_table
-            ),
-            LogFormat::Json => emit_json_log(
-                "info",
-                "shutdown",
-                json!({ "table": self.active_cfg.nft_table, "preserved_bans": true }),
-            ),
-        }
+        emit_log(
+            self.log_format,
+            "info",
+            "shutdown",
+            || {
+                format!(
+                    "[spritz] shutting down (preserving active bans in kernel table 'inet {}')",
+                    self.active_cfg.nft_table
+                )
+            },
+            || json!({ "table": self.active_cfg.nft_table, "preserved_bans": true }),
+        );
         self.tailers.shutdown();
         self.nft_writer.shutdown();
     }
@@ -513,8 +512,22 @@ pub fn run_daemon(
     let nft = NftClient::new(&active_cfg.nft_bin, &active_cfg.nft_table, dry_run)?
         .with_log_format(log_format);
     let enable_feeds = active_cfg.has_block_feeds();
+    let jail_ignores = merge_jail_ignores(&active_cfg)?;
+    let feed_dirty = Arc::new(AtomicBool::new(false));
+    let mut initial_feed_manager = feeds::FeedManager::new(
+        active_cfg.feeds.clone(),
+        Arc::clone(&feed_dirty),
+        log_format,
+    );
+    let initial_feed_snap = initial_feed_manager.reload_all(log_format, true);
+    let initial_effective_ignores = match &initial_feed_snap {
+        Some(snap) if !snap.allow_v4.is_empty() || !snap.allow_v6.is_empty() => active_cfg
+            .global_ignores
+            .with_extra_cidrs(&snap.allow_v4, &snap.allow_v6),
+        _ => active_cfg.global_ignores.clone(),
+    };
     nft.init_with_options(
-        &active_cfg.global_ignores,
+        &initial_effective_ignores,
         &active_cfg.ignore_interfaces,
         enable_feeds,
     )?;
@@ -554,8 +567,10 @@ pub fn run_daemon(
     let nft_writer = NftWriterHandle::spawn(NftWriterConfig {
         nft,
         global_ignores: active_cfg.global_ignores.clone(),
+        jail_ignores,
         ignore_interfaces: active_cfg.ignore_interfaces.clone(),
         feeds: active_cfg.feeds.clone(),
+        preloaded_feeds: Some((initial_feed_manager, feed_dirty, initial_feed_snap)),
         ban_set_policy: active_cfg.ban_set_policy,
         log_format,
         signal_socket: active_cfg.signal_socket.clone(),
