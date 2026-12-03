@@ -78,14 +78,15 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     cargo test --workspace --release --locked --target "$(cat /tmp/musl-target)"
 
 # Cross-compilation stage: builds fully static Linux musl release binaries (x86_64 & aarch64)
-FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS cross-builder
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS cross-builder
+ARG BUILDARCH
 
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
-    CC_x86_64_unknown_linux_musl=musl-gcc \
-    CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
+    CC_x86_64_unknown_linux_musl=/usr/local/bin/cc-x86_64 \
+    CC_aarch64_unknown_linux_musl=/usr/local/bin/cc-aarch64
 
 WORKDIR /src
 
@@ -93,8 +94,17 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update \
-    && apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+    set -eu; \
+    apt-get update; \
+    if [ "${BUILDARCH}" = "arm64" ]; then \
+      apt-get install -y --no-install-recommends musl-tools gcc-x86-64-linux-gnu libc6-dev-amd64-cross; \
+      ln -sf /usr/bin/x86_64-linux-gnu-gcc /usr/local/bin/cc-x86_64; \
+      ln -sf /usr/bin/musl-gcc /usr/local/bin/cc-aarch64; \
+    else \
+      apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
+      ln -sf /usr/bin/musl-gcc /usr/local/bin/cc-x86_64; \
+      ln -sf /usr/bin/aarch64-linux-gnu-gcc /usr/local/bin/cc-aarch64; \
+    fi
 
 COPY rust-toolchain.toml ./
 RUN rustup target add \
@@ -156,7 +166,7 @@ LABEL org.opencontainers.image.title="spritz" \
 RUN --mount=type=cache,target=/var/cache/apk \
     apk add --cache-dir /var/cache/apk nftables \
     && addgroup -S -g 10001 spritz \
-    && install -d -m 0755 /etc/spritz/jails.d /var/lib/spritz /run \
+    && install -d -m 0755 /etc/spritz/jails.d /usr/share/spritz/jails /var/lib/spritz /run \
     && install -d -m 0750 -o 10001 -g 10001 /var/lib/spritz/feeds /run/spritz
 
 COPY --from=builder --chmod=0755 /usr/local/bin/spritz /usr/local/bin/spritz
@@ -200,12 +210,13 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean \
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update \
-    && apt-get install -y --no-install-recommends nftables iproute2 ca-certificates python3
+    && apt-get install -y --no-install-recommends nftables iproute2 ca-certificates python3 \
+    && install -d -m 0755 /etc/spritz
 
 COPY --from=builder --chmod=0755 /usr/local/bin/spritz /usr/local/bin/spritz
 COPY --from=builder --chmod=0755 /usr/local/bin/spritz-cloud /usr/local/bin/spritz-cloud
-COPY spritz.toml.example /etc/spritz/spritz.toml.example
-COPY cloud.toml.example /etc/spritz/cloud.toml.example
+COPY --chmod=0644 spritz.toml.example /etc/spritz/spritz.toml.example
+COPY --chmod=0644 cloud.toml.example /etc/spritz/cloud.toml.example
 
 ENTRYPOINT ["/usr/local/bin/spritz"]
 CMD ["run", "-c", "/etc/spritz/spritz.toml"]

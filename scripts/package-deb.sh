@@ -93,7 +93,7 @@ if [[ "${PACKAGE}" == "spritz" ]]; then
     "${PKG_ROOT}/usr/bin" \
     "${PKG_ROOT}/etc/spritz" \
     "${PKG_ROOT}/etc/spritz/jails.d" \
-    "${PKG_ROOT}/lib/systemd/system" \
+    "${PKG_ROOT}/usr/lib/systemd/system" \
     "${PKG_ROOT}/usr/share/spritz/jails" \
     "${PKG_ROOT}/usr/share/doc/spritz"
 
@@ -102,8 +102,8 @@ if [[ "${PACKAGE}" == "spritz" ]]; then
   install -m 0644 "${ROOT_DIR}"/jails/*.toml "${PKG_ROOT}/usr/share/spritz/jails/"
 
   sed 's|/usr/local/bin/spritz|/usr/bin/spritz|g' "${ROOT_DIR}/contrib/spritz.service" \
-    > "${PKG_ROOT}/lib/systemd/system/spritz.service"
-  chmod 0644 "${PKG_ROOT}/lib/systemd/system/spritz.service"
+    > "${PKG_ROOT}/usr/lib/systemd/system/spritz.service"
+  chmod 0644 "${PKG_ROOT}/usr/lib/systemd/system/spritz.service"
 
   install -m 0644 "${ROOT_DIR}/README.md" "${PKG_ROOT}/usr/share/doc/spritz/README.md"
   install -m 0644 "${ROOT_DIR}/CHANGELOG.md" "${PKG_ROOT}/usr/share/doc/spritz/CHANGELOG.md"
@@ -129,7 +129,7 @@ Depends: nftables
 Recommends: systemd
 Suggests: spritz-cloud
 Installed-Size: ${INSTALLED_SIZE}
-Maintainer: rescue-cats <https://github.com/rescue-cats/spritz>
+Maintainer: rescue-cats <noreply@github.com>
 Homepage: https://github.com/rescue-cats/spritz
 Description: Lightweight Fail2Ban replacement using Linux nftables timeout sets
  spritz tails log files and systemd-journald with linear-time Rust regexes
@@ -141,18 +141,18 @@ else
     "${PKG_ROOT}/DEBIAN" \
     "${PKG_ROOT}/usr/bin" \
     "${PKG_ROOT}/etc/spritz" \
-    "${PKG_ROOT}/lib/systemd/system" \
-    "${PKG_ROOT}/lib/systemd/system/spritz.service.d" \
+    "${PKG_ROOT}/usr/lib/systemd/system" \
+    "${PKG_ROOT}/usr/lib/systemd/system/spritz.service.d" \
     "${PKG_ROOT}/usr/share/doc/spritz-cloud"
 
   install -m 0755 "${BINARY}" "${PKG_ROOT}/usr/bin/spritz-cloud"
   install -m 0600 "${ROOT_DIR}/cloud.toml.example" "${PKG_ROOT}/etc/spritz/cloud.toml"
 
   sed 's|/usr/local/bin/spritz-cloud|/usr/bin/spritz-cloud|g' "${ROOT_DIR}/contrib/spritz-cloud.service" \
-    > "${PKG_ROOT}/lib/systemd/system/spritz-cloud.service"
-  chmod 0644 "${PKG_ROOT}/lib/systemd/system/spritz-cloud.service"
+    > "${PKG_ROOT}/usr/lib/systemd/system/spritz-cloud.service"
+  chmod 0644 "${PKG_ROOT}/usr/lib/systemd/system/spritz-cloud.service"
   install -m 0644 "${ROOT_DIR}/contrib/spritz-cloud-dropin.conf" \
-    "${PKG_ROOT}/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf"
+    "${PKG_ROOT}/usr/lib/systemd/system/spritz.service.d/10-spritz-cloud.conf"
 
   install -m 0644 "${ROOT_DIR}/packaging/deb/copyright" "${PKG_ROOT}/usr/share/doc/spritz-cloud/copyright"
 
@@ -174,7 +174,7 @@ Architecture: ${ARCH}
 Depends: spritz (>= ${DEB_VER})
 Recommends: systemd
 Installed-Size: ${INSTALLED_SIZE}
-Maintainer: rescue-cats <https://github.com/rescue-cats/spritz>
+Maintainer: rescue-cats <noreply@github.com>
 Homepage: https://github.com/rescue-cats/spritz
 Description: Unprivileged HTTPS threat feed sync companion for spritz
  spritz-cloud runs with zero Linux capabilities to fetch HTTPS threat
@@ -185,8 +185,18 @@ fi
 
 chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 
+# Generate DEBIAN/md5sums for all non-conffile regular files (Debian policy / dpkg --verify)
+(
+  cd "${PKG_ROOT}"
+  find . -type f ! -path './DEBIAN/*' ! -path './etc/*' -printf '%P\0' \
+    | LC_ALL=C sort -z \
+    | xargs -0 -r md5sum > "${PKG_ROOT}/DEBIAN/md5sums"
+)
+chmod 0644 "${PKG_ROOT}/DEBIAN/md5sums"
+
 mkdir -p "${OUT_DIR}"
 OUT_DEB="${OUT_DIR}/${PACKAGE}_${DEB_VER}_${ARCH}.deb"
-dpkg-deb --root-owner-group --build "${PKG_ROOT}" "${OUT_DEB}" >/dev/null
+# Force xz compression so packages built on Ubuntu CI remain compatible with Debian 11 / Ubuntu 20.04 (dpkg < 1.21.18)
+dpkg-deb --root-owner-group -Zxz --build "${PKG_ROOT}" "${OUT_DEB}" >/dev/null
 
 echo "Built ${OUT_DEB} ($(du -h "${OUT_DEB}" | awk '{print $1}'))"
