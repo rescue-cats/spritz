@@ -619,7 +619,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "spritz"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "clap",
  "ed25519-compact",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "spritz-cloud"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "clap",
  "ed25519-compact",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "spritz-proto"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "ed25519-compact",
  "ipnet",
