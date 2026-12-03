@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export DOCKER_BUILDKIT=1
 
 # End-to-end Docker test for Debian .deb packaging and GPG-signed APT repository installation:
 # 1. Builds static musl release binary via Docker

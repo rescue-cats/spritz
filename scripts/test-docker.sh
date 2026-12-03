@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export DOCKER_BUILDKIT=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTAINER_NAME="spritz-e2e-$$"
@@ -7,6 +8,7 @@ FEED_CONTAINER="spritz-feed-e2e-$$"
 E2E_IMAGE="spritz-e2e:test"
 TESTER_IMAGE="spritz-tester:test"
 RUNTIME_IMAGE="${SPRITZ_IMAGE:-spritz:latest}"
+CLOUD_RUNTIME_IMAGE="${SPRITZ_CLOUD_IMAGE:-spritz-cloud:latest}"
 
 cleanup() {
   docker rm -f "${CONTAINER_NAME}" "${FEED_CONTAINER}" >/dev/null 2>&1 || true
@@ -23,15 +25,19 @@ fail() {
 echo "==> [1/9] Compiling static musl release binary and running Cargo release + security exploit tests inside Docker..."
 docker build --target tester -t "${TESTER_IMAGE}" "${ROOT_DIR}"
 docker build --target runtime -t "${RUNTIME_IMAGE}" "${ROOT_DIR}"
+docker build --target runtime-cloud -t "${CLOUD_RUNTIME_IMAGE}" "${ROOT_DIR}"
 docker build --target e2e -t "${E2E_IMAGE}" "${ROOT_DIR}"
 
-echo "    Smoke-testing Alpine runtime image (${RUNTIME_IMAGE})..."
+echo "    Smoke-testing Alpine runtime image (${RUNTIME_IMAGE}) and scratch cloud runtime image (${CLOUD_RUNTIME_IMAGE})..."
 docker run --rm --entrypoint /bin/sh "${RUNTIME_IMAGE}" -c '
   set -e
   /usr/local/bin/spritz --version
   /usr/sbin/nft --version
   /usr/local/bin/spritz check -c /etc/spritz/spritz.toml.example
 ' >/dev/null || fail "Alpine runtime image smoke test failed"
+docker run --rm "${CLOUD_RUNTIME_IMAGE}" --version >/dev/null \
+  && docker run --rm "${CLOUD_RUNTIME_IMAGE}" check -c /etc/spritz/cloud.toml.example >/dev/null \
+  || fail "Scratch runtime-cloud image smoke test failed"
 
 echo "==> [2/9] Starting isolated spritz container (CAP_NET_ADMIN) with live TCP responder..."
 docker run -d \

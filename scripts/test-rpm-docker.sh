@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export DOCKER_BUILDKIT=1
 
 # End-to-end Docker test for RPM (.rpm) packaging, GPG-signed YUM/DNF repository hosting,
 # dnf installation, upgrade conffile preservation, and clean removal inside AlmaLinux 9:

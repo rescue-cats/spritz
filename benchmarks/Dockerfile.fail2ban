@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1
 # Minimal Debian Bookworm image with official fail2ban + nftables + pyinotify
 # Matches spritz's debian:bookworm-slim + nftables runtime base for apples-to-apples benchmarking.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-RUN apt-get update \
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
     && apt-get install -y --no-install-recommends \
         nftables \
         fail2ban \
         python3-pyinotify \
-    && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/run/fail2ban /var/lib/fail2ban /var/log
