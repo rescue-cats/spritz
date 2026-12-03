@@ -133,12 +133,7 @@ impl IpKey {
 
     /// Human-readable representation (shows CIDR suffix for prefix targets).
     pub fn display_cidr(&self) -> String {
-        match *self {
-            IpKey::V4(v4) => v4.to_string(),
-            IpKey::V4Prefix24(p) => format!("{}.{}.{}.0/24", p[0], p[1], p[2]),
-            IpKey::V6Prefix(prefix) => format!("{}/64", v6_prefix_to_addr(prefix)),
-            IpKey::V6Prefix48(prefix) => format!("{}/48", v6_prefix48_to_addr(prefix)),
-        }
+        self.to_string()
     }
 
     pub fn as_ip(&self) -> IpAddr {
@@ -153,7 +148,12 @@ impl IpKey {
 
 impl fmt::Display for IpKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.display_cidr())
+        match *self {
+            IpKey::V4(v4) => write!(f, "{v4}"),
+            IpKey::V4Prefix24(p) => write!(f, "{}.{}.{}.0/24", p[0], p[1], p[2]),
+            IpKey::V6Prefix(prefix) => write!(f, "{}/64", v6_prefix_to_addr(prefix)),
+            IpKey::V6Prefix48(prefix) => write!(f, "{}/48", v6_prefix48_to_addr(prefix)),
+        }
     }
 }
 
@@ -369,6 +369,19 @@ impl IgnoreList {
         include_defaults: bool,
         ignore_self: bool,
     ) -> Result<Self, String> {
+        let local_ips = if ignore_self {
+            discover_local_interface_ips()
+        } else {
+            Vec::new()
+        };
+        Self::from_options_with_local_ips(entries, include_defaults, &local_ips)
+    }
+
+    pub fn from_options_with_local_ips(
+        entries: &[String],
+        include_defaults: bool,
+        local_ips: &[IpAddr],
+    ) -> Result<Self, String> {
         let mut list = Self::default();
         if include_defaults {
             list.push_net(IpNet::V4(
@@ -382,10 +395,8 @@ impl IgnoreList {
                 Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
             ));
         }
-        if ignore_self {
-            for ip in discover_local_interface_ips() {
-                list.push_ip_raw(ip);
-            }
+        for &ip in local_ips {
+            list.push_ip_raw(ip);
         }
         for entry in entries {
             let net = parse_cidr_or_ip(entry)?;

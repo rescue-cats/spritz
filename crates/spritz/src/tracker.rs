@@ -132,6 +132,142 @@ fn duration_to_us(d: Duration) -> u64 {
     d.as_micros().min(u64::MAX as u128) as u64
 }
 
+/// Threshold above which idle hashmaps / queues reclaim capacity after pruning a flood.
+const SHRINK_CAP_THRESHOLD: usize = 4096;
+const SHRINK_MIN_CAP: usize = 1024;
+
+/// Shared bounded `IpKey` map with amortized O(1) least-recently-seen eviction,
+/// lazy tombstone compaction, and post-flood capacity shrinking.
+#[derive(Debug)]
+struct BoundedIpMap<V> {
+    max_tracked_ips: usize,
+    epoch: Option<Instant>,
+    entries: HashMap<IpKey, V>,
+    order: VecDeque<(IpKey, u64)>,
+    last_prune_us: Option<u64>,
+}
+
+impl<V> BoundedIpMap<V> {
+    fn new(max_tracked_ips: usize) -> Self {
+        Self {
+            max_tracked_ips: max_tracked_ips.max(1),
+            epoch: None,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            last_prune_us: None,
+        }
+    }
+
+    #[inline]
+    fn elapsed_us(&mut self, now: Instant) -> u64 {
+        let epoch = *self.epoch.get_or_insert(now);
+        duration_to_us(now.saturating_duration_since(epoch))
+    }
+
+    #[inline]
+    fn elapsed_us_readonly(&self, now: Instant) -> u64 {
+        self.epoch
+            .map(|ep| duration_to_us(now.saturating_duration_since(ep)))
+            .unwrap_or(0)
+    }
+
+    fn enforce_cap_with_prune(
+        &mut self,
+        protected: IpKey,
+        now_us: u64,
+        retain_fn: impl FnMut(&IpKey, &mut V) -> bool,
+        entry_ts: fn(&V) -> Option<u64>,
+    ) {
+        if self.entries.len() <= self.max_tracked_ips {
+            return;
+        }
+        // Rate-limit full-table sweeps to avoid O(N²) CPU DoS under high-rate IP floods.
+        let should_prune = self
+            .last_prune_us
+            .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
+            .unwrap_or(true);
+        if should_prune {
+            self.prune_us(now_us, retain_fn, entry_ts);
+        }
+        while self.entries.len() > self.max_tracked_ips {
+            self.evict_oldest_o1(Some(protected), entry_ts);
+        }
+    }
+
+    fn trim_to_cap(&mut self, entry_ts: fn(&V) -> Option<u64>) {
+        while self.entries.len() > self.max_tracked_ips {
+            self.evict_oldest_o1(None, entry_ts);
+        }
+    }
+
+    fn push_order(&mut self, key: IpKey, now_us: u64, entry_ts: fn(&V) -> Option<u64>) {
+        self.order.push_back((key, now_us));
+        // Bound stale tombstone accumulation in `order`.
+        let max_order = self.max_tracked_ips.saturating_mul(4).max(64);
+        if self.order.len() > max_order {
+            self.compact_order(entry_ts);
+        }
+    }
+
+    fn prune_us(
+        &mut self,
+        now_us: u64,
+        mut retain_fn: impl FnMut(&IpKey, &mut V) -> bool,
+        entry_ts: fn(&V) -> Option<u64>,
+    ) {
+        self.last_prune_us = Some(now_us);
+        self.entries.retain(|k, v| retain_fn(k, v));
+        if self.order.len() > self.entries.len() {
+            self.compact_order(entry_ts);
+        }
+        self.maybe_shrink();
+    }
+
+    fn maybe_shrink(&mut self) {
+        if self.entries.capacity() > SHRINK_CAP_THRESHOLD
+            && self.entries.len().saturating_mul(4) < self.entries.capacity()
+        {
+            self.entries
+                .shrink_to(self.entries.len().max(SHRINK_MIN_CAP));
+        }
+        if self.order.capacity() > SHRINK_CAP_THRESHOLD
+            && self.order.len().saturating_mul(4) < self.order.capacity()
+        {
+            self.order.shrink_to(self.order.len().max(SHRINK_MIN_CAP));
+        }
+    }
+
+    /// Amortized O(1) eviction of the least-recently-seen IP using a single HashMap entry lookup.
+    fn evict_oldest_o1(&mut self, protected: Option<IpKey>, entry_ts: fn(&V) -> Option<u64>) {
+        while let Some((candidate, ts)) = self.order.pop_front() {
+            if protected == Some(candidate) {
+                continue;
+            }
+            if let Entry::Occupied(occ) = self.entries.entry(candidate) {
+                if entry_ts(occ.get()) == Some(ts) {
+                    occ.remove();
+                    return;
+                }
+            }
+        }
+        // Fallback if queue was somehow drained while map still over cap.
+        if let Some(&any_key) = self.entries.keys().find(|&&k| protected != Some(k)) {
+            self.entries.remove(&any_key);
+        }
+    }
+
+    fn compact_order(&mut self, entry_ts: fn(&V) -> Option<u64>) {
+        if self.entries.is_empty() {
+            self.order.clear();
+            return;
+        }
+        let mut seen: HashSet<IpKey> = HashSet::with_capacity(self.entries.len());
+        self.order.retain(|(k, ts)| {
+            self.entries.get(k).and_then(entry_ts) == Some(*ts) && seen.insert(*k)
+        });
+    }
+}
+
 /// Ephemeral in-memory failure counter for a single jail.
 ///
 /// Tracks only *unbanned* failing IPs within `find_time`. Once an IP hits `max_retries`,
@@ -139,33 +275,21 @@ fn duration_to_us(d: Duration) -> u64 {
 ///
 /// Eviction when `max_tracked_ips` is reached is amortized O(1) via an age queue so
 /// distributed IP-spoofing floods cannot cause O(N²) CPU stalls. Timestamps are stored
-/// as compact `u64` microsecond offsets inside inline hit windows (zero per-IP heap
-/// allocations for `max_retries <= 5`).
+/// as compact `u64` microsecond offsets (zero heap allocation for single-hit IPs; a
+/// single boxed inline window for 2..=4 hits).
 #[derive(Debug)]
 pub struct FailureTracker {
     find_time_us: u64,
     max_retries: usize,
-    max_tracked_ips: usize,
-    epoch: Option<Instant>,
-    hits: HashMap<IpKey, HitWindow>,
-    order: VecDeque<(IpKey, u64)>,
-    last_prune_us: Option<u64>,
+    inner: BoundedIpMap<HitWindow>,
 }
-
-/// Threshold above which idle hashmaps / queues reclaim capacity after pruning a flood.
-const SHRINK_CAP_THRESHOLD: usize = 4096;
-const SHRINK_MIN_CAP: usize = 1024;
 
 impl FailureTracker {
     pub fn new(find_time: Duration, max_retries: usize, max_tracked_ips: usize) -> Self {
         Self {
             find_time_us: duration_to_us(find_time),
             max_retries: max_retries.max(1),
-            max_tracked_ips: max_tracked_ips.max(1),
-            epoch: None,
-            hits: HashMap::new(),
-            order: VecDeque::new(),
-            last_prune_us: None,
+            inner: BoundedIpMap::new(max_tracked_ips),
         }
     }
 
@@ -179,42 +303,24 @@ impl FailureTracker {
     ) {
         self.find_time_us = duration_to_us(find_time);
         self.max_retries = max_retries.max(1);
-        self.max_tracked_ips = max_tracked_ips.max(1);
-        let now_us = self.elapsed_us(now);
+        self.inner.max_tracked_ips = max_tracked_ips.max(1);
+        let now_us = self.inner.elapsed_us(now);
         self.prune_us(now_us);
-        while self.hits.len() > self.max_tracked_ips {
-            if let Some((candidate, ts)) = self.order.pop_front() {
-                if let Entry::Occupied(occ) = self.hits.entry(candidate) {
-                    if occ.get().back() == Some(ts) {
-                        occ.remove();
-                    }
-                }
-            } else if let Some(&any_key) = self.hits.keys().next() {
-                self.hits.remove(&any_key);
-            } else {
-                break;
-            }
-        }
-    }
-
-    #[inline]
-    fn elapsed_us(&mut self, now: Instant) -> u64 {
-        let epoch = *self.epoch.get_or_insert(now);
-        duration_to_us(now.saturating_duration_since(epoch))
+        self.inner.trim_to_cap(HitWindow::back);
     }
 
     /// Record a failed attempt at `now`.
     /// Returns `true` if `key` reached `max_retries` within `find_time` (and removes it from RAM).
     pub fn record_failure(&mut self, key: IpKey, now: Instant) -> bool {
         if self.max_retries <= 1 {
-            self.hits.remove(&key);
+            self.inner.entries.remove(&key);
             return true;
         }
 
-        let now_us = self.elapsed_us(now);
+        let now_us = self.inner.elapsed_us(now);
         let cutoff = now_us.checked_sub(self.find_time_us);
 
-        let (inserted_new, push_order) = match self.hits.entry(key) {
+        let (inserted_new, push_order) = match self.inner.entries.entry(key) {
             Entry::Occupied(mut occ) => {
                 let entry = occ.get_mut();
                 let prev_back = entry.back();
@@ -237,27 +343,23 @@ impl FailureTracker {
             }
         };
 
-        if inserted_new && self.hits.len() > self.max_tracked_ips {
-            // Rate-limit full-table sweeps to avoid O(N²) CPU DoS under high-rate IP floods.
-            let should_prune = self
-                .last_prune_us
-                .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
-                .unwrap_or(true);
-            if should_prune {
-                self.prune_us(now_us);
-            }
-            while self.hits.len() > self.max_tracked_ips {
-                self.evict_oldest_o1(key);
-            }
+        if inserted_new {
+            let find_time_us = self.find_time_us;
+            self.inner.enforce_cap_with_prune(
+                key,
+                now_us,
+                |_, window| {
+                    now_us
+                        .checked_sub(find_time_us)
+                        .map(|c| window.prune_before(c))
+                        .unwrap_or(true)
+                },
+                HitWindow::back,
+            );
         }
 
         if push_order {
-            self.order.push_back((key, now_us));
-            // Bound stale tombstone accumulation in `order`.
-            let max_order = self.max_tracked_ips.saturating_mul(4).max(64);
-            if self.order.len() > max_order {
-                self.compact_order();
-            }
+            self.inner.push_order(key, now_us, HitWindow::back);
         }
         false
     }
@@ -265,78 +367,33 @@ impl FailureTracker {
     /// Remove stale timestamps and empty IP entries older than `find_time`, and reclaim
     /// excess heap capacity after high-cardinality floods subside.
     pub fn prune(&mut self, now: Instant) {
-        let now_us = self.elapsed_us(now);
+        let now_us = self.inner.elapsed_us(now);
         self.prune_us(now_us);
     }
 
     fn prune_us(&mut self, now_us: u64) {
-        self.last_prune_us = Some(now_us);
-        if let Some(cutoff) = now_us.checked_sub(self.find_time_us) {
-            self.hits.retain(|_, window| window.prune_before(cutoff));
-        }
-        if self.order.len() > self.hits.len() {
-            self.compact_order();
-        }
-        self.maybe_shrink();
-    }
-
-    fn maybe_shrink(&mut self) {
-        if self.hits.capacity() > SHRINK_CAP_THRESHOLD
-            && self.hits.len().saturating_mul(4) < self.hits.capacity()
-        {
-            self.hits.shrink_to(self.hits.len().max(SHRINK_MIN_CAP));
-        }
-        if self.order.capacity() > SHRINK_CAP_THRESHOLD
-            && self.order.len().saturating_mul(4) < self.order.capacity()
-        {
-            self.order.shrink_to(self.order.len().max(SHRINK_MIN_CAP));
-        }
-    }
-
-    /// Amortized O(1) eviction of the least-recently-seen IP using a single HashMap entry lookup.
-    fn evict_oldest_o1(&mut self, protected: IpKey) {
-        while let Some((candidate, ts)) = self.order.pop_front() {
-            if candidate == protected {
-                continue;
-            }
-            if let Entry::Occupied(occ) = self.hits.entry(candidate) {
-                if occ.get().back() == Some(ts) {
-                    occ.remove();
-                    return;
-                }
-            }
-        }
-        // Fallback if queue was somehow drained while map still over cap.
-        if let Some(&any_key) = self.hits.keys().find(|&&k| k != protected) {
-            self.hits.remove(&any_key);
-        }
-    }
-
-    fn compact_order(&mut self) {
-        if self.hits.is_empty() {
-            self.order.clear();
-            return;
-        }
-        let mut seen: HashSet<IpKey> = HashSet::with_capacity(self.hits.len());
-        self.order.retain(|(k, ts)| {
-            self.hits.get(k).and_then(HitWindow::back) == Some(*ts) && seen.insert(*k)
-        });
+        let cutoff = now_us.checked_sub(self.find_time_us);
+        self.inner.prune_us(
+            now_us,
+            |_, window| cutoff.map(|c| window.prune_before(c)).unwrap_or(true),
+            HitWindow::back,
+        );
     }
 
     pub fn tracked_len(&self) -> usize {
-        self.hits.len()
+        self.inner.entries.len()
     }
 
     pub fn hits_capacity(&self) -> usize {
-        self.hits.capacity()
+        self.inner.entries.capacity()
     }
 
     pub fn order_len(&self) -> usize {
-        self.order.len()
+        self.inner.order.len()
     }
 
     pub fn order_capacity(&self) -> usize {
-        self.order.capacity()
+        self.inner.order.capacity()
     }
 }
 
@@ -351,11 +408,12 @@ pub struct EscalationTracker {
     multiplier: f64,
     max_ban_time: Duration,
     window_us: u64,
-    max_tracked_ips: usize,
-    epoch: Option<Instant>,
-    strikes: HashMap<IpKey, (u32, u64)>,
-    order: VecDeque<(IpKey, u64)>,
-    last_prune_us: Option<u64>,
+    inner: BoundedIpMap<(u32, u64)>,
+}
+
+#[inline]
+fn strike_ts(entry: &(u32, u64)) -> Option<u64> {
+    Some(entry.1)
 }
 
 impl EscalationTracker {
@@ -371,18 +429,8 @@ impl EscalationTracker {
             multiplier: multiplier.max(1.0),
             max_ban_time: max_ban_time.max(base_ban_time),
             window_us: duration_to_us(window),
-            max_tracked_ips: max_tracked_ips.max(1),
-            epoch: None,
-            strikes: HashMap::new(),
-            order: VecDeque::new(),
-            last_prune_us: None,
+            inner: BoundedIpMap::new(max_tracked_ips),
         }
-    }
-
-    #[inline]
-    fn elapsed_us(&mut self, now: Instant) -> u64 {
-        let epoch = *self.epoch.get_or_insert(now);
-        duration_to_us(now.saturating_duration_since(epoch))
     }
 
     /// Preview the escalated ban duration and strike count for `key` at `now` without mutating
@@ -393,12 +441,9 @@ impl EscalationTracker {
         now: Instant,
         extra_pending_strikes: u32,
     ) -> (Duration, u32) {
-        let now_us = self
-            .epoch
-            .map(|ep| duration_to_us(now.saturating_duration_since(ep)))
-            .unwrap_or(0);
+        let now_us = self.inner.elapsed_us_readonly(now);
         let cutoff = now_us.checked_sub(self.window_us);
-        let base_strike = match self.strikes.get(&key).copied() {
+        let base_strike = match self.inner.entries.get(&key).copied() {
             Some((prev_count, prev_ts)) if cutoff.map(|c| prev_ts >= c).unwrap_or(true) => {
                 prev_count.saturating_add(1)
             }
@@ -422,30 +467,18 @@ impl EscalationTracker {
         self.multiplier = multiplier.max(1.0);
         self.max_ban_time = max_ban_time.max(base_ban_time);
         self.window_us = duration_to_us(window);
-        self.max_tracked_ips = max_tracked_ips.max(1);
-        let now_us = self.elapsed_us(now);
+        self.inner.max_tracked_ips = max_tracked_ips.max(1);
+        let now_us = self.inner.elapsed_us(now);
         self.prune_us(now_us);
-        while self.strikes.len() > self.max_tracked_ips {
-            if let Some((candidate, ts)) = self.order.pop_front() {
-                if let Entry::Occupied(occ) = self.strikes.entry(candidate) {
-                    if occ.get().1 == ts {
-                        occ.remove();
-                    }
-                }
-            } else if let Some(&any_key) = self.strikes.keys().next() {
-                self.strikes.remove(&any_key);
-            } else {
-                break;
-            }
-        }
+        self.inner.trim_to_cap(strike_ts);
     }
 
     /// Record a ban for `key` at `now` and return `(escalated_duration, strike_count)`.
     pub fn record_ban(&mut self, key: IpKey, now: Instant) -> (Duration, u32) {
-        let now_us = self.elapsed_us(now);
+        let now_us = self.inner.elapsed_us(now);
         let cutoff = now_us.checked_sub(self.window_us);
 
-        let (strike, inserted_new, push_order) = match self.strikes.entry(key) {
+        let (strike, inserted_new, push_order) = match self.inner.entries.entry(key) {
             Entry::Occupied(mut occ) => {
                 let (prev_count, prev_ts) = *occ.get();
                 let next_strike = if cutoff.map(|c| prev_ts >= c).unwrap_or(true) {
@@ -462,26 +495,23 @@ impl EscalationTracker {
             }
         };
 
-        if inserted_new && self.strikes.len() > self.max_tracked_ips {
-            let should_prune = self
-                .last_prune_us
-                .map(|lp| now_us.saturating_sub(lp) >= ONE_SEC_US)
-                .unwrap_or(true);
-            if should_prune {
-                self.prune_us(now_us);
-            }
-            while self.strikes.len() > self.max_tracked_ips {
-                self.evict_oldest_o1(key);
-            }
+        if inserted_new {
+            let window_us = self.window_us;
+            self.inner.enforce_cap_with_prune(
+                key,
+                now_us,
+                |_, (_, ts)| {
+                    now_us
+                        .checked_sub(window_us)
+                        .map(|c| *ts >= c)
+                        .unwrap_or(true)
+                },
+                strike_ts,
+            );
         }
 
         if push_order {
-            self.order.push_back((key, now_us));
-
-            let max_order = self.max_tracked_ips.saturating_mul(4).max(64);
-            if self.order.len() > max_order {
-                self.compact_order();
-            }
+            self.inner.push_order(key, now_us, strike_ts);
         }
 
         let duration = self.compute_duration(strike);
@@ -503,76 +533,33 @@ impl EscalationTracker {
 
     /// Remove strike entries older than `window` and reclaim excess capacity after floods.
     pub fn prune(&mut self, now: Instant) {
-        let now_us = self.elapsed_us(now);
+        let now_us = self.inner.elapsed_us(now);
         self.prune_us(now_us);
     }
 
     fn prune_us(&mut self, now_us: u64) {
-        self.last_prune_us = Some(now_us);
-        if let Some(cutoff) = now_us.checked_sub(self.window_us) {
-            self.strikes.retain(|_, (_, ts)| *ts >= cutoff);
-        }
-        if self.order.len() > self.strikes.len() {
-            self.compact_order();
-        }
-        self.maybe_shrink();
-    }
-
-    fn maybe_shrink(&mut self) {
-        if self.strikes.capacity() > SHRINK_CAP_THRESHOLD
-            && self.strikes.len().saturating_mul(4) < self.strikes.capacity()
-        {
-            self.strikes
-                .shrink_to(self.strikes.len().max(SHRINK_MIN_CAP));
-        }
-        if self.order.capacity() > SHRINK_CAP_THRESHOLD
-            && self.order.len().saturating_mul(4) < self.order.capacity()
-        {
-            self.order.shrink_to(self.order.len().max(SHRINK_MIN_CAP));
-        }
-    }
-
-    fn evict_oldest_o1(&mut self, protected: IpKey) {
-        while let Some((candidate, ts)) = self.order.pop_front() {
-            if candidate == protected {
-                continue;
-            }
-            if let Entry::Occupied(occ) = self.strikes.entry(candidate) {
-                if occ.get().1 == ts {
-                    occ.remove();
-                    return;
-                }
-            }
-        }
-        if let Some(&any_key) = self.strikes.keys().find(|&&k| k != protected) {
-            self.strikes.remove(&any_key);
-        }
-    }
-
-    fn compact_order(&mut self) {
-        if self.strikes.is_empty() {
-            self.order.clear();
-            return;
-        }
-        let mut seen: HashSet<IpKey> = HashSet::with_capacity(self.strikes.len());
-        self.order
-            .retain(|(k, ts)| self.strikes.get(k).map(|(_, t)| *t) == Some(*ts) && seen.insert(*k));
+        let cutoff = now_us.checked_sub(self.window_us);
+        self.inner.prune_us(
+            now_us,
+            |_, (_, ts)| cutoff.map(|c| *ts >= c).unwrap_or(true),
+            strike_ts,
+        );
     }
 
     pub fn tracked_len(&self) -> usize {
-        self.strikes.len()
+        self.inner.entries.len()
     }
 
     pub fn strikes_capacity(&self) -> usize {
-        self.strikes.capacity()
+        self.inner.entries.capacity()
     }
 
     pub fn order_len(&self) -> usize {
-        self.order.len()
+        self.inner.order.len()
     }
 
     pub fn order_capacity(&self) -> usize {
-        self.order.capacity()
+        self.inner.order.capacity()
     }
 }
 
@@ -685,7 +672,7 @@ mod tests {
         let mut inline_tracker = FailureTracker::new(Duration::from_secs(60), 5, 100);
         assert!(!inline_tracker.record_failure(ip, t0));
         assert!(matches!(
-            inline_tracker.hits.get(&ip),
+            inline_tracker.inner.entries.get(&ip),
             Some(HitWindow::One(_))
         ));
 
@@ -694,7 +681,7 @@ mod tests {
             assert!(!inline_tracker.record_failure(ip, t0 + Duration::from_secs(s)));
         }
         assert!(matches!(
-            inline_tracker.hits.get(&ip),
+            inline_tracker.inner.entries.get(&ip),
             Some(HitWindow::Multi(m)) if matches!(m.as_ref(), MultiHits::Inline { len: 4, .. })
         ));
         assert!(inline_tracker.record_failure(ip, t0 + Duration::from_secs(4)));
@@ -706,7 +693,7 @@ mod tests {
             assert!(!heap_tracker.record_failure(ip, t0 + Duration::from_secs(s)));
         }
         assert!(matches!(
-            heap_tracker.hits.get(&ip),
+            heap_tracker.inner.entries.get(&ip),
             Some(HitWindow::Multi(m)) if matches!(m.as_ref(), MultiHits::Heap(q) if q.len() == 7)
         ));
         // Advance past the first 3 hits (t=0,1,2) so 4 remain (t=3,4,5,6), plus 1 new -> 5 (not banned yet)

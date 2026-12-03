@@ -814,13 +814,13 @@ impl CloudRuntime {
             cfg.webhooks.clone(),
             log_format,
             Arc::clone(&telemetry),
-        );
+        )?;
         let upstream_uploader = UpstreamUploaderHandle::spawn(
             post_agent,
             cfg.upstream.clone(),
             log_format,
             Arc::clone(&telemetry),
-        );
+        )?;
         let ipc_listener = match cfg.signal_socket.clone() {
             Some(sock) => Some(ActiveIpcListener::spawn(
                 sock,
@@ -878,59 +878,84 @@ impl CloudRuntime {
         self.last_telemetry_flush = Instant::now();
     }
 
+    fn log_reload_error(&self, err: &str) {
+        emit_log(
+            self.log_format,
+            "error",
+            "cloud_reload_error",
+            || {
+                format!(
+                    "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {err}"
+                )
+            },
+            || json!({ "error": err }),
+        );
+    }
+
     fn try_reload(&mut self, config_path: &Path, log_format_override: Option<LogFormat>) {
-        let new_cfg = match CloudConfig::from_file(config_path) {
+        let mut new_cfg = match CloudConfig::from_file(config_path) {
             Ok(c) if !c.feeds.is_empty() || c.signal_socket.is_some() => c,
             Ok(_) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        "[spritz-cloud] ERROR SIGHUP reload rejected: no enabled feeds or signal_socket (keeping previous config)".into()
-                    },
-                    || json!({ "error": "no enabled feeds or signal_socket found in cloud config" }),
-                );
+                self.log_reload_error("no enabled feeds or signal_socket found in cloud config");
                 return;
             }
             Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                            "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                        )
-                    },
-                    || json!({ "error": e }),
-                );
+                self.log_reload_error(&e);
                 return;
             }
         };
 
-        let (new_agent, new_post_agent) = match build_agents(
-            new_cfg.request_timeout,
-            new_cfg.ca_cert.as_deref(),
-        ) {
-            Ok(agents) => agents,
-            Err(e) => {
-                emit_log(
-                    self.log_format,
-                    "error",
-                    "cloud_reload_error",
-                    || {
-                        format!(
-                                "[spritz-cloud] ERROR SIGHUP reload rejected (keeping previous config): {e}"
-                            )
-                    },
-                    || json!({ "error": e }),
-                );
-                return;
-            }
-        };
+        let (new_agent, new_post_agent) =
+            match build_agents(new_cfg.request_timeout, new_cfg.ca_cert.as_deref()) {
+                Ok(agents) => agents,
+                Err(e) => {
+                    self.log_reload_error(&e);
+                    return;
+                }
+            };
 
         let new_log_format = log_format_override.unwrap_or(new_cfg.log_format);
+        // Rebind signal_socket only when its configured path actually changed. Bind the new
+        // socket BEFORE tearing down the working old listener so a bind error leaves the
+        // existing IPC listener operational and consistent with `self.cfg` and `self.telemetry`.
+        let socket_changed = self.ipc_listener.as_ref().map(|l| l.path.as_path())
+            != new_cfg.signal_socket.as_deref();
+        if socket_changed {
+            match new_cfg.signal_socket.clone() {
+                Some(sock) => match ActiveIpcListener::spawn(
+                    sock,
+                    Arc::clone(&self.shared_log_format),
+                    self.webhook_dispatcher.event_sender(),
+                    self.upstream_uploader.event_sender(),
+                    Arc::clone(&self.telemetry),
+                ) {
+                    Ok(new_listener) => {
+                        if let Some(old_ipc) = self.ipc_listener.replace(new_listener) {
+                            old_ipc.shutdown();
+                        }
+                    }
+                    Err(e) => {
+                        emit_log(
+                            self.log_format,
+                            "error",
+                            "cloud_reload_error",
+                            || {
+                                format!(
+                                    "[spritz-cloud] ERROR failed to bind new signal_socket on SIGHUP (keeping previous socket): {e}"
+                                )
+                            },
+                            || json!({ "error": e }),
+                        );
+                        new_cfg.signal_socket = self.ipc_listener.as_ref().map(|l| l.path.clone());
+                    }
+                },
+                None => {
+                    if let Some(old_ipc) = self.ipc_listener.take() {
+                        old_ipc.shutdown();
+                    }
+                }
+            }
+        }
         self.telemetry.apply_reload(&new_cfg);
         self.webhook_dispatcher.reload(
             new_post_agent.clone(),
@@ -939,36 +964,6 @@ impl CloudRuntime {
         );
         self.upstream_uploader
             .reload(new_post_agent, new_cfg.upstream.clone(), new_log_format);
-        // Rebind signal_socket only when its configured path actually changed.
-        let socket_changed = self.ipc_listener.as_ref().map(|l| l.path.as_path())
-            != new_cfg.signal_socket.as_deref();
-        if socket_changed {
-            if let Some(old_ipc) = self.ipc_listener.take() {
-                old_ipc.shutdown();
-            }
-            if let Some(sock) = new_cfg.signal_socket.clone() {
-                match ActiveIpcListener::spawn(
-                    sock,
-                    Arc::clone(&self.shared_log_format),
-                    self.webhook_dispatcher.event_sender(),
-                    self.upstream_uploader.event_sender(),
-                    Arc::clone(&self.telemetry),
-                ) {
-                    Ok(listener) => self.ipc_listener = Some(listener),
-                    Err(e) => {
-                        emit_log(
-                            self.log_format,
-                            "error",
-                            "cloud_reload_error",
-                            || {
-                                format!("[spritz-cloud] ERROR failed to bind new signal_socket on SIGHUP: {e}")
-                            },
-                            || json!({ "error": e }),
-                        );
-                    }
-                }
-            }
-        }
 
         // Preserve monotonic anti-rollback serials for surviving feeds whose identity matches
         // and whose trusted signing keys overlap, and carry forward ETag/Last-Modified for
@@ -1104,7 +1099,7 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
 
         let now = Instant::now();
         for idx in 0..rt.cfg.feeds.len() {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.load(Ordering::Relaxed) || reload_requested.load(Ordering::Relaxed) {
                 break;
             }
             if now < rt.next_due[idx] {
@@ -1183,6 +1178,7 @@ fn run_daemon(config_path: &Path, log_format_override: Option<LogFormat>) -> Res
                     rt.next_due[idx] = Instant::now() + retry;
                 }
             }
+            rt.flush_telemetry(false);
         }
 
         rt.flush_telemetry(false);

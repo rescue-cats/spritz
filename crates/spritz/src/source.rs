@@ -679,7 +679,9 @@ fn poll_managed_file(
                     );
                 }
                 if let Some(ref mut open) = f.current {
-                    open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
+                    if open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool) {
+                        return true;
+                    }
                     open.flush_partial(f.source_id, tx, pool);
                 }
                 f.current = None;
@@ -711,9 +713,15 @@ fn poll_managed_file(
                 }
                 Some(ref mut open) => {
                     if meta.dev() != open.dev || meta.ino() != open.ino {
-                        // Inode rotated (e.g. logrotate rename + create): finish draining old fd first.
-                        open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool);
+                        // Inode rotated (e.g. logrotate rename + create): finish draining old fd
+                        // to EOF across round-robin turns before switching to the new file.
+                        if open.drain_lines(read_buf, f.source_id, tx, shutdown, log_format, pool) {
+                            return true;
+                        }
                         open.flush_partial(f.source_id, tx, pool);
+                        if shutdown.load(Ordering::Relaxed) {
+                            return false;
+                        }
                         if let Ok(mut new_open) = OpenFile::open(&f.path, false) {
                             emit_log(
                                 log_format,

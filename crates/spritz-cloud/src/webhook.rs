@@ -13,7 +13,7 @@ use serde_json::Value;
 use spritz_proto::ipc::IpcEvent;
 use ureq::Agent;
 
-use crate::config::{LogFormat, WebhookConfig, WebhookEventKind, WebhookFormat};
+use crate::config::{matches_event_filter, LogFormat, WebhookConfig, WebhookFormat};
 use crate::emit_log;
 use crate::metrics::CloudTelemetry;
 use crate::sync::redact_url_for_log;
@@ -49,7 +49,7 @@ impl WebhookDispatcherHandle {
         webhooks: Vec<WebhookConfig>,
         log_format: LogFormat,
         telemetry: Arc<CloudTelemetry>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<WebhookCommand>(WEBHOOK_QUEUE_CAP);
         let reload_slot: Arc<Mutex<Option<WebhookReload>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
@@ -69,14 +69,14 @@ impl WebhookDispatcherHandle {
                     telemetry,
                 );
             })
-            .expect("failed to spawn webhook dispatcher thread");
-        Self {
+            .map_err(|e| format!("failed to spawn webhook dispatcher thread: {e}"))?;
+        Ok(Self {
             tx: Some(tx),
             reload_slot,
             stop,
             active,
             handle: Some(handle),
-        }
+        })
     }
 
     /// Clone a non-blocking sender for the IPC listener thread.
@@ -272,21 +272,7 @@ fn run_dispatcher(
 }
 
 pub fn matches_webhook_filter(event: &IpcEvent, cfg: &WebhookConfig) -> bool {
-    match event {
-        IpcEvent::Ban { jail, strike, .. } => {
-            if !cfg.events.contains(&WebhookEventKind::Ban) {
-                return false;
-            }
-            if *strike < cfg.min_strike {
-                return false;
-            }
-            if !cfg.jails.is_empty() && !cfg.jails.iter().any(|j| j == jail) {
-                return false;
-            }
-            true
-        }
-        IpcEvent::StatusSnapshot { .. } => cfg.events.contains(&WebhookEventKind::Status),
-    }
+    matches_event_filter(event, &cfg.events, &cfg.jails, cfg.min_strike)
 }
 
 #[cfg(test)]
@@ -450,6 +436,7 @@ pub fn send_webhook(agent: &Agent, cfg: &WebhookConfig, event: &IpcEvent) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::WebhookEventKind;
     use spritz_proto::ipc::IPC_PROTOCOL_VERSION;
 
     #[test]
