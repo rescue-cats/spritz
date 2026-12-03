@@ -608,7 +608,11 @@ fn ensure_parent_watch(
     log_format: LogFormat,
 ) -> bool {
     let Some(cur_id) = dir_dev_ino(parent) else {
-        watched_dirs.remove(parent);
+        if watched_dirs.remove(parent).is_some() {
+            if let Some(ref mut w) = watcher {
+                let _ = w.unwatch(parent);
+            }
+        }
         return false;
     };
     if watched_dirs.get(parent) == Some(&cur_id) {
@@ -1137,9 +1141,9 @@ fn run_journald_tailer(
 
         match child_res {
             Ok(mut child) => {
+                let spawned_at = Instant::now();
                 let stdout = child.stdout.take();
                 let handle = children.register(child);
-                backoff = Duration::from_secs(1);
 
                 let stream_ok = match stdout {
                     Some(out) => {
@@ -1162,6 +1166,9 @@ fn run_journald_tailer(
 
                 if shutdown.load(Ordering::Relaxed) || !stream_ok {
                     break;
+                }
+                if spawned_at.elapsed() >= Duration::from_secs(10) {
+                    backoff = Duration::from_secs(1);
                 }
                 emit_log(
                     log_format,

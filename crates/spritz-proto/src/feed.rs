@@ -149,7 +149,7 @@ impl From<RegularFileError> for FeedError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedPolicy {
     pub feed_id: Option<String>,
     pub min_v4_prefix: u8,
@@ -498,7 +498,15 @@ pub fn verify_feed_signature_any(
     let sig = Signature::from_slice(&sig_bytes)
         .map_err(|e| FeedError::InvalidSignature(format!("invalid Ed25519 signature: {e}")))?;
 
-    let payload = build_signed_payload(feed_bytes, feed_id, sig_key_id, serial, expires_at);
+    let header = build_signed_header(feed_id, sig_key_id, serial, expires_at);
+    let verify_with_pk = |pk: &PublicKey| -> bool {
+        let Ok(mut st) = pk.verify_incremental(&sig) else {
+            return false;
+        };
+        st.absorb(header.as_bytes());
+        st.absorb(feed_bytes);
+        st.verify().is_ok()
+    };
     let matched_key_id = if let Some(kid) = sig_key_id {
         let kid_lower = kid.to_ascii_lowercase();
         let (_, pk) = trusted_keys
@@ -507,15 +515,16 @@ pub fn verify_feed_signature_any(
             .ok_or_else(|| {
                 FeedError::InvalidSignature(format!("unknown or untrusted key_id '{kid}'"))
             })?;
-        pk.verify(&payload, &sig)
-            .map_err(|_| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?;
+        if !verify_with_pk(pk) {
+            return Err(FeedError::InvalidSignature(
+                "cryptographic signature mismatch".into(),
+            ));
+        }
         kid_lower
     } else {
         trusted_keys
             .iter()
-            .find_map(|(trusted_kid, pk)| {
-                pk.verify(&payload, &sig).ok().map(|()| trusted_kid.clone())
-            })
+            .find_map(|(trusted_kid, pk)| verify_with_pk(pk).then(|| trusted_kid.clone()))
             .ok_or_else(|| FeedError::InvalidSignature("cryptographic signature mismatch".into()))?
     };
 
@@ -767,6 +776,23 @@ fn validate_key_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn build_signed_header(
+    feed_id: &str,
+    key_id: Option<&str>,
+    serial: u64,
+    expires_at: u64,
+) -> String {
+    match key_id {
+        Some(kid) => format!(
+            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nkey_id:{kid}\nserial:{serial}\nexpires_at:{expires_at}\n"
+        ),
+        None => format!(
+            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n"
+        ),
+    }
+}
+
+#[cfg(any(test, feature = "signing"))]
 fn build_signed_payload(
     feed_bytes: &[u8],
     feed_id: &str,
@@ -774,14 +800,7 @@ fn build_signed_payload(
     serial: u64,
     expires_at: u64,
 ) -> Vec<u8> {
-    let header = match key_id {
-        Some(kid) => format!(
-            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nkey_id:{kid}\nserial:{serial}\nexpires_at:{expires_at}\n"
-        ),
-        None => format!(
-            "{SIG_DOMAIN_PREFIX}\nfeed:{feed_id}\nserial:{serial}\nexpires_at:{expires_at}\n"
-        ),
-    };
+    let header = build_signed_header(feed_id, key_id, serial, expires_at);
     let mut out = Vec::with_capacity(header.len() + feed_bytes.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(feed_bytes);

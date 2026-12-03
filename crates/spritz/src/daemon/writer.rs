@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -65,6 +66,9 @@ struct PendingWriterBan {
 #[derive(Default)]
 struct ActiveBanState {
     bans: HashMap<IpKey, Instant>,
+    /// Lazy-tombstone min-heap ordered by expiry deadline for amortized O(k log N) pruning and
+    /// soonest-to-expire eviction (avoids O(N) scans and ~2 MiB per-batch Vec allocations at cap).
+    expiry_heap: BinaryHeap<Reverse<(Instant, IpKey)>>,
     v6_48_children: HashMap<IpKey, HashSet<IpKey>>,
     v4_24_children: HashMap<IpKey, HashSet<IpKey>>,
 }
@@ -76,8 +80,20 @@ impl ActiveBanState {
 
     fn clear(&mut self) {
         self.bans.clear();
+        self.expiry_heap.clear();
         self.v6_48_children.clear();
         self.v4_24_children.clear();
+    }
+
+    fn compact_expiry_heap(&mut self) {
+        self.expiry_heap.clear();
+        self.expiry_heap
+            .extend(self.bans.iter().map(|(&k, &until)| Reverse((until, k))));
+        if self.expiry_heap.capacity() > 4096
+            && self.expiry_heap.len().saturating_mul(4) < self.expiry_heap.capacity()
+        {
+            self.expiry_heap.shrink_to(self.bans.len().max(1024));
+        }
     }
 
     fn is_covered(&self, key: IpKey, now: Instant, ban_time: Duration) -> bool {
@@ -150,18 +166,26 @@ impl ActiveBanState {
                 self.clear();
             }
         }
-        let inserted = match self.bans.get_mut(&key) {
+        let (inserted, updated) = match self.bans.get_mut(&key) {
             Some(prev) => {
                 if until > *prev {
                     *prev = until;
+                    (false, true)
+                } else {
+                    (false, false)
                 }
-                false
             }
             None => {
                 self.bans.insert(key, until);
-                true
+                (true, true)
             }
         };
+        if updated {
+            self.expiry_heap.push(Reverse((until, key)));
+            if self.expiry_heap.len() > self.bans.len().saturating_mul(4).max(1024) {
+                self.compact_expiry_heap();
+            }
+        }
         if inserted {
             if let Some(p) = key.parent_v6_48() {
                 self.v6_48_children.entry(p).or_default().insert(key);
@@ -192,14 +216,17 @@ impl ActiveBanState {
     }
 
     fn prune(&mut self, now: Instant) {
-        let mut expired = Vec::new();
-        for (&k, &until) in &self.bans {
-            if until <= now {
-                expired.push(k);
+        while let Some(&Reverse((until, key))) = self.expiry_heap.peek() {
+            if until > now {
+                break;
+            }
+            self.expiry_heap.pop();
+            if self.bans.get(&key) == Some(&until) {
+                self.remove(key);
             }
         }
-        for k in expired {
-            self.remove(k);
+        if self.expiry_heap.len() > self.bans.len().saturating_mul(4).max(1024) {
+            self.compact_expiry_heap();
         }
         if self.bans.capacity() > 4096 && self.bans.len().saturating_mul(4) < self.bans.capacity() {
             self.bans.shrink_to(self.bans.len().max(1024));
@@ -220,7 +247,7 @@ impl ActiveBanState {
 
     /// Select up to `count` soonest-to-expire entries not in `excluded` for fail-closed eviction.
     fn pick_soonest_evictions(
-        &self,
+        &mut self,
         count: usize,
         excluded: &HashSet<IpKey>,
         out: &mut Vec<IpKey>,
@@ -228,21 +255,28 @@ impl ActiveBanState {
         if count == 0 || self.bans.is_empty() {
             return;
         }
-        let mut candidates: Vec<(Instant, IpKey)> = self
-            .bans
-            .iter()
-            .filter(|(k, _)| !excluded.contains(k))
-            .map(|(&k, &until)| (until, k))
-            .collect();
-        if candidates.is_empty() {
-            return;
+        let target_len = out.len().saturating_add(count);
+        let mut repush: Vec<Reverse<(Instant, IpKey)>> =
+            Vec::with_capacity(count.saturating_add(excluded.len()).min(256));
+        while out.len() < target_len {
+            let Some(entry @ Reverse((until, key))) = self.expiry_heap.pop() else {
+                break;
+            };
+            // Skip stale tombstones from evicted/updated entries.
+            if self.bans.get(&key) != Some(&until) {
+                continue;
+            }
+            // Keep popped live entries in `repush` so a failed `nft` commit never loses track of
+            // them; on a successful commit `self.remove(evicted)` turns them into cheap tombstones.
+            repush.push(entry);
+            if excluded.contains(&key) {
+                continue;
+            }
+            out.push(key);
         }
-        let take = count.min(candidates.len());
-        if take < candidates.len() {
-            candidates.select_nth_unstable_by_key(take, |&(until, _)| until);
-            candidates.truncate(take);
+        for entry in repush {
+            self.expiry_heap.push(entry);
         }
-        out.extend(candidates.into_iter().map(|(_, k)| k));
     }
 }
 
@@ -789,12 +823,16 @@ impl NftWriterState {
         };
 
         apply_res?;
+        let had_feeds = self.enable_feeds;
         self.nft = req.nft;
         self.base_global_ignores = req.ignores;
         self.effective_ignores = combined_ignores;
         self.jail_ignores = req.jail_ignores;
         self.ignore_interfaces = req.ignore_interfaces;
         self.enable_feeds = enable_feeds;
+        if had_feeds && !enable_feeds {
+            let _ = self.nft.delete_feed_sets();
+        }
         self.feed_manager = new_feed_manager;
         self.last_feeds = FeedSnapshot {
             block_v4: Vec::new(),

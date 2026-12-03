@@ -238,22 +238,60 @@ pub fn parse_cidr_or_ip(s: &str) -> Result<IpNet, String> {
 }
 
 /// Discover all local interface IPv4 and IPv6 addresses assigned to the current host/netns
-/// by reading Linux procfs (`/proc/net/fib_trie` and `/proc/net/if_inet6`) with zero C FFI.
+/// by streaming Linux procfs (`/proc/net/fib_trie` and `/proc/net/if_inet6`) with zero C FFI.
 pub fn discover_local_interface_ips() -> Vec<IpAddr> {
+    use std::io::{BufRead, BufReader};
+
     let mut ips = Vec::new();
-    if let Ok(content) = fs::read_to_string("/proc/net/fib_trie") {
-        ips.extend(
-            parse_fib_trie_local_v4(&content)
-                .into_iter()
-                .map(IpAddr::V4),
-        );
+    if let Ok(file) = fs::File::open("/proc/net/fib_trie") {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut last_ip: Option<Ipv4Addr> = None;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(ip) = step_fib_trie_line(&line, &mut last_ip) {
+                ips.push(IpAddr::V4(ip));
+            }
+            line.clear();
+        }
     }
-    if let Ok(content) = fs::read_to_string("/proc/net/if_inet6") {
-        ips.extend(parse_if_inet6(&content).into_iter().map(IpAddr::V6));
+    if let Ok(file) = fs::File::open("/proc/net/if_inet6") {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(ip) = parse_if_inet6_line(&line) {
+                ips.push(IpAddr::V6(ip));
+            }
+            line.clear();
+        }
     }
     ips.sort();
     ips.dedup();
     ips
+}
+
+fn step_fib_trie_line(line: &str, last_ip: &mut Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("|-- ")
+        .or_else(|| trimmed.strip_prefix("+-- "))
+    {
+        let token = rest.split_whitespace().next().unwrap_or("");
+        *last_ip = Ipv4Addr::from_str(token).ok();
+        None
+    } else if trimmed == "/32 host LOCAL" {
+        *last_ip
+    } else {
+        None
+    }
+}
+
+fn parse_if_inet6_line(line: &str) -> Option<Ipv6Addr> {
+    let hex = line.split_whitespace().next()?;
+    if hex.len() == 32 {
+        u128::from_str_radix(hex, 16).ok().map(Ipv6Addr::from)
+    } else {
+        None
+    }
 }
 
 /// Parse `/32 host LOCAL` IPv4 interface addresses from `/proc/net/fib_trie`.
@@ -262,17 +300,8 @@ pub fn parse_fib_trie_local_v4(content: &str) -> Vec<Ipv4Addr> {
     let mut last_ip: Option<Ipv4Addr> = None;
 
     for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("|-- ")
-            .or_else(|| trimmed.strip_prefix("+-- "))
-        {
-            let token = rest.split_whitespace().next().unwrap_or("");
-            last_ip = Ipv4Addr::from_str(token).ok();
-        } else if trimmed == "/32 host LOCAL" {
-            if let Some(ip) = last_ip {
-                result.push(ip);
-            }
+        if let Some(ip) = step_fib_trie_line(line, &mut last_ip) {
+            result.push(ip);
         }
     }
 
@@ -285,12 +314,8 @@ pub fn parse_fib_trie_local_v4(content: &str) -> Vec<Ipv4Addr> {
 pub fn parse_if_inet6(content: &str) -> Vec<Ipv6Addr> {
     let mut result = Vec::new();
     for line in content.lines() {
-        if let Some(hex) = line.split_whitespace().next() {
-            if hex.len() == 32 {
-                if let Ok(bits) = u128::from_str_radix(hex, 16) {
-                    result.push(Ipv6Addr::from(bits));
-                }
-            }
+        if let Some(ip) = parse_if_inet6_line(line) {
+            result.push(ip);
         }
     }
     result.sort();
@@ -391,10 +416,8 @@ impl IgnoreList {
     }
 
     fn normalize(&mut self) {
-        self.v4.sort();
-        self.v4.dedup();
-        self.v6.sort();
-        self.v6.dedup();
+        self.v4 = Ipv4Net::aggregate(&self.v4);
+        self.v6 = Ipv6Net::aggregate(&self.v6);
 
         self.v4_ranges = merge_ranges(
             self.v4

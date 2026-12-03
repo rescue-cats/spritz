@@ -114,7 +114,8 @@ impl HitWindow {
                         buf[n] = ts;
                         *len = (n + 1) as u8;
                     } else {
-                        let mut q = VecDeque::with_capacity(max_retries);
+                        let init_cap = max_retries.saturating_sub(1).clamp(INLINE_HITS + 1, 16);
+                        let mut q = VecDeque::with_capacity(init_cap);
                         q.extend(buf.iter().copied());
                         q.push_back(ts);
                         **m = MultiHits::Heap(q);
@@ -270,11 +271,12 @@ impl FailureTracker {
 
     fn prune_us(&mut self, now_us: u64) {
         self.last_prune_us = Some(now_us);
-        let Some(cutoff) = now_us.checked_sub(self.find_time_us) else {
-            return;
-        };
-        self.hits.retain(|_, window| window.prune_before(cutoff));
-        self.compact_order();
+        if let Some(cutoff) = now_us.checked_sub(self.find_time_us) {
+            self.hits.retain(|_, window| window.prune_before(cutoff));
+        }
+        if self.order.len() > self.hits.len() {
+            self.compact_order();
+        }
         self.maybe_shrink();
     }
 
@@ -311,6 +313,10 @@ impl FailureTracker {
     }
 
     fn compact_order(&mut self) {
+        if self.hits.is_empty() {
+            self.order.clear();
+            return;
+        }
         let mut seen: HashSet<IpKey> = HashSet::with_capacity(self.hits.len());
         self.order.retain(|(k, ts)| {
             self.hits.get(k).and_then(HitWindow::back) == Some(*ts) && seen.insert(*k)
@@ -503,11 +509,12 @@ impl EscalationTracker {
 
     fn prune_us(&mut self, now_us: u64) {
         self.last_prune_us = Some(now_us);
-        let Some(cutoff) = now_us.checked_sub(self.window_us) else {
-            return;
-        };
-        self.strikes.retain(|_, (_, ts)| *ts >= cutoff);
-        self.compact_order();
+        if let Some(cutoff) = now_us.checked_sub(self.window_us) {
+            self.strikes.retain(|_, (_, ts)| *ts >= cutoff);
+        }
+        if self.order.len() > self.strikes.len() {
+            self.compact_order();
+        }
         self.maybe_shrink();
     }
 
@@ -543,6 +550,10 @@ impl EscalationTracker {
     }
 
     fn compact_order(&mut self) {
+        if self.strikes.is_empty() {
+            self.order.clear();
+            return;
+        }
         let mut seen: HashSet<IpKey> = HashSet::with_capacity(self.strikes.len());
         self.order
             .retain(|(k, ts)| self.strikes.get(k).map(|(_, t)| *t) == Some(*ts) && seen.insert(*k));
