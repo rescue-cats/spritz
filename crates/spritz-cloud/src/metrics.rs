@@ -29,6 +29,8 @@ pub struct FeedHealth {
     pub sync_updated_total: u64,
     pub sync_not_modified_total: u64,
     pub sync_error_total: u64,
+    #[serde(default)]
+    pub sync_auth_error_total: u64,
 }
 
 impl Default for FeedHealth {
@@ -44,6 +46,7 @@ impl Default for FeedHealth {
             sync_updated_total: 0,
             sync_not_modified_total: 0,
             sync_error_total: 0,
+            sync_auth_error_total: 0,
         }
     }
 }
@@ -258,10 +261,21 @@ impl CloudTelemetry {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ts = now_unix();
         let entry = get_or_insert_str(&mut guard.feeds, feed);
-        entry.last_outcome = "error".into();
+        let is_401 = err.contains("HTTP 401");
+        let is_403 = err.contains("HTTP 403");
+        entry.last_outcome = if is_401 {
+            "unauthorized".into()
+        } else if is_403 {
+            "forbidden".into()
+        } else {
+            "error".into()
+        };
         entry.last_error = Some(truncate_error(err));
         entry.consecutive_failures = consecutive_failures;
         entry.sync_error_total = entry.sync_error_total.saturating_add(1);
+        if is_401 || is_403 {
+            entry.sync_auth_error_total = entry.sync_auth_error_total.saturating_add(1);
+        }
         guard.updated_at_unix = ts;
         self.dirty.store(true, Ordering::Release);
     }
@@ -588,6 +602,11 @@ pub fn render_prometheus(snap: &CloudStatusSnapshot) -> String {
                 "spritz_cloud_feed_sync_total{{feed=\"{lbl}\",outcome=\"error\"}} {}",
                 f.sync_error_total
             );
+            let _ = writeln!(
+                out,
+                "spritz_cloud_feed_sync_total{{feed=\"{lbl}\",outcome=\"auth_error\"}} {}",
+                f.sync_auth_error_total
+            );
         }
     }
 
@@ -740,6 +759,13 @@ pub fn render_human_status(snap: &CloudStatusSnapshot) -> String {
                 "{:<24} {:<13} {:>8} {:>8} {:>10} {:>6}",
                 name, f.last_outcome, f.v4_cidrs, f.v6_cidrs, serial, f.consecutive_failures
             );
+            if f.last_outcome == "unauthorized" || f.last_outcome == "forbidden" {
+                let _ = writeln!(
+                    out,
+                    "  [entitlement/auth error] {}: check token validity or subscription scope",
+                    f.last_error.as_deref().unwrap_or(&f.last_outcome)
+                );
+            }
         }
     }
 
@@ -843,5 +869,18 @@ node_id = "edge-01"
         let human = render_human_status(&loaded);
         assert!(human.contains("community"));
         assert!(human.contains("edge-01"));
+
+        // Verify 401/403 entitlement errors are classified distinctly in status & Prometheus.
+        tel.record_feed_error(
+            "community",
+            "HTTP 403 while fetching 'https://hub.example.invalid'",
+            1,
+        );
+        let snap_403 = tel.snapshot();
+        assert_eq!(snap_403.feeds["community"].last_outcome, "forbidden");
+        assert_eq!(snap_403.feeds["community"].sync_auth_error_total, 1);
+        assert!(render_prometheus(&snap_403)
+            .contains("spritz_cloud_feed_sync_total{feed=\"community\",outcome=\"auth_error\"} 1"));
+        assert!(render_human_status(&snap_403).contains("[entitlement/auth error]"));
     }
 }

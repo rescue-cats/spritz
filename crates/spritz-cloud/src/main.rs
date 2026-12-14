@@ -1,4 +1,5 @@
 mod config;
+mod enroll;
 mod metrics;
 mod sync;
 mod upstream;
@@ -25,7 +26,8 @@ use spritz_proto::ipc::{IpcEvent, SignalListener, IPC_PROTOCOL_VERSION};
 use spritz_proto::util::{format_utc_rfc3339, parse_duration_nonzero, read_regular_file_bounded};
 use ureq::Agent;
 
-use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH};
+use config::{CloudConfig, LogFormat, DEFAULT_CLOUD_CONFIG_PATH, DEFAULT_FEEDS_DIR};
+use enroll::{read_enroll_token, run_enroll, EnrollOptions, DEFAULT_ENROLL_TOKEN_OUT_PATH};
 use metrics::{load_status_snapshot, render_human_status, render_prometheus, CloudTelemetry};
 use sync::{
     atomic_write_file_mode, build_agent, build_agents, build_no_redirect_agent, redact_url_for_log,
@@ -163,6 +165,42 @@ enum Commands {
         /// Path to the CIDR feed file (companion `<feed-file>.sig` is read automatically)
         feed_file: PathBuf,
     },
+    /// Enroll this node with a spritz-hub via authenticated GET /v1/manifest
+    Enroll {
+        /// HTTPS origin of the spritz-hub server (e.g. https://hub.example.com)
+        #[arg(long)]
+        hub: String,
+        /// Path to a file containing the subscriber Bearer token (preferred over stdin/env)
+        #[arg(long, conflicts_with = "token_env")]
+        token_file: Option<PathBuf>,
+        /// Environment variable holding the subscriber Bearer token (default: SPRITZ_ENROLL_TOKEN)
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Destination path to write the mode-0600 bearer_token_file
+        #[arg(long, default_value = DEFAULT_ENROLL_TOKEN_OUT_PATH)]
+        out_token_file: PathBuf,
+        /// Destination path to write the generated cloud.toml
+        #[arg(short, long, default_value = DEFAULT_CLOUD_CONFIG_PATH)]
+        cloud_config: PathBuf,
+        /// Optional path to write the matching spritz.toml [feeds.*] snippet
+        #[arg(long)]
+        spritz_feeds_snippet: Option<PathBuf>,
+        /// Directory where synced feed files are stored
+        #[arg(long, default_value = DEFAULT_FEEDS_DIR)]
+        output_dir: PathBuf,
+        /// Optional custom CA certificate bundle PEM for internal hubs
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Pin one or more expected 64-char hex Ed25519 feed signing public keys
+        #[arg(long = "pin-pubkey")]
+        pin_pubkeys: Vec<String>,
+        /// Opt in to sharing ban signals upstream (disabled by default for privacy)
+        #[arg(long)]
+        contribute: bool,
+        /// Overwrite existing cloud.toml / token / snippet files
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn log_format_to_u8(fmt: LogFormat) -> u8 {
@@ -293,6 +331,55 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Commands::Sync { config, feed } => run_sync_once(&config, feed.as_deref()),
         Commands::Run { config, log_format } => run_daemon(&config, log_format),
+        Commands::Enroll {
+            hub,
+            token_file,
+            token_env,
+            out_token_file,
+            cloud_config,
+            spritz_feeds_snippet,
+            output_dir,
+            ca_cert,
+            pin_pubkeys,
+            contribute,
+            force,
+        } => {
+            let token = read_enroll_token(token_file.as_deref(), token_env.as_deref())?;
+            let opts = EnrollOptions {
+                hub_url: hub,
+                out_token_file: out_token_file.clone(),
+                cloud_config_path: cloud_config.clone(),
+                spritz_feeds_snippet: spritz_feeds_snippet.clone(),
+                output_dir,
+                ca_cert,
+                pin_pubkeys,
+                contribute,
+                force,
+            };
+            let summary = run_enroll(&opts, &token)?;
+            println!(
+                "Enrolled node '{}' (feeds={}, upstream={})",
+                summary.node_id,
+                summary.feeds_configured,
+                if summary.upstream_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+            println!("  token file:   {} (mode 0600)", out_token_file.display());
+            println!("  cloud config: {} (mode 0640)", cloud_config.display());
+            for (feed_id, key_id) in &summary.key_ids {
+                println!("  feed '{feed_id}': Ed25519 key_id={key_id}");
+            }
+            if let Some(snippet_path) = spritz_feeds_snippet {
+                println!("  spritz feeds: {} (mode 0640)", snippet_path.display());
+            } else if summary.feeds_configured > 0 {
+                println!("\nAdd the following to /etc/spritz/spritz.toml:\n");
+                print!("{}", summary.spritz_snippet);
+            }
+            Ok(())
+        }
         Commands::Status {
             config,
             state,

@@ -246,7 +246,7 @@ fn same_origin(a: &str, b: &str) -> bool {
     sa.eq_ignore_ascii_case(sb) && ha.eq_ignore_ascii_case(hb) && pa == pb
 }
 
-fn read_response_bounded(
+pub(crate) fn read_response_bounded(
     resp: ureq::http::Response<ureq::Body>,
     max_bytes: usize,
     allow_gzip: bool,
@@ -634,14 +634,17 @@ LAXy2SJ9l4c/tyv+spJJRZEnkf5LgPPRM2ToONU15w26WtXMd0dsd3wv
     pub(crate) fn test_server_tls_config() -> Arc<rustls::ServerConfig> {
         let cert = CertificateDer::from_pem_slice(TEST_LEAF_CERT_PEM).unwrap();
         let key = PrivateKeyDer::from_pem_slice(TEST_LEAF_KEY_PEM).unwrap();
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+        // `rustls 0.23.48+` deprecated `ring::default_provider()` due to lack of post-quantum
+        // key exchange, but `spritz-cloud` intentionally retains `ring` to keep static musl
+        // cross-builds (x86_64/aarch64) free of C/cmake `aws-lc-sys` build dependencies.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
         Arc::new(cfg)
     }
 

@@ -9,6 +9,19 @@ for its CLI, `spritz.toml` configuration schema, and machine-readable outputs
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-14
+
+Zero-friction SaaS hub enrollment release adding the authenticated Enrollment Manifest v1 protocol (`spritz-proto::manifest` + `docs/PROTOCOL.md`), the one-command `spritz-cloud enroll` onboarding CLI with Ed25519 `--pin-pubkey` support and privacy-by-default upstream opt-in, `401`/`403` feed entitlement diagnostics in `spritz-cloud status` and Prometheus metrics, and dependency security updates.
+
+### Added
+- **Enrollment Manifest v1 (`spritz-proto::manifest` & `docs/PROTOCOL.md` Section 5)**: Shared versioned JSON schema and strict validator (`version == 1`, `node_id`, unique `feed_id`s, relative `/`-anchored paths, Ed25519 public key checks, 256 KiB cap) matching `spritz-hub`'s `GET /v1/manifest`.
+- **One-command `spritz-cloud enroll` CLI**: Fetches `GET <hub>/v1/manifest` over strict HTTPS-only + SSRF-safe transport with zero redirects, reads tokens safely from `--token-file`, `--token-env`, or stdin (never CLI argv), supports `--pin-pubkey <hex>` key pinning, keeps `[upstream].enabled = false` unless `--contribute` is explicitly passed, writes the mode-`0600` token file, self-validates and atomically installs `cloud.toml`, and emits the matching `spritz.toml` `[feeds.*]` snippet.
+- **Feed entitlement `401`/`403` visibility**: Classifies HTTP `401`/`403` feed sync failures as `unauthorized`/`forbidden` in `CloudStatusSnapshot`, exports `spritz_cloud_feed_sync_total{feed="...",outcome="auth_error"}` in Prometheus, and prints actionable `[entitlement/auth error]` diagnostics in `spritz-cloud status`.
+- **SaaS-aligned roadmap**: Added `docs/ROADMAP.md`.
+
+### Security
+- **Dependency security updates**: Upgraded `serde_json` (`1.0.154` → `1.0.157`, patching `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`), `ipnet` (`2.12.2` → `2.12.3`), `ureq` (`3.5.2` → `3.6.0`), and `rustls` (`0.23.47` → `0.23.48`, keeping `ring` for static `musl` cross-builds).
+
 ## [2.2.1] - 2026-12-03
 
 Security hardening, performance optimization, and packaging/reliability patch release across `spritz`, `spritz-cloud`, `spritz-proto`, curated jails, container images, systemd units, and Debian/RPM packaging.
