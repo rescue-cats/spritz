@@ -161,3 +161,49 @@ spritz-feed-v1\nfeed:<feed_id>\nkey_id:<key_id>\nserial:<serial>\nexpires_at:<ex
 4. `serial:` MUST be `>= min_serial` (monotonic anti-rollback, seeded from verified on-disk `.sig` files across restarts).
 5. `key_id:` is the first 16 lowercase hex characters (8 bytes) of the 32-byte Ed25519 public key (`key_id_for_public_key_hex`), authenticated inside the signed payload, and selects the matching trusted key from `public_keys = [...]` (up to `8` simultaneous keys) for zero-downtime key rotation.
 6. Only after **both** signature verification and CIDR policy validation succeed does `spritz-cloud` atomically install `<feed>.list.sig` followed by `<feed>.list` on disk (mode `0640`).
+
+---
+
+## 5. Enrollment Manifest v1 (`GET /v1/manifest`)
+
+To support one-command onboarding (`spritz-cloud enroll`), a `spritz-hub` server MAY expose an authenticated HTTPS endpoint at `GET /v1/manifest`.
+
+### Request
+- **Method & Path:** `GET /v1/manifest` over HTTPS (`http://` is refused by `spritz-cloud`).
+- **Authentication:** `Authorization: Bearer <token>` (same subscriber/node token used for feeds/ingest). Missing, expired, or revoked tokens MUST return `401 Unauthorized`.
+- **Redirects:** Clients MUST disable redirects (`max_redirects = 0`) and never forward `Authorization` headers across origins.
+
+### Response (`200 OK`, `application/json`, `Cache-Control: no-store`)
+Maximum response body size is **256 KiB** (`spritz_proto::manifest::MAX_MANIFEST_BYTES`).
+
+```json
+{
+  "version": 1,
+  "node_id": "cust-acme-01",
+  "scopes": ["ingest", "tier:pro"],
+  "upstream": {
+    "enabled": true,
+    "path": "/v1/signals",
+    "compress": "gzip"
+  },
+  "feeds": [
+    {
+      "feed_id": "pro-ssh",
+      "mode": "block",
+      "tier": "pro",
+      "auth_required": true,
+      "list_path": "/v1/feeds/pro-ssh.list",
+      "signature_path": "/v1/feeds/pro-ssh.list.sig",
+      "public_keys": ["<64-char lowercase hex Ed25519 public key>"],
+      "key_id": "<16-char lowercase hex key_id>",
+      "recommended_interval_secs": 300
+    }
+  ]
+}
+```
+
+### Security & Validation Rules
+1. Servers MUST return **only** feeds the authenticated token is entitled to read (public feeds plus feeds matching `feed:read`, `feed:read:<feed_id>`, or `tier:<name>`).
+2. All `path`, `list_path`, and `signature_path` values MUST be relative paths starting with a single `/` (no `//`, `..`, `?`, `#`, or control characters); clients join them against the user-supplied `--hub` HTTPS origin.
+3. Clients MUST validate `version == 1`, `node_id`, `feed_id` uniqueness, `mode` (`"block"` or `"allow"`), and every Ed25519 public key before writing any configuration.
+4. Clients SHOULD support `--pin-pubkey <hex>` to pin expected Ed25519 keys during enrollment and MUST keep `[upstream].enabled = false` unless the operator explicitly opts in (`--contribute`).

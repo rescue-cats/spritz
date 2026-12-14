@@ -30,14 +30,14 @@
 
 Goal: Let any `spritz` user subscribe to free community or paid Pro threat feeds in one command without hand-editing TOML files or file permissions.
 
-- [ ] **Manifest / Enrollment Protocol (`spritz-proto` + `docs/PROTOCOL.md`)**
+- [x] **Manifest / Enrollment Protocol (`spritz-proto` + `docs/PROTOCOL.md`)**
   - Define authenticated `GET /v1/manifest` (or `/v1/enroll`) response schema returning the subscriber's entitled feeds, URLs, Ed25519 `public_keys`, recommended sync intervals, and optional upstream reporting endpoint.
-- [ ] **One-Command CLI Enrollment (`spritz-cloud enroll`)**
+- [x] **One-Command CLI Enrollment (`spritz-cloud enroll`)**
   - `spritz-cloud enroll --hub <https-url> --token-file <path>` (or stdin/env token; never echo secrets in logs or CLI args where avoidable).
   - Supports `--pin-pubkey <hex>` and interactive/explicit fingerprint confirmation on first trust.
   - Atomically writes `0600` `spritz-cloud`-owned token file, generates/updates feed drop-ins for `cloud.toml` and `spritz.toml`, runs config validation, and reloads services cleanly.
   - **Privacy by default:** Upstream signal sharing (`[upstream]`) stays disabled unless explicitly opted in via `--contribute`.
-- [ ] **Feed Entitlement & Status Visibility**
+- [x] **Feed Entitlement & Status Visibility**
   - Surface clear `401`/`403` entitlement expiry or revocation diagnostics in `spritz-cloud status` and Prometheus metrics so operators immediately see expired/revoked subscriptions.
 
 ---

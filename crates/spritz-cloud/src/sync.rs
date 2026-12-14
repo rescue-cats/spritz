@@ -246,7 +246,7 @@ fn same_origin(a: &str, b: &str) -> bool {
     sa.eq_ignore_ascii_case(sb) && ha.eq_ignore_ascii_case(hb) && pa == pb
 }
 
-fn read_response_bounded(
+pub(crate) fn read_response_bounded(
     resp: ureq::http::Response<ureq::Body>,
     max_bytes: usize,
     allow_gzip: bool,
