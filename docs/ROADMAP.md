@@ -18,11 +18,11 @@
 
 ---
 
-## Milestone 1: Maintenance & Dependency Hygiene (`v2.2.2`)
+## Milestone 1: Maintenance & Dependency Hygiene (`v2.3.0`)
 
 - [x] Patch `serde_json` (`RUSTSEC-2026-0649`, `-0650`, `-0659`) and `ipnet` (`2.12.3`)
 - [x] Upgrade `ureq` (`3.6.0`) and `rustls` (`0.23.48`), retaining `ring` for static `musl` cross-builds (`#[allow(deprecated)]` on test-only TLS helper)
-- [ ] Cut `v2.2.2` patch release after `develop` → `main` sync
+- [x] Shipped in `v2.3.0` release
 
 ---
 
