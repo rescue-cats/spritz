@@ -2,4 +2,5 @@
 
 pub mod feed;
 pub mod ipc;
+pub mod manifest;
 pub mod util;

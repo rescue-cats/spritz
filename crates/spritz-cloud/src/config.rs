@@ -296,7 +296,6 @@ impl CloudConfig {
         Self::parse_webhook_for_test_inner(&raw, base_dir, webhook_name, Some((path, mode)))
     }
 
-    #[cfg(test)]
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
         Self::parse_toml_inner(input, None, None)
     }
