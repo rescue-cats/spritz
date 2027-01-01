@@ -153,7 +153,7 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     done
 
 # Minimal Alpine runtime image with nftables (runs the standalone static musl spritz core binary)
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 ARG SPRITZ_VERSION=""
 
 LABEL org.opencontainers.image.title="spritz" \
@@ -177,7 +177,7 @@ ENTRYPOINT ["/usr/local/bin/spritz"]
 CMD ["run", "-c", "/etc/spritz/spritz.toml"]
 
 # Independent prep stage for scratch runtime-cloud rootfs so Rust source edits never bust this layer
-FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS cloud-rootfs
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS cloud-rootfs
 RUN install -d -m 0755 /cloud-rootfs/etc /cloud-rootfs/etc/spritz /cloud-rootfs/var/lib/spritz /cloud-rootfs/run \
     && install -d -m 0750 -o 10001 -g 10001 /cloud-rootfs/var/lib/spritz/feeds /cloud-rootfs/run/spritz \
     && printf 'spritz-cloud:x:10001:10001:spritz-cloud:/nonexistent:/sbin/nologin\n' > /cloud-rootfs/etc/passwd \
