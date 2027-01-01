@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Official CrowdSec Community Edition + crowdsec-firewall-bouncer-nftables on Debian Bookworm.
 # Matches spritz's e2e and fail2ban's debian:bookworm-slim + nftables base for apples-to-apples benchmarking.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
