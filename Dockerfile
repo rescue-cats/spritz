@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes" \
@@ -55,7 +55,7 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     && chmod 0755 /usr/local/bin/spritz /usr/local/bin/spritz-cloud
 
 # Lint stage: runs rustfmt and clippy directly without triggering a full LTO musl release build
-FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS lint
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS lint
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustc --version && cargo fmt --version && cargo clippy --version
@@ -78,7 +78,7 @@ RUN --mount=type=cache,id=spritz-cargo-registry,target=/usr/local/cargo/registry
     cargo test --workspace --release --locked --target "$(cat /tmp/musl-target)"
 
 # Cross-compilation stage: builds fully static Linux musl release binaries (x86_64 & aarch64)
-FROM --platform=$BUILDPLATFORM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS cross-builder
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS cross-builder
 ARG BUILDARCH
 
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
